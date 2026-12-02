@@ -29,9 +29,9 @@ impl UiState {
             self.queue_rename_load(move || Ok(vec![(item.id, item.path)]));
             return;
         }
-        let mut ids = self.marked.clone();
+        let mut ids = self.browser.marked.clone();
         if ids.is_empty() {
-            ids.extend(self.selected);
+            ids.extend(self.browser.selected);
         }
         if ids.is_empty() {
             return;
@@ -61,7 +61,7 @@ impl UiState {
                 paths,
                 settings.effective_scan_depth(),
                 settings.include_hidden,
-                false,
+                super::drop_files::PathFilter::Any,
             )
             .map(|paths| paths.into_iter().map(|path| (-1, path)).collect())
         });

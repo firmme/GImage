@@ -1,0 +1,1268 @@
+use super::*;
+
+pub(super) struct Entry {
+    pub meta: ImageMeta,
+    pub thumb: Option<slint::Image>,
+    pub state: i32,
+    pub error: Option<String>,
+    pub row: usize,
+    pub col: usize,
+}
+
+pub(super) struct FolderCovers {
+    pub(super) path: String,
+    pub(super) source_path: PathBuf,
+    pub(super) media: i32,
+    pub(super) metadata_ready: bool,
+    pub(super) sources: Vec<gimage_catalog::ScannedFile>,
+    pub(super) images: Rc<VecModel<slint::Image>>,
+    requested: Vec<Option<u64>>,
+    complete: Vec<bool>,
+}
+
+impl FolderCovers {
+    pub(super) fn new(
+        source_path: PathBuf,
+        media: i32,
+        sources: Vec<gimage_catalog::ScannedFile>,
+    ) -> Self {
+        let count = sources.len();
+        Self {
+            path: display_path(&source_path),
+            source_path,
+            media,
+            metadata_ready: media >= 0,
+            sources,
+            images: Rc::new(VecModel::from(vec![slint::Image::default(); count])),
+            requested: vec![None; count],
+            complete: vec![false; count],
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        for (slot, completed) in self.complete.iter_mut().enumerate() {
+            if *completed {
+                self.images.set_row_data(slot, slint::Image::default());
+                *completed = false;
+            }
+        }
+        self.requested.fill(None);
+    }
+}
+
+pub(super) struct PreviewState {
+    pub(super) seq: u64,
+    pub(super) id: i64,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) detail_requested: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SelectionMode {
+    Replace,
+    Add,
+    Toggle,
+    Range,
+    Context,
+}
+
+impl SelectionMode {
+    pub(super) fn card(value: i32) -> Self {
+        match value {
+            1 | 3 => Self::Toggle,
+            2 => Self::Range,
+            4 => Self::Context,
+            _ => Self::Replace,
+        }
+    }
+
+    pub(super) fn frame(value: i32) -> Self {
+        match value {
+            1 => Self::Add,
+            2 => Self::Toggle,
+            _ => Self::Replace,
+        }
+    }
+}
+
+pub(super) struct BrowserState {
+    pub(super) rows: Rc<VecModel<GridRow>>,
+    pub(super) folder_covers: Vec<FolderCovers>,
+    pub(super) child_folder_model: Rc<VecModel<ChildFolder>>,
+    pub(super) folder_metadata_revision: u64,
+    pub(super) folder_order_revision: u64,
+    pub(super) folder_metadata_busy: bool,
+    pub(super) visible_folders: Range<usize>,
+    pub(super) format_model: Rc<VecModel<FormatChip>>,
+    formats: Vec<ImageFormat>,
+    pub(super) entries: Vec<Entry>,
+    pub(super) requested: HashSet<(i64, u32)>,
+    pub(super) total: u64,
+    pub(super) loaded: u32,
+    pub(super) loading_more: bool,
+    pub(super) columns: usize,
+    pub(super) visible_rows: Range<usize>,
+    pub(super) selected: Option<i64>,
+    pub(super) marked: HashSet<i64>,
+    pub(super) mark_request: u64,
+    pub(super) selection_anchor: Option<i64>,
+    pub(super) sort: SortSpec,
+    pub(super) filter: ImageFilter,
+    pub(super) preview: PreviewState,
+    pub(super) preview_items: Rc<VecModel<ImageCell>>,
+    pub(super) pending_reload: Option<Instant>,
+    pub(super) query_pending: bool,
+    pub(super) descendant_source: bool,
+    pub(super) pending_columns: Option<Instant>,
+}
+
+impl BrowserState {
+    pub(super) fn new(sort: SortSpec) -> Self {
+        Self {
+            rows: Rc::new(VecModel::from(Vec::<GridRow>::new())),
+            folder_covers: Vec::new(),
+            child_folder_model: Rc::new(VecModel::default()),
+            folder_metadata_revision: 0,
+            folder_order_revision: 0,
+            folder_metadata_busy: false,
+            visible_folders: 0..0,
+            format_model: Rc::new(VecModel::from(Vec::<FormatChip>::new())),
+            formats: Vec::new(),
+            entries: Vec::new(),
+            requested: HashSet::new(),
+            total: 0,
+            loaded: 0,
+            loading_more: false,
+            columns: 4,
+            visible_rows: 0..0,
+            selected: None,
+            marked: HashSet::new(),
+            mark_request: 0,
+            selection_anchor: None,
+            sort: sort,
+            filter: ImageFilter::default(),
+            preview: PreviewState {
+                seq: 0,
+                id: -1,
+                width: 0,
+                height: 0,
+                detail_requested: false,
+            },
+            preview_items: Rc::new(VecModel::default()),
+            pending_reload: None,
+            query_pending: false,
+            descendant_source: false,
+            pending_columns: None,
+        }
+    }
+}
+
+impl UiState {
+    fn cell_for(&self, entry: &Entry) -> ImageCell {
+        ImageCell {
+            id: entry.meta.id as i32,
+            name: file_name_of(&entry.meta.path).into(),
+            marked: self.browser.marked.contains(&entry.meta.id),
+            thumb: entry.thumb.clone().unwrap_or_default(),
+            state: entry.state,
+            favorite: entry.meta.favorite,
+            video: entry.meta.format.is_video(),
+            hidden: self
+                .core
+                .settings
+                .read()
+                .hidden_assets
+                .contains(&entry.meta.path),
+        }
+    }
+
+    pub(super) fn rebuild_rows(&mut self) {
+        let columns = self.browser.columns.max(1);
+        let app = self.ui.global::<App>();
+        let folder_count = if self.browser.entries.is_empty() || app.get_show_descendants() {
+            0
+        } else {
+            app.get_child_folders().row_count()
+        };
+        for (index, entry) in self.browser.entries.iter_mut().enumerate() {
+            let slot = index + folder_count;
+            entry.row = slot / columns;
+            entry.col = slot % columns - folder_count.saturating_sub(entry.row * columns);
+            if !self.browser.visible_rows.contains(&entry.row) && entry.thumb.take().is_some() {
+                entry.state = 0;
+            }
+        }
+        let mut rows = Vec::new();
+        for row in 0..(self.browser.entries.len() + folder_count).div_ceil(columns) {
+            let start = (row * columns).saturating_sub(folder_count);
+            let end = ((row + 1) * columns)
+                .saturating_sub(folder_count)
+                .min(self.browser.entries.len());
+            let cells: Vec<ImageCell> = self.browser.entries[start..end]
+                .iter()
+                .map(|entry| self.cell_for(entry))
+                .collect();
+            rows.push(GridRow {
+                cells: ModelRc::new(VecModel::from(cells)),
+            });
+        }
+        self.browser.rows.set_vec(rows);
+        app.set_file_grid_prefix(folder_count as i32);
+        app.set_grid_rows(ModelRc::new(self.browser.rows.clone()));
+        self.request_visible_thumbnails();
+    }
+
+    pub(super) fn refresh_row(&mut self, entry_index: usize) {
+        if let Some(entry) = self.browser.entries.get(entry_index)
+            && let Some(row) = self.browser.rows.row_data(entry.row)
+        {
+            row.cells.set_row_data(entry.col, self.cell_for(entry));
+        }
+    }
+
+    pub(super) fn request_folder_covers(&mut self) {
+        if self.page != 0 {
+            return;
+        }
+        let start = self
+            .browser
+            .visible_folders
+            .start
+            .min(self.browser.folder_covers.len());
+        let end = self
+            .browser
+            .visible_folders
+            .end
+            .min(self.browser.folder_covers.len());
+        let px = self.core.settings.read().thumbnail_px;
+        let cache_epoch = self.core.cache.epoch();
+        for folder in &mut self.browser.folder_covers[start..end] {
+            for (slot, source) in folder.sources.iter().enumerate() {
+                if folder.complete[slot] || folder.requested[slot] == Some(self.generation) {
+                    continue;
+                }
+                let request = ThumbRequest {
+                    generation: self.generation,
+                    cache_epoch,
+                    target: ThumbTarget::Folder {
+                        path: folder.path.clone(),
+                        slot,
+                    },
+                    path: source.path.clone(),
+                    size_bytes: source.size_bytes,
+                    mtime_ns: source.modified_ns,
+                    px,
+                };
+                if self.core.thumbs.send(request).is_ok() {
+                    folder.requested[slot] = Some(self.generation);
+                }
+            }
+        }
+        self.request_folder_metadata(start..end);
+    }
+
+    fn request_folder_metadata(&mut self, visible: Range<usize>) {
+        if self.browser.folder_metadata_busy {
+            return;
+        }
+        let paths: Vec<_> = self.browser.folder_covers[visible]
+            .iter()
+            .filter(|folder| !folder.metadata_ready)
+            .map(|folder| folder.source_path.clone())
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        self.browser.folder_metadata_busy = true;
+        let core = Arc::clone(&self.core);
+        let show_hidden = self.ui.global::<App>().get_show_hidden_assets();
+        let revision = self.browser.folder_metadata_revision;
+        let started = std::thread::Builder::new()
+            .name("gimage-folder-covers".into())
+            .spawn(move || {
+                let settings = core.settings_snapshot();
+                let folders = paths
+                    .into_iter()
+                    .map(|path| child_folder_info(path, &settings, show_hidden))
+                    .collect();
+                core.emit(AppEvent::FolderMetadataReady { revision, folders });
+            });
+        if let Err(error) = started {
+            self.browser.folder_metadata_busy = false;
+            self.toast(format!("无法读取文件夹封面：{error}"), true);
+        }
+    }
+
+    pub(super) fn finish_folder_metadata(&mut self, revision: u64, folders: Vec<ChildFolderInfo>) {
+        self.browser.folder_metadata_busy = false;
+        if revision == self.browser.folder_metadata_revision {
+            for child in folders {
+                let Some(index) = self
+                    .browser
+                    .folder_covers
+                    .iter()
+                    .position(|folder| folder.source_path == child.path)
+                else {
+                    continue;
+                };
+                let previous = &mut self.browser.folder_covers[index];
+                if previous.sources != child.covers {
+                    *previous = FolderCovers::new(child.path, child.media, child.covers);
+                } else {
+                    previous.media = child.media;
+                    previous.metadata_ready = true;
+                }
+                if let Some(mut row) = self.browser.child_folder_model.row_data(index) {
+                    row.media = previous.media;
+                    row.covers = ModelRc::new(previous.images.clone());
+                    self.browser.child_folder_model.set_row_data(index, row);
+                }
+            }
+        }
+        self.request_folder_covers();
+    }
+
+    pub(super) fn sort_folder_cards(&mut self, parent: &std::path::Path, sort: gimage_core::FolderSort) {
+        if self.core.current_session().is_none_or(|session| session.temporary_catalog.is_some() || session.path != parent) {
+            return;
+        }
+        self.browser.folder_order_revision = self.browser.folder_order_revision.wrapping_add(1);
+        let revision = self.browser.folder_order_revision;
+        let mut paths: Vec<_> = self.browser.folder_covers.iter().map(|cover| cover.source_path.clone()).collect();
+        if paths.len() < 2 {
+            return;
+        }
+        let parent = parent.to_owned();
+        let core = Arc::clone(&self.core);
+        if let Err(error) = std::thread::Builder::new().name("gimage-folder-sort".into()).spawn(move || {
+            crate::util::sort_directories(&mut paths, sort);
+            core.emit(AppEvent::FolderCardOrder { revision, parent, paths });
+        }) {
+            self.toast(format!("无法排序文件夹：{error}"), true);
+        }
+    }
+
+    pub(super) fn finish_folder_card_sort(&mut self, revision: u64, parent: &std::path::Path, paths: Vec<PathBuf>) {
+        if revision != self.browser.folder_order_revision
+            || self.core.current_session().is_none_or(|session| session.temporary_catalog.is_some() || session.path != parent)
+            || paths.len() != self.browser.folder_covers.len()
+            || paths.iter().eq(self.browser.folder_covers.iter().map(|cover| &cover.source_path))
+        {
+            return;
+        }
+        let original: HashMap<_, _> = self.browser.folder_covers.iter().enumerate()
+            .map(|(index, folder)| (folder.source_path.clone(), index)).collect();
+        let Some(indices) = paths.iter().map(|path| original.get(path).copied()).collect::<Option<Vec<_>>>() else {
+            return;
+        };
+        let mut old: Vec<_> = std::mem::take(&mut self.browser.folder_covers).into_iter().map(Some).collect();
+        let rows: Vec<_> = indices.into_iter().enumerate().filter_map(|(index, previous)| {
+            let mut cover = old[previous].take()?;
+            if !self.browser.visible_folders.contains(&index) {
+                cover.clear();
+            }
+            self.browser.folder_covers.push(cover);
+            self.browser.child_folder_model.row_data(previous)
+        }).collect();
+        self.browser.child_folder_model.set_vec(rows);
+        self.request_folder_covers();
+    }
+
+    pub(super) fn update_folder_card_preferences(&self) {
+        let settings = self.core.settings_snapshot();
+        for (index, folder) in self.browser.folder_covers.iter().enumerate() {
+            if let Some(mut row) = self.browser.child_folder_model.row_data(index) {
+                let color = i32::from(settings.folder_colors.get(&folder.source_path).copied().unwrap_or(0));
+                let pinned = settings.pinned_folders.contains(&folder.source_path);
+                if row.color_index != color || row.pinned != pinned {
+                    row.color_index = color;
+                    row.pinned = pinned;
+                    self.browser.child_folder_model.set_row_data(index, row);
+                }
+            }
+        }
+    }
+
+    pub(super) fn refresh_after_changes(&mut self, changes: FolderChanges) {
+        self.browser.folder_metadata_revision =
+            self.browser.folder_metadata_revision.wrapping_add(1);
+        for folder in &mut self.browser.folder_covers {
+            if changes.affects(&folder.source_path) {
+                folder.metadata_ready = false;
+            }
+        }
+        self.invalidate_library_tree(changes);
+        self.reload_view();
+    }
+
+    pub(super) fn set_folder_viewport(&mut self, visible: Range<usize>) {
+        let previous = std::mem::replace(&mut self.browser.visible_folders, visible);
+        for index in previous {
+            if !self.browser.visible_folders.contains(&index)
+                && let Some(folder) = self.browser.folder_covers.get_mut(index)
+            {
+                folder.clear();
+            }
+        }
+        self.request_folder_covers();
+    }
+
+    pub(super) fn finish_folder_cover(
+        &mut self,
+        path: &str,
+        slot: usize,
+        image: Option<&gimage_core::RgbaImage>,
+    ) {
+        let start = self
+            .browser
+            .visible_folders
+            .start
+            .min(self.browser.folder_covers.len());
+        let end = self
+            .browser
+            .visible_folders
+            .end
+            .min(self.browser.folder_covers.len());
+        if let Some(folder) = self.browser.folder_covers[start..end]
+            .iter_mut()
+            .find(|folder| folder.path == path)
+            && let Some(complete) = folder.complete.get_mut(slot)
+        {
+            *complete = true;
+            if let Some(image) = image {
+                folder.images.set_row_data(slot, to_slint_image(image));
+            }
+        }
+    }
+
+    pub(super) fn reset_thumbnails(&mut self) {
+        self.browser.preview_items.set_vec(Vec::new());
+        if self.page == 1 {
+            self.refresh_preview_items();
+        }
+        self.browser.requested.clear();
+        for folder in &mut self.browser.folder_covers {
+            folder.clear();
+        }
+        self.request_folder_covers();
+        for entry in &mut self.browser.entries {
+            entry.thumb = None;
+            entry.state = 0;
+            entry.error = None;
+        }
+        self.rebuild_rows();
+        if let Some(app) = self.app() {
+            app.set_sel_thumb(slint::Image::default());
+        }
+    }
+
+    pub(super) fn entry_index(&self, id: i64) -> Option<usize> {
+        self.browser
+            .entries
+            .iter()
+            .position(|entry| entry.meta.id == id)
+    }
+
+    fn request_thumb_at(&mut self, index: usize) {
+        let Some(entry) = self.browser.entries.get_mut(index) else {
+            return;
+        };
+        if entry.state != 0 || entry.thumb.is_some() {
+            return;
+        }
+        let px = self.core.settings.read().thumbnail_px;
+        let key = (entry.meta.id, px);
+        if !self.browser.requested.insert(key) {
+            return;
+        }
+        let meta = entry.meta.clone();
+        actions::request_thumbnail(&self.core, &meta, px, self.generation);
+    }
+
+    pub(super) fn request_visible_thumbnails(&mut self) {
+        if self.page != 0 {
+            return;
+        }
+        let start = self
+            .browser
+            .entries
+            .partition_point(|entry| entry.row < self.browser.visible_rows.start);
+        let end = self
+            .browser
+            .entries
+            .partition_point(|entry| entry.row < self.browser.visible_rows.end);
+        for index in start..end {
+            self.request_thumb_at(index);
+        }
+    }
+
+    pub(super) fn update_thumbnail_viewport(&mut self, rows: Range<usize>) {
+        if self.browser.visible_rows == rows {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.browser.visible_rows, rows);
+        let start = self
+            .browser
+            .entries
+            .partition_point(|entry| entry.row < previous.start);
+        let end = self
+            .browser
+            .entries
+            .partition_point(|entry| entry.row < previous.end);
+        for index in start..end {
+            let entry = &mut self.browser.entries[index];
+            if !self.browser.visible_rows.contains(&entry.row) && entry.thumb.take().is_some() {
+                entry.state = 0;
+                self.refresh_row(index);
+            }
+        }
+        self.request_visible_thumbnails();
+    }
+
+    // -----------------------------------------------------------------------
+    // Selection & pages
+    // -----------------------------------------------------------------------
+    pub(super) fn select(&mut self, id: i64) {
+        let meta = self
+            .browser
+            .entries
+            .iter()
+            .find(|entry| entry.meta.id == id)
+            .map(|entry| entry.meta.clone())
+            .or_else(|| actions::image_meta_for(&self.core, id));
+        let Some(meta) = meta else {
+            return;
+        };
+        self.browser.selected = Some(id);
+        let thumb = self
+            .entry_index(id)
+            .and_then(|index| self.browser.entries[index].thumb.clone());
+        if meta.width.is_none() && !meta.missing && !meta.format.is_video() {
+            actions::request_probe(&self.core, id, meta.path.clone());
+        }
+        let Some(app) = self.app() else { return };
+        app.set_selected_child_folder("".into());
+        app.set_selected_id(id as i32);
+        app.set_sel_video(meta.format.is_video());
+        app.set_sel_hidden(self.core.settings.read().hidden_assets.contains(&meta.path));
+        app.set_sel_name(file_name_of(&meta.path).into());
+        app.set_sel_dir(dir_display(&meta).into());
+        app.set_sel_path(display_path(&meta.path).into());
+        app.set_sel_format(meta.format.label().into());
+        app.set_sel_dims(
+            meta.dimension_text()
+                .unwrap_or_else(|| "尺寸未知".to_string())
+                .into(),
+        );
+        app.set_sel_size(size_text(meta.size_bytes).into());
+        app.set_sel_modified(format_time_ns(meta.modified_ns).into());
+        app.set_sel_favorite(meta.favorite);
+        app.set_sel_missing(meta.missing);
+        app.set_sel_status(actions::missing_text(&meta).into());
+        app.set_sel_thumb(thumb.unwrap_or_default());
+    }
+
+    pub(super) fn clear_browser_selection(&mut self) {
+        self.set_marked(HashSet::new());
+        self.browser.selection_anchor = None;
+        self.clear_selection();
+    }
+
+    pub(super) fn clear_selection(&mut self) {
+        self.browser.selected = None;
+        if let Some(app) = self.app() {
+            app.set_selected_id(-1);
+            app.set_sel_thumb(slint::Image::default());
+        }
+    }
+
+    pub(super) fn set_marked(&mut self, marked: HashSet<i64>) {
+        self.browser.mark_request = self.browser.mark_request.wrapping_add(1);
+        let changed: HashSet<_> = self
+            .browser
+            .marked
+            .symmetric_difference(&marked)
+            .copied()
+            .collect();
+        self.browser.marked = marked;
+        for entry in &self.browser.entries {
+            if changed.contains(&entry.meta.id)
+                && let Some(row) = self.browser.rows.row_data(entry.row)
+            {
+                row.cells.set_row_data(entry.col, self.cell_for(entry));
+            }
+        }
+        let app = self.ui.global::<App>();
+        if !self.browser.marked.is_empty() {
+            app.set_selected_child_folder("".into());
+        }
+        app.set_marked_count(self.browser.marked.len() as i32);
+    }
+
+    pub(super) fn select_all_browser(&mut self) {
+        if self.page != 0
+            || self.browser.query_pending
+            || self.browser.pending_reload.is_some()
+            || self.ui.global::<App>().get_scanning()
+        {
+            return;
+        }
+        let Some(session) = self.core.current_session().filter(|session| session.id > 0) else {
+            return;
+        };
+        self.browser.mark_request = self.browser.mark_request.wrapping_add(1);
+        let request = self.browser.mark_request;
+        let generation = self.generation;
+        let core = Arc::clone(&self.core);
+        let started = std::thread::Builder::new()
+            .name("gimage-select-all".into())
+            .spawn(move || {
+                let ids = core
+                    .catalog_for(&session)
+                    .image_ids(session.id, &session.filter)
+                    .map_err(|error| error.to_string());
+                core.emit(AppEvent::BrowserAllSelected {
+                    generation,
+                    request,
+                    ids,
+                });
+            });
+        if let Err(error) = started {
+            self.toast(format!("无法全选：{error}"), true);
+        }
+    }
+
+    pub(super) fn select_browser_box(&mut self, indices: Vec<usize>, mode: SelectionMode) {
+        if self.page != 0
+            || self.browser.query_pending
+            || self.browser.pending_reload.is_some()
+            || self.pending_confirm.is_some()
+        {
+            return;
+        }
+        let mut marked = if mode == SelectionMode::Replace {
+            HashSet::new()
+        } else {
+            self.browser.marked.clone()
+        };
+        if mode != SelectionMode::Replace && marked.is_empty() {
+            marked.extend(self.browser.selected);
+        }
+        let mut first = None;
+        for index in indices {
+            if let Some(entry) = self.browser.entries.get(index) {
+                let id = entry.meta.id;
+                if mode != SelectionMode::Toggle || !marked.remove(&id) {
+                    marked.insert(id);
+                    first.get_or_insert(id);
+                }
+            }
+        }
+        self.set_marked(marked);
+        if let Some(id) = first {
+            self.browser.selection_anchor = Some(id);
+            self.select(id);
+        } else if mode == SelectionMode::Replace {
+            self.browser.selection_anchor = None;
+            self.clear_selection();
+        }
+    }
+
+    pub(super) fn select_browser_cell(&mut self, id: i64, mode: SelectionMode) {
+        if self.page != 0 || self.browser.query_pending || self.browser.pending_reload.is_some() {
+            return;
+        }
+        let mut marked = self.browser.marked.clone();
+        match mode {
+            SelectionMode::Toggle => {
+                if marked.is_empty() && self.browser.selected != Some(id) {
+                    marked.extend(self.browser.selected);
+                }
+                if !marked.insert(id) {
+                    marked.remove(&id);
+                }
+                self.browser.selection_anchor = Some(id);
+            }
+            SelectionMode::Range => {
+                let anchor = self
+                    .browser
+                    .selection_anchor
+                    .or(self.browser.selected)
+                    .and_then(|anchor| self.entry_index(anchor));
+                if let (Some(anchor), Some(current)) = (anchor, self.entry_index(id)) {
+                    marked.extend(
+                        self.browser.entries[anchor.min(current)..=anchor.max(current)]
+                            .iter()
+                            .map(|entry| entry.meta.id),
+                    );
+                } else {
+                    marked.insert(id);
+                    self.browser.selection_anchor = Some(id);
+                }
+            }
+            SelectionMode::Context if marked.contains(&id) => {}
+            _ => {
+                marked.clear();
+                self.browser.selection_anchor = Some(id);
+            }
+        }
+        self.set_marked(marked);
+        self.select(id);
+    }
+
+    pub(super) fn set_preview_window(&self, id: i64, path: PathBuf) {
+        let mut neighbors = Vec::new();
+        if let Some(session) = self.core.current_session().filter(|session| session.id > 0) {
+            let catalog = self.core.catalog_for(&session);
+            for delta in [1, -1] {
+                if let Ok(Some(meta)) =
+                    catalog.neighbor(session.id, &session.sort, &session.filter, id, delta)
+                    && !meta.format.is_video()
+                {
+                    neighbors.push(meta.path);
+                }
+            }
+        }
+        self.core.preview_buffer.set_window(path, neighbors);
+    }
+
+    pub(super) fn clear_preview_buffer(&mut self) {
+        self.video = None;
+        self.video_pending = None;
+        self.core.preview_buffer.clear();
+        if let Some(app) = self.app() {
+            app.set_preview_video(false);
+            app.set_preview_image(slint::Image::default());
+        }
+    }
+
+    pub(super) fn open_preview(&mut self, id: i64) {
+        if self.saving.is_some() || self.confirm_editor_leave(EditorDestination::Preview(id)) {
+            return;
+        }
+        let Some(meta) = self
+            .browser
+            .entries
+            .iter()
+            .find(|entry| entry.meta.id == id)
+            .map(|entry| entry.meta.clone())
+            .or_else(|| actions::image_meta_for(&self.core, id))
+        else {
+            return;
+        };
+        if self.page == 2 && self.saving.is_none() {
+            self.park_editor();
+        }
+        self.leave_conversion_if_open();
+        self.leave_rename_if_open();
+        self.clear_preview_buffer();
+        let video = meta.format.is_video();
+        let seq = if video {
+            0
+        } else {
+            self.set_preview_window(id, meta.path.clone());
+            actions::request_render(
+                &self.core,
+                RenderKind::Preview,
+                id,
+                meta.path.clone(),
+                EditParams::default(),
+                Some(PREVIEW_EDGE),
+            )
+        };
+        self.browser.preview = PreviewState {
+            seq,
+            id,
+            width: 0,
+            height: 0,
+            detail_requested: false,
+        };
+        self.page = 1;
+        self.update_thumbnail_viewport(0..0);
+        self.select(id);
+        let position = self
+            .entry_index(id)
+            .map(|index| index as u64 + 1)
+            .or_else(|| {
+                let session = self.core.current_session()?;
+                self.core
+                    .catalog_for(&session)
+                    .image_position(session.id, &session.sort, &session.filter, id)
+                    .ok()
+                    .flatten()
+            })
+            .unwrap_or(1);
+        let total = self.browser.total.max(position).min(i32::MAX as u64) as i32;
+        let title = file_name_of(&meta.path);
+        self.video_pending = video.then_some(meta.path.clone());
+        let Some(app) = self.app() else { return };
+        app.set_preview_w(0);
+        app.set_preview_h(0);
+        app.set_exif_open(false);
+        app.set_exif_text("正在读取…".into());
+        app.set_preview_id(id as i32);
+        app.set_preview_loading(!video);
+        app.set_preview_video(video);
+        app.set_video_error("".into());
+        app.set_video_playing(false);
+        app.set_video_time(0.0);
+        app.set_video_duration(0.0);
+        app.set_preview_title(title.into());
+        let (w, h) = oriented_dimensions(&meta);
+        app.set_preview_source_w(w as i32);
+        app.set_preview_source_h(h as i32);
+        app.set_preview_pos(position as i32);
+        app.set_preview_total(total);
+        app.set_page(1);
+        self.refresh_preview_items();
+    }
+
+    pub(super) fn refresh_preview_items(&self) {
+        let app = self.ui.global::<App>();
+        let position = app.get_preview_pos().max(1) as u32;
+        let total = app.get_preview_total().max(1) as u32;
+        let start = position.saturating_sub(4).min(total.saturating_sub(7));
+        let local = self
+            .browser
+            .entries
+            .get(start as usize..(start + total.min(7)) as usize)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|entry| entry.meta.clone())
+                    .collect::<Vec<_>>()
+            });
+        let items = local
+            .or_else(|| {
+                self.core.current_session().and_then(|session| {
+                    self.core
+                        .catalog_for(&session)
+                        .images_window(session.id, &session.sort, &session.filter, start, 7)
+                        .ok()
+                })
+            })
+            .filter(|items| items.iter().any(|item| item.id == self.browser.preview.id))
+            .unwrap_or_else(|| {
+                actions::image_meta_for(&self.core, self.browser.preview.id)
+                    .into_iter()
+                    .collect()
+            });
+        let previous: HashMap<_, _> = self
+            .browser
+            .preview_items
+            .iter()
+            .map(|cell| (cell.id, cell))
+            .collect();
+        let px = self.core.settings.read().thumbnail_px;
+        let cache_epoch = self.core.cache.epoch();
+        let cells: Vec<_> = items
+            .into_iter()
+            .map(|item| {
+                let id = item.id as i32;
+                if let Some(cell) = previous.get(&id) {
+                    return cell.clone();
+                }
+                let _ = self.core.thumbs.send(ThumbRequest {
+                    generation: self.generation,
+                    cache_epoch,
+                    target: ThumbTarget::Preview(item.id),
+                    path: item.path,
+                    size_bytes: item.size_bytes,
+                    mtime_ns: item.modified_ns,
+                    px,
+                });
+                ImageCell {
+                    id,
+                    name: item.file_name.into(),
+                    video: item.format.is_video(),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        self.browser.preview_items.set_vec(cells);
+    }
+
+    pub(super) fn finish_preview_thumb(&self, id: i64, image: Option<&gimage_core::RgbaImage>) {
+        if let Some((index, mut cell)) = self
+            .browser
+            .preview_items
+            .iter()
+            .enumerate()
+            .find(|(_, cell)| i64::from(cell.id) == id)
+        {
+            cell.state = if image.is_some() { 1 } else { 2 };
+            if let Some(image) = image {
+                cell.thumb = to_slint_image(image);
+            }
+            self.browser.preview_items.set_row_data(index, cell);
+        }
+    }
+
+    pub(super) fn set_preview_detail(&mut self, detail: bool) {
+        if self.page != 1
+            || self.browser.preview.detail_requested == detail
+            || self.browser.preview.width == 0
+        {
+            return;
+        }
+        if let Some(meta) = actions::image_meta_for(&self.core, self.browser.preview.id) {
+            self.browser.preview.detail_requested = detail;
+            self.browser.preview.seq = actions::request_render(
+                &self.core,
+                RenderKind::Preview,
+                meta.id,
+                meta.path,
+                EditParams::default(),
+                if detail { None } else { Some(PREVIEW_EDGE) },
+            );
+        }
+    }
+
+    pub(super) fn read_exif(&mut self) {
+        let Some(meta) = actions::image_meta_for(&self.core, self.browser.preview.id) else {
+            return;
+        };
+        let core = Arc::clone(&self.core);
+        std::thread::spawn(move || {
+            let text = crate::util::exif_text(&meta.path);
+            core.emit(AppEvent::ExifReady { id: meta.id, text });
+        });
+    }
+
+    pub(super) fn navigate(&mut self, delta: i32) {
+        let Some(session) = self.core.current_session() else {
+            return;
+        };
+        let Some(current) = self.browser.selected else {
+            return;
+        };
+        let neighbor = {
+            let catalog = self.core.catalog_for(&session);
+            catalog
+                .neighbor(session.id, &session.sort, &session.filter, current, delta)
+                .ok()
+                .flatten()
+        };
+        if let Some(meta) = neighbor {
+            self.open_preview(meta.id);
+        }
+    }
+
+    pub(super) fn select_child_folder(&mut self, display: &str) {
+        let app = self.ui.global::<App>();
+        if self.page != 0
+            || !app
+                .get_child_folders()
+                .iter()
+                .any(|folder| folder.path == display)
+        {
+            return;
+        }
+        let Some(path) = self
+            .browser
+            .folder_covers
+            .iter()
+            .find(|folder| folder.path == display)
+            .map(|folder| folder.source_path.clone())
+        else {
+            return;
+        };
+        self.set_marked(HashSet::new());
+        self.browser.selection_anchor = None;
+        self.clear_selection();
+        let app = self.ui.global::<App>();
+        app.set_selected_child_folder(display.into());
+        let refresh = app.get_show_descendants() && app.get_child_folder_scope() != display;
+        app.set_child_folder_scope(display.into());
+        self.browser.filter.directory_prefix = Some(path);
+        if !refresh {
+            return;
+        }
+        self.query_view();
+    }
+
+    pub(super) fn refresh(&mut self) {
+        self.refresh_after_changes(FolderChanges::all());
+    }
+
+    pub(super) fn reload_view(&mut self) {
+        if let Some(mut session) = self.core.current_session() {
+            if session.temporary_catalog.is_some() {
+                self.generation = self.core.next_generation();
+                session.generation = self.generation;
+                session.sort = self.browser.sort.clone();
+                session.filter = self.browser.filter.clone();
+                self.core.set_session(Some(session));
+                actions::load_page(&self.core, self.generation, 0);
+                return;
+            }
+            self.generation = actions::begin_scan(
+                &self.core,
+                session.path.clone(),
+                self.browser.sort.clone(),
+                self.browser.filter.clone(),
+                self.ui.global::<App>().get_show_hidden_assets(),
+            );
+            self.clear_browser_results();
+            if let Some(app) = self.app() {
+                app.set_scanning(true);
+                app.set_scan_status("正在重新扫描…".into());
+            }
+        }
+    }
+
+    pub(super) fn query_view(&mut self) {
+        self.clear_browser_selection();
+        let app = self.ui.global::<App>();
+        if app.get_scanning() {
+            self.browser.pending_reload = Some(Instant::now() + Duration::from_millis(120));
+            return;
+        }
+        let Some(mut session) = self.core.current_session().filter(|session| session.id > 0) else {
+            return;
+        };
+        self.browser.pending_reload = None;
+        let generation = self.core.next_generation();
+        let temporary = session.temporary_catalog.is_some();
+        let descendants = !temporary
+            && self.browser.descendant_source
+            && self.browser.filter.query.trim().is_empty();
+        let mut filter = self.browser.filter.clone();
+        filter
+            .excluded_paths
+            .clone_from(&session.filter.excluded_paths);
+        if !temporary {
+            filter.max_directory_depth = Some(if descendants {
+                self.core.settings_snapshot().effective_scan_depth()
+            } else {
+                0
+            });
+            if !descendants {
+                filter.directory_prefix = None;
+            }
+        }
+        session.generation = generation;
+        session.sort = self.browser.sort.clone();
+        session.filter = filter;
+        let empty = descendants && session.filter.directory_prefix.is_none();
+        self.core.set_session(Some(session));
+        if let Some(watch) = self.core.folder_watch.lock().as_mut() {
+            watch.rebind_generation(generation);
+        }
+        self.generation = generation;
+        self.browser.query_pending = true;
+        self.browser.loading_more = false;
+        self.browser.requested.clear();
+        app.set_loading_more(false);
+        app.set_can_load_more(false);
+        if empty {
+            self.handle_event(AppEvent::PageReady {
+                generation,
+                offset: 0,
+                total: 0,
+                items: Vec::new(),
+            });
+        } else {
+            actions::load_page(&self.core, generation, 0);
+        }
+    }
+
+    pub(super) fn clear_browser_results(&mut self) {
+        self.clear_browser_selection();
+        self.browser.query_pending = false;
+        self.browser.entries.clear();
+        self.browser.requested.clear();
+        self.browser.loaded = 0;
+        self.browser.total = 0;
+        self.browser.loading_more = false;
+        self.browser.rows.set_vec(Vec::new());
+        if let Some(app) = self.app() {
+            app.set_grid_rows(ModelRc::new(self.browser.rows.clone()));
+            app.set_file_grid_prefix(0);
+            app.set_loaded_images(0);
+            app.set_total_images(0);
+            app.set_loading_more(false);
+            app.set_can_load_more(false);
+        }
+    }
+
+    pub(super) fn load_more(&mut self) {
+        if self.browser.query_pending
+            || self.browser.loading_more
+            || self.browser.loaded as u64 >= self.browser.total
+        {
+            return;
+        }
+        self.browser.loading_more = true;
+        if let Some(app) = self.app() {
+            app.set_loading_more(true);
+        }
+        actions::load_page(&self.core, self.generation, self.browser.loaded);
+    }
+
+    pub(super) fn update_sort(&mut self, index: i32, descending: bool) {
+        self.browser.sort = sort_spec(index, descending);
+        let mut settings = self.core.settings_snapshot();
+        settings.sort = self.browser.sort.clone();
+        self.core.update_settings(settings.clone());
+        let _ = settings.save(&gimage_core::paths::settings_path());
+        if let Some(app) = self.app() {
+            app.set_sort_index(index);
+            app.set_sort_descending(descending);
+        }
+        self.query_view();
+    }
+
+    pub(super) fn change_scan_depth(&mut self, depth: i32) {
+        let depth = depth.clamp(0, 5) as u8;
+        let mut settings = self.core.settings_snapshot();
+        if settings.effective_scan_depth() == depth {
+            return;
+        }
+        settings.recursive_scan = depth > 0;
+        if depth > 0 {
+            settings.scan_depth = depth;
+        }
+        if let Err(error) = settings.save(&gimage_core::paths::settings_path()) {
+            self.toast(format!("无法保存扫描深度：{error}"), true);
+            return;
+        }
+        self.core.update_settings(settings.clone());
+        let app = self.ui.global::<App>();
+        app.set_scan_depth_limit(i32::from(depth));
+        app.set_settings_recursive(settings.recursive_scan);
+        self.reload_view();
+    }
+
+    pub(super) fn set_favorites_filter(&mut self, only: bool) {
+        self.browser.filter.favorites_only = only;
+        if let Some(app) = self.app() {
+            app.set_favorites_only(only);
+        }
+        self.query_view();
+    }
+
+    pub(super) fn toggle_format_filter(&mut self, label: &str) {
+        let Some(format) = self
+            .browser
+            .formats
+            .iter()
+            .find(|format| format.label() == label)
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(position) = self
+            .browser
+            .filter
+            .formats
+            .iter()
+            .position(|f| f == &format)
+        {
+            self.browser.filter.formats.remove(position);
+        } else {
+            self.browser.filter.formats.push(format);
+        }
+        self.update_format_chips();
+        self.query_view();
+    }
+
+    pub(super) fn rebuild_formats(&mut self) {
+        self.browser.formats = self
+            .core
+            .current_session()
+            .and_then(|session| {
+                self.core
+                    .catalog_for(&session)
+                    .folder_formats_at_depth(session.id, session.filter.max_directory_depth)
+                    .ok()
+            })
+            .unwrap_or_default();
+        self.update_format_chips();
+    }
+
+    fn update_format_chips(&self) {
+        self.ui
+            .global::<App>()
+            .set_active_format_count(self.browser.filter.formats.len() as i32);
+        self.browser.format_model.set_vec(
+            self.browser
+                .formats
+                .iter()
+                .map(|format| FormatChip {
+                    label: format.label().into(),
+                    active: self.browser.filter.formats.contains(format),
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+
+    pub(super) fn toggle_favorite(&mut self, id: i64) {
+        let Some(meta) = self
+            .browser
+            .entries
+            .iter()
+            .find(|entry| entry.meta.id == id)
+            .map(|entry| entry.meta.clone())
+            .or_else(|| actions::image_meta_for(&self.core, id))
+        else {
+            return;
+        };
+        let favorite = !meta.favorite;
+        if let Err(error) = actions::set_favorite(&self.core, id, favorite) {
+            if let Some(app) = self.app() {
+                app.set_toast_message(format!("收藏失败：{error}").into());
+                app.set_toast_error(true);
+            }
+            return;
+        }
+        if let Some(entry) = self
+            .browser
+            .entries
+            .iter_mut()
+            .find(|entry| entry.meta.id == id)
+        {
+            entry.meta.favorite = favorite;
+        }
+        if let Some(index) = self.entry_index(id) {
+            self.refresh_row(index);
+        }
+        if let Some(app) = self.app() {
+            if self.browser.selected == Some(id) {
+                app.set_sel_favorite(favorite);
+            }
+            app.set_toast_message(
+                if favorite {
+                    "已加入收藏"
+                } else {
+                    "已取消收藏"
+                }
+                .into(),
+            );
+            app.set_toast_error(false);
+        }
+        self.toast_until = Some(Instant::now() + Duration::from_secs(3));
+        if self.browser.filter.favorites_only {
+            self.query_view();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    pub(super) fn set_search(&mut self, text: String) {
+        if text == self.browser.filter.query {
+            return;
+        }
+        self.browser.filter.query = text;
+        self.clear_browser_selection();
+        self.browser.pending_reload = Some(Instant::now() + Duration::from_millis(320));
+    }
+
+    pub(super) fn on_columns(&mut self, columns: i32) {
+        let columns = (columns.max(1) as usize).min(12);
+        if columns != self.browser.columns {
+            self.browser.columns = columns;
+            self.browser.pending_columns = Some(Instant::now() + Duration::from_millis(120));
+        }
+    }
+}

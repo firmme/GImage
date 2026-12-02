@@ -3,33 +3,411 @@ use crate::core::FolderSession;
 use gimage_catalog::{Catalog, ScannedFile};
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
 
+#[derive(Clone, Copy)]
+struct GridGeometry {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    scroll: f32,
+    card: f32,
+    row: f32,
+    columns: usize,
+    folder_count: usize,
+    count: usize,
+}
+
+impl GridGeometry {
+    fn from_app(app: &App<'_>) -> Option<Self> {
+        let geometry = Self {
+            x: app.get_file_grid_x(),
+            y: app.get_file_grid_y(),
+            width: app.get_file_grid_width(),
+            height: app.get_file_grid_height(),
+            scroll: app.get_file_grid_scroll(),
+            card: app.get_file_card_width(),
+            row: app.get_file_row_height(),
+            columns: app.get_columns().max(1) as usize,
+            folder_count: app.get_file_grid_prefix().max(0) as usize,
+            count: app.get_loaded_images().max(0) as usize,
+        };
+        (app.get_page() == 0
+            && geometry.count > 0
+            && geometry.card > 0.0
+            && geometry.row > 8.0
+            && geometry.height > 0.0)
+            .then_some(geometry)
+    }
+
+    fn contains(self, (x, y): (f32, f32)) -> bool {
+        x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+    }
+
+    fn card_at(self, point: (f32, f32)) -> bool {
+        self.slot_at(point).is_some()
+    }
+
+    fn slot_at(self, (x, y): (f32, f32)) -> Option<usize> {
+        let x = x - self.x;
+        let y = y - self.y - self.scroll;
+        if x < 0.0 || y < 0.0 {
+            return None;
+        }
+        let column = (x / (self.card + 8.0)) as usize;
+        let row = (y / self.row) as usize;
+        let index = row * self.columns + column;
+        (column < self.columns
+            && index < self.folder_count + self.count
+            && x % (self.card + 8.0) < self.card
+            && y % self.row < self.row - 8.0)
+            .then_some(index)
+    }
+
+    fn box_rect(self, start: (f32, f32), end: (f32, f32)) -> [f32; 4] {
+        let x = end.0.clamp(self.x, self.x + self.width);
+        let y = end.1.clamp(self.y, self.y + self.height);
+        [
+            x.min(start.0),
+            y.min(start.1),
+            x.max(start.0),
+            y.max(start.1),
+        ]
+    }
+
+    fn intersecting(self, [left, top, right, bottom]: [f32; 4]) -> Vec<usize> {
+        let first_row = ((top - self.y - self.scroll) / self.row).floor().max(0.0) as usize;
+        let end_row = ((bottom - self.y - self.scroll) / self.row).ceil().max(0.0) as usize;
+        ((first_row * self.columns).max(self.folder_count)
+            ..(end_row * self.columns).min(self.folder_count + self.count))
+            .filter(|index| {
+                let x = self.x + (index % self.columns) as f32 * (self.card + 8.0);
+                let y = self.y + self.scroll + (index / self.columns) as f32 * self.row;
+                x < right && x + self.card > left && y < bottom && y + self.row - 8.0 > top
+            })
+            .map(|index| index - self.folder_count)
+            .collect()
+    }
+}
+
+#[derive(Default)]
+struct BoxInput {
+    cursor: (f32, f32),
+    start: Option<(GridGeometry, (f32, f32), i32)>,
+    mode: i32,
+}
+
+impl BoxInput {
+    fn handle(
+        &mut self,
+        window: &MainWindow,
+        scale: f64,
+        event: &WindowEvent,
+        queue: &ActionQueue,
+    ) -> bool {
+        use slint::winit_030::winit::event::{ElementState, MouseButton};
+        let app = window.global::<App>();
+        let menu_open = app.get_toolbar_menu_open() || app.get_toolbox_open();
+        if menu_open && self.start.take().is_some() {
+            app.set_box_visible(false);
+        }
+        match event {
+            WindowEvent::ModifiersChanged(modifiers) => {
+                let state = modifiers.state();
+                self.mode = if state.control_key() {
+                    2
+                } else if state.shift_key() {
+                    1
+                } else {
+                    0
+                };
+            }
+            WindowEvent::Focused(false) | WindowEvent::KeyboardInput { .. }
+                if app.get_page() != 0 =>
+            {
+                self.start = None;
+                app.set_box_visible(false);
+            }
+            WindowEvent::Focused(false) => {
+                self.start = None;
+                app.set_box_visible(false);
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let position = position.to_logical::<f32>(scale);
+                self.cursor = (position.x, position.y);
+                if let Some((grid, anchor, _)) = self.start {
+                    let [x, y, right, bottom] = grid.box_rect(anchor, self.cursor);
+                    app.set_box_x(x);
+                    app.set_box_y(y);
+                    app.set_box_width(right - x);
+                    app.set_box_height(bottom - y);
+                    app.set_box_visible((right - x).max(bottom - y) >= 4.0);
+                    return true;
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if !menu_open
+                    && let Some(grid) = GridGeometry::from_app(&app)
+                    && grid.contains(self.cursor)
+                    && !grid.card_at(self.cursor)
+                {
+                    self.start = Some((grid, self.cursor, self.mode));
+                    app.set_focus_grid(app.get_focus_grid().wrapping_add(1));
+                    return true;
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if let Some((grid, anchor, mode)) = self.start.take() {
+                    app.set_box_visible(false);
+                    let indices = grid.intersecting(grid.box_rect(anchor, self.cursor));
+                    push(queue, move |state| state.select_browser_box(indices, SelectionMode::frame(mode)));
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
 pub fn wire(window: &MainWindow, queue: ActionQueue) {
     let pending = Rc::new(RefCell::new(Vec::new()));
     let timer = slint::Timer::default();
-    window.window().on_winit_window_event(move |_, event| {
+    #[cfg(windows)]
+    let hover = slint::Timer::default();
+    let window_ref = window.as_weak();
+    let selection = RefCell::new(BoxInput::default());
+    window.window().on_winit_window_event(move |native, event| {
+        if let Some(window) = window_ref.upgrade()
+            && selection.borrow_mut().handle(
+                &window,
+                f64::from(native.scale_factor()),
+                event,
+                &queue,
+            )
+        {
+            return EventResult::PreventDefault;
+        }
+        #[cfg(windows)]
+        if let Some(window) = window_ref.upgrade() {
+            match event {
+                WindowEvent::HoveredFile(_) => {
+                    let weak = window.as_weak();
+                    hover.start(
+                        slint::TimerMode::Repeated,
+                        Duration::from_millis(45),
+                        move || {
+                            if let Some(window) = weak.upgrade() {
+                                update_drop_target(&window, true);
+                            }
+                        },
+                    );
+                    update_drop_target(&window, true);
+                }
+                WindowEvent::HoveredFileCancelled => {
+                    hover.stop();
+                    window.global::<App>().set_drop_highlight("".into());
+                }
+                WindowEvent::MouseInput {
+                    state: slint::winit_030::winit::event::ElementState::Pressed,
+                    button:
+                        button @ (slint::winit_030::winit::event::MouseButton::Back
+                        | slint::winit_030::winit::event::MouseButton::Forward),
+                    ..
+                } => {
+                    let command = if *button == slint::winit_030::winit::event::MouseButton::Back {
+                        "back"
+                    } else {
+                        "forward"
+                    };
+                    window
+                        .global::<App>()
+                        .invoke_folder_navigation(command.into());
+                }
+                _ => {}
+            }
+        }
         let WindowEvent::DroppedFile(path) = event else {
             return EventResult::Propagate;
         };
+        if pending.borrow().is_empty() {
+            #[cfg(windows)]
+            if let Some(window) = window_ref.upgrade() {
+                hover.stop();
+                let app = window.global::<App>();
+                let last_target = app.get_drop_highlight();
+                let target = update_drop_target(&window, true);
+                let target = if target.is_empty() || target == app.get_folder_path() {
+                    last_target
+                } else {
+                    target
+                };
+                app.set_drop_highlight("".into());
+                app.set_drop_target(target);
+            }
+        }
         pending.borrow_mut().push(path.clone());
         let pending = Rc::clone(&pending);
         let queue = Rc::clone(&queue);
+        let weak = window_ref.clone();
         timer.start(
             slint::TimerMode::SingleShot,
             Duration::from_millis(45),
             move || {
                 let paths = std::mem::take(&mut *pending.borrow_mut());
-                push(&queue, move |state| state.drop_paths(paths));
+                let target = weak
+                    .upgrade()
+                    .map(|ui| {
+                        let app = ui.global::<App>();
+                        let target = app.get_drop_target();
+                        app.set_drop_target("".into());
+                        target
+                    })
+                    .unwrap_or_default();
+                push(&queue, move |state| {
+                    state.drop_on_library(paths, target.as_str(), false)
+                });
             },
         );
         EventResult::PreventDefault
     });
 }
 
+#[cfg(windows)]
+fn update_drop_target(window: &MainWindow, external: bool) -> slint::SharedString {
+    let app = window.global::<App>();
+    let point = crate::transfer::hwnd(window)
+        .and_then(|hwnd| crate::transfer::cursor_in_client(hwnd, window.window().scale_factor()))
+        .filter(|_| app.get_page() == 0);
+    let tree_target = point
+        .filter(|&(x, y)| {
+            app.get_browser_left_open()
+                && x >= 0.0
+                && x < app.get_tree_width().max(app.get_media_grid_left())
+                && y >= app.get_tree_top()
+                && y < app.get_tree_bottom()
+        })
+        .and_then(|(_, y)| {
+            let index = ((y - app.get_tree_top() - app.get_tree_scroll()) / 30.0).floor() as usize;
+            app.get_library_tree().row_data(index).filter(|row| row.available)
+                .map(|row| (index as i32, row.path))
+        });
+    let tree_index = tree_target.as_ref().map_or(-1, |(index, _)| *index);
+    let target = tree_target.map(|(_, path)| path).or_else(|| {
+            point.and_then(|(x, y)| {
+                if app.get_file_grid_prefix() > 0 {
+                    let grid = GridGeometry::from_app(&app).filter(|grid| grid.contains((x, y)))?;
+                    let index = grid.slot_at((x, y)).filter(|index| *index < grid.folder_count)?;
+                    return app.get_child_folders().row_data(index).map(|folder| folder.path);
+                }
+                if x < app.get_child_left()
+                    || x >= app.get_child_left() + app.get_child_width()
+                    || y < app.get_child_top()
+                    || y >= app.get_child_top() + app.get_child_height()
+                {
+                    return None;
+                }
+                let width = app.get_child_card_width();
+                let height = app.get_child_row_height();
+                if width <= 0.0 || height <= 8.0 {
+                    return None;
+                }
+                let x = x - app.get_child_left();
+                let y = y - app.get_child_top() - app.get_child_scroll();
+                if y < 0.0 || x % (width + 8.0) >= width || y % height >= height - 8.0 {
+                    return None;
+                }
+                let column = (x / (width + 8.0)) as usize;
+                let row = (y / height) as usize;
+                let columns = app.get_child_columns().max(1) as usize;
+                if column >= columns {
+                    return None;
+                }
+                app.get_child_folders()
+                    .row_data(row * columns + column)
+                    .map(|folder| folder.path)
+            })
+        })
+        .unwrap_or_default();
+    tracing::trace!(
+        ?point,
+        tree_width = app.get_tree_width(),
+        grid_left = app.get_media_grid_left(),
+        tree_top = app.get_tree_top(),
+        tree_bottom = app.get_tree_bottom(),
+        tree_scroll = app.get_tree_scroll(),
+        matched = !target.is_empty(),
+        "hit-tested file drop"
+    );
+    if app.get_drop_highlight() != target || app.get_drop_tree_index() != tree_index {
+        app.set_drop_tree_index(tree_index);
+        app.set_drop_highlight(target.clone());
+        window.window().request_redraw();
+    }
+    if target.is_empty()
+        && external
+        && point.is_some_and(|(x, y)| {
+            x >= app.get_media_grid_left()
+                && x < app.get_media_grid_right()
+                && y >= app.get_media_grid_top()
+                && y < app.get_media_grid_bottom()
+        })
+    {
+        return app.get_folder_path();
+    }
+    target
+}
+
+#[cfg(windows)]
+pub fn drag_out(window: &MainWindow, queue: &ActionQueue, paths: Vec<PathBuf>) {
+    let Some(hwnd) = crate::transfer::hwnd(window) else {
+        return;
+    };
+    let app = window.global::<App>();
+    app.set_drop_moving(true);
+    let weak = window.as_weak();
+    let result = crate::transfer::drag(hwnd, &paths, move || {
+        weak.upgrade()
+            .map(|window| update_drop_target(&window, false))
+            .unwrap_or_default()
+    });
+    app.set_drop_highlight("".into());
+    app.set_drop_moving(false);
+    match result {
+        Ok(target) if !target.is_empty() => {
+            push(queue, move |state| {
+                state.drop_on_library(paths, target.as_str(), true)
+            });
+        }
+        Ok(_) => {}
+        Err(error) => push(queue, move |state| {
+            state.toast(format!("无法开始拖拽：{error}"), true)
+        }),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn drag_out(_: &MainWindow, _: &ActionQueue, _: Vec<PathBuf>) {}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PathFilter {
+    Any,
+    Images,
+    Media,
+}
+
 pub(crate) fn collect_paths(
     inputs: Vec<PathBuf>,
     depth: u8,
     include_hidden: bool,
-    images_only: bool,
+    filter: PathFilter,
 ) -> Result<Vec<PathBuf>, String> {
     const MAX_FILES: usize = 200_000;
     let mut files = Vec::new();
@@ -74,7 +452,13 @@ pub(crate) fn collect_paths(
                     }
                 }
             }
-        } else if metadata.is_file() && (!images_only || ImageFormat::from_path(&path).is_some()) {
+        } else if metadata.is_file()
+            && match filter {
+                PathFilter::Any => true,
+                PathFilter::Images => ImageFormat::from_path(&path).is_some(),
+                PathFilter::Media => ImageFormat::from_media_path(&path).is_some(),
+            }
+        {
             match path.canonicalize() {
                 Ok(path) if seen.insert(path.clone()) => {
                     if files.len() == MAX_FILES {
@@ -92,12 +476,10 @@ pub(crate) fn collect_paths(
         }
     }
     if files.is_empty() {
-        return Err(failed.unwrap_or_else(|| {
-            if images_only {
-                "拖入的项目中没有可识别的图片".into()
-            } else {
-                "拖入的项目中没有可添加的文件".into()
-            }
+        return Err(failed.unwrap_or_else(|| match filter {
+            PathFilter::Any => "拖入的项目中没有可添加的文件".into(),
+            PathFilter::Images => "拖入的项目中没有可识别的图片".into(),
+            PathFilter::Media => "拖入的项目中没有可识别的图片或视频".into(),
         }));
     }
     Ok(files)
@@ -130,7 +512,7 @@ impl UiState {
         let generation = self.generation;
         let core = Arc::clone(&self.core);
         let settings = core.settings_snapshot();
-        let sort = self.sort.clone();
+        let sort = self.browser.sort.clone();
         let started = std::thread::Builder::new()
             .name("gimage-drop-browser".into())
             .spawn(move || {
@@ -139,7 +521,7 @@ impl UiState {
                     paths,
                     settings.effective_scan_depth(),
                     settings.include_hidden,
-                    true,
+                    PathFilter::Media,
                 )
                 .and_then(|paths| {
                     let files: Vec<_> = paths
@@ -147,7 +529,7 @@ impl UiState {
                         .filter_map(|path| {
                             let (size_bytes, modified) = file_version(&path).ok()?;
                             Some(ScannedFile {
-                                format: ImageFormat::from_path(&path)?,
+                                format: ImageFormat::from_media_path(&path)?,
                                 modified_ns: modified
                                     .duration_since(std::time::UNIX_EPOCH)
                                     .map_or(0, |time| time.as_nanos().min(i64::MAX as u128) as i64),
@@ -160,7 +542,7 @@ impl UiState {
                         .first()
                         .and_then(|file| file.path.parent())
                         .map(PathBuf::from)
-                        .ok_or("拖入的图片已不可访问")?;
+                        .ok_or("拖入的项目中没有可识别的图片或视频")?;
                     let id_offset = core
                         .reserve_temp_image_ids(files.len())
                         .ok_or("临时列表编号已用完，请重新启动应用")?;
@@ -231,25 +613,37 @@ impl UiState {
         let total = session.total;
         self.core.set_session(Some(session));
         *self.core.folder_watch.lock() = None;
-        self.pending_reload = None;
-        self.filter = ImageFilter::default();
+        self.browser.pending_reload = None;
+        self.browser.filter = ImageFilter::default();
         self.set_marked(HashSet::new());
-        self.selection_anchor = None;
+        self.browser.selection_anchor = None;
         self.clear_selection();
         self.clear_preview_buffer();
         self.set_page(0);
-        self.preview = PreviewState {
+        self.browser.preview = PreviewState {
             seq: 0,
             id: -1,
             width: 0,
             height: 0,
             detail_requested: false,
         };
+        self.browser.folder_covers.clear();
+        self.browser.child_folder_model.set_vec(Vec::new());
+        self.browser.folder_metadata_revision = self.browser.folder_metadata_revision.wrapping_add(1);
+        self.browser.descendant_source = false;
+        self.browser.query_pending = false;
+        self.browser.visible_folders = 0..0;
         let app = self.ui.global::<App>();
         app.set_preview_id(-1);
         app.set_temporary_browser(true);
+        app.set_child_folders(ModelRc::default());
+        app.set_file_grid_prefix(0);
+        app.set_selected_child_folder("".into());
+        app.set_child_folder_scope("".into());
+        app.set_show_descendants(false);
         app.set_folder_name("临时文件列表".into());
         app.set_folder_path("".into());
+        app.set_can_go_up(false);
         app.set_scanning(false);
         app.set_search_text("".into());
         app.set_favorites_only(false);
@@ -264,5 +658,41 @@ impl UiState {
         if preview && let Some(id) = first {
             self.open_preview(id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GridGeometry;
+
+    #[test]
+    fn box_hit_testing_handles_scroll_partial_rows_and_gaps() {
+        let grid = GridGeometry {
+            x: 100.0,
+            y: 80.0,
+            width: 320.0,
+            height: 250.0,
+            scroll: -50.0,
+            card: 100.0,
+            row: 100.0,
+            columns: 3,
+            folder_count: 0,
+            count: 5,
+        };
+        assert!(grid.card_at((110.0, 85.0)));
+        assert!(!grid.card_at((204.0, 85.0)));
+        assert!(!grid.card_at((350.0, 165.0)));
+        assert_eq!(
+            grid.intersecting(grid.box_rect((415.0, 220.0), (198.0, 86.0))),
+            vec![0, 1, 2, 3, 4]
+        );
+        assert_eq!(
+            grid.intersecting(grid.box_rect((310.0, 270.0), (214.0, 132.0))),
+            vec![4]
+        );
+        let mixed = GridGeometry { folder_count: 2, ..grid };
+        assert_eq!(mixed.slot_at((110.0, 85.0)), Some(0));
+        assert_eq!(mixed.slot_at((330.0, 85.0)), Some(2));
+        assert_eq!(mixed.intersecting([105.0, 83.0, 415.0, 110.0]), vec![0]);
     }
 }

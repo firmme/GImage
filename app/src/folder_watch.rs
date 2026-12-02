@@ -1,8 +1,9 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gimage_core::types::SCANNABLE_EXTENSIONS;
+use gimage_core::ImageFormat;
 use notify::event::{CreateKind, ModifyKind, RemoveKind};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::Mutex;
@@ -14,33 +15,85 @@ pub struct FolderWatch {
     path: PathBuf,
     depth: u8,
     generation: u64,
-    pending: Arc<Mutex<Option<(Instant, Instant)>>>,
+    pending: Arc<Mutex<Option<PendingChanges>>>,
     _watcher: RecommendedWatcher,
+}
+
+#[derive(Debug, Default)]
+pub struct FolderChanges {
+    paths: HashSet<PathBuf>,
+    unknown: bool,
+}
+
+impl FolderChanges {
+    pub fn all() -> Self {
+        Self {
+            unknown: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn path(path: PathBuf) -> Self {
+        Self {
+            paths: HashSet::from([path]),
+            unknown: false,
+        }
+    }
+
+    pub fn affects(&self, folder: &Path) -> bool {
+        self.unknown
+            || self
+                .paths
+                .iter()
+                .any(|path| folder.starts_with(path) || path.parent() == Some(folder))
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.unknown |= other.unknown;
+        self.paths.extend(other.paths);
+        if self.unknown || self.paths.len() > 2048 {
+            *self = Self::all();
+        }
+    }
+}
+
+struct PendingChanges {
+    first: Instant,
+    last: Instant,
+    changed: FolderChanges,
 }
 
 impl FolderWatch {
     pub fn new(path: &Path, depth: u8, generation: u64) -> notify::Result<Self> {
         let canonical = std::fs::canonicalize(path).map_err(notify::Error::io)?;
         let watch_root = canonical.clone();
+        let watched_depth = depth.max(1);
         let pending = Arc::new(Mutex::new(None));
         let changes = Arc::clone(&pending);
         let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
-            match event {
-                Ok(event) if !affects_catalog(&event, &watch_root, depth) => return,
-                Ok(_) => {}
-                Err(error) => tracing::warn!(%error, "directory watch error"),
-            }
+            let update = match event {
+                Ok(event) if !affects_catalog(&event, &watch_root, watched_depth) => return,
+                Ok(event) if !event.need_rescan() && !event.paths.is_empty() => FolderChanges {
+                    paths: event.paths.into_iter().collect(),
+                    unknown: false,
+                },
+                Ok(_) => FolderChanges::all(),
+                Err(error) => {
+                    tracing::warn!(%error, "directory watch error");
+                    FolderChanges::all()
+                }
+            };
             let now = Instant::now();
             let mut pending = changes.lock();
-            let (first, _) = pending.unwrap_or((now, now));
-            *pending = Some((first, now));
+            let pending = pending.get_or_insert_with(|| PendingChanges {
+                first: now,
+                last: now,
+                changed: FolderChanges::default(),
+            });
+            pending.last = now;
+            pending.changed.merge(update);
         })?;
-        let mode = if depth > 0 {
-            RecursiveMode::Recursive
-        } else {
-            RecursiveMode::NonRecursive
-        };
-        watcher.watch(&canonical, mode)?;
+        watcher.watch(&canonical, RecursiveMode::Recursive)?;
         Ok(Self {
             path: path.to_owned(),
             depth,
@@ -59,19 +112,22 @@ impl FolderWatch {
         self.pending.lock().take();
     }
 
-    pub fn take_due(&self, generation: u64, now: Instant) -> bool {
+    pub fn rebind_generation(&mut self, generation: u64) {
+        self.generation = generation;
+    }
+
+    pub fn take_due(&self, generation: u64, now: Instant) -> Option<FolderChanges> {
         if self.generation != generation {
-            return false;
+            return None;
         }
         let mut pending = self.pending.lock();
-        if pending.is_some_and(|(first, last)| {
-            now.saturating_duration_since(last) >= QUIET
-                || now.saturating_duration_since(first) >= MAX_WAIT
+        if pending.as_ref().is_some_and(|changes| {
+            now.saturating_duration_since(changes.last) >= QUIET
+                || now.saturating_duration_since(changes.first) >= MAX_WAIT
         }) {
-            pending.take();
-            return true;
+            return pending.take().map(|changes| changes.changed);
         }
-        false
+        None
     }
 }
 
@@ -101,14 +157,6 @@ fn affects_catalog(event: &Event, root: &Path, depth: u8) -> bool {
             if name.starts_with(".gimage-tmp-") && name.ends_with(".tmp") {
                 return false;
             }
-            structural
-                || path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| {
-                        SCANNABLE_EXTENSIONS
-                            .iter()
-                            .any(|known| known.eq_ignore_ascii_case(ext))
-                    })
+            structural || ImageFormat::from_media_path(path).is_some()
         })
 }

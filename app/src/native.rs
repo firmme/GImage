@@ -1,6 +1,17 @@
 #[cfg(not(windows))]
 use std::path::Path;
 
+pub fn set_window_shadow(window: &slint::Window, enabled: bool) {
+    #[cfg(windows)]
+    {
+        use slint::winit_030::{WinitWindowAccessor, winit::platform::windows::WindowExtWindows};
+
+        let _ = window.with_winit_window(|native| native.set_undecorated_shadow(enabled));
+    }
+    #[cfg(not(windows))]
+    let _ = (window, enabled);
+}
+
 #[cfg(windows)]
 mod windows {
     use std::cell::RefCell;
@@ -442,6 +453,16 @@ mod windows {
         })
     }
 
+    pub fn open_default(path: &Path) -> Result<(), String> {
+        let path = wide(OsStr::new(&crate::util::display_path(path)));
+        let open = wide(OsStr::new("open"));
+        let result = unsafe {
+            ShellExecuteW(owner() as HWND, open.as_ptr(), path.as_ptr(), ptr::null(), ptr::null(), 1)
+        } as isize;
+        if result <= 32 { return Err(format!("无法用默认应用打开（{result}）")); }
+        Ok(())
+    }
+
     pub fn open_with(path: &Path) -> Result<(), String> {
         let path = wide(OsStr::new(&crate::util::display_path(path)));
         let info = OPENASINFO {
@@ -616,6 +637,15 @@ pub fn rename_without_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(not(windows))]
 pub fn choose_color(_: slint::Color) -> Option<slint::Color> {
     None
+}
+
+#[cfg(not(windows))]
+pub fn open_default(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let command = "open";
+    #[cfg(not(target_os = "macos"))]
+    let command = "xdg-open";
+    std::process::Command::new(command).arg(path).spawn().map(|_| ()).map_err(|error| error.to_string())
 }
 
 #[cfg(not(windows))]

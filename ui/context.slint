@@ -8,6 +8,7 @@ export struct MenuCommand {
     action: string,
     shown: bool,
     divider: bool,
+    hint: string,
 }
 
 export component IconMenu inherits Rectangle {
@@ -17,41 +18,50 @@ export component IconMenu inherits Rectangle {
     in property <int> overflow-count: 0;
     in property <string> active-action: "";
     in property <string> heading: "";
+    in property <int> palette-index: -1;
     in property <[MenuCommand]> overflow;
+    out property <bool> open: popup.is-open;
     callback chosen(string);
     property <length> menu-x;
     property <length> menu-y;
     property <bool> showing-overflow: false;
-    property <length> anchor-x;
-    property <length> anchor-y;
-    property <length> menu-height: root.shown-count * 29px + 10px + (root.heading != "" ? 26px : 0px);
+    property <length> submenu-row-y;
+    property <length> menu-height: root.shown-count * 29px + 10px + (root.heading != "" ? 26px : 0px) + (root.palette-index >= 0 ? 34px : 0px);
     property <length> submenu-height: root.overflow-count * 29px + 10px;
     property <bool> submenu-left: false;
     property <length> menu-offset: root.submenu-left ? root.menu-width : 0px;
-    property <length> submenu-y: min(root.menu-height - 34px, max(0px, App.window-height - root.absolute-position.y - root.menu-y - root.submenu-height - 4px));
+    property <length> submenu-limit-y: App.window-height - root.absolute-position.y - root.menu-y - root.submenu-height - 4px;
+    property <length> submenu-y: min(root.submenu-row-y, root.submenu-limit-y);
+    property <length> popup-offset-y: root.overflow-count > 0 ? min(0px, root.submenu-limit-y) : 0px;
 
     public function show-at(x: length, y: length) {
-        root.showing-overflow = false;
-        root.anchor-x = x;
-        root.anchor-y = y;
-        root.place-menu();
-        popup.show();
+        root.open-menu(root.absolute-position.x + x, root.absolute-position.y + y, false);
     }
 
-    function place-menu() {
-        root.menu-x = clamp(root.absolute-position.x + root.anchor-x, 4px, max(4px, App.window-width - root.menu-width - 4px)) - root.absolute-position.x;
-        root.submenu-left = root.overflow-count > 0 && root.absolute-position.x + root.menu-x + 2 * root.menu-width > App.window-width - 4px;
-        if (root.submenu-left) {
-            root.menu-x = max(root.menu-x, 4px + root.menu-width - root.absolute-position.x);
-        }
-        root.menu-y = clamp(root.absolute-position.y + root.anchor-y, 4px, max(4px, App.window-height - max(root.menu-height, root.submenu-height) - 4px)) - root.absolute-position.y;
+    public function show-at-pointer(x: length, y: length) {
+        root.open-menu(x, y, true);
+    }
+
+    function open-menu(x: length, y: length, from-pointer: bool) {
+        root.showing-overflow = false;
+        root.submenu-row-y = 0px;
+        let max-x = max(4px, App.window-width - root.menu-width - 4px);
+        let max-y = max(4px, App.window-height - root.menu-height - 4px);
+        let left = from-pointer && x > max-x ? x - root.menu-width : x;
+        let top = from-pointer && y > max-y && y - root.menu-height >= 4px ? y - root.menu-height : y;
+
+        let bounded-x = clamp(left, 4px, max-x);
+        root.submenu-left = root.overflow-count > 0 && bounded-x + root.menu-width > max-x;
+        root.menu-x = bounded-x - root.absolute-position.x;
+        root.menu-y = clamp(top, 4px, max-y) - root.absolute-position.y;
+        popup.show();
     }
 
     popup := PopupWindow {
         x: root.menu-x - root.menu-offset;
-        y: root.menu-y;
+        y: root.menu-y + root.popup-offset-y;
         width: root.overflow-count > 0 ? 2 * root.menu-width : root.menu-width;
-        height: max(root.menu-height, root.submenu-y + root.submenu-height);
+        height: max(root.menu-height, root.overflow-count > 0 ? root.submenu-y + root.submenu-height : 0px) - root.popup-offset-y;
         close-policy: close-on-click-outside;
         forward-focus: menu-focus;
         menu-focus := FocusScope {
@@ -68,6 +78,7 @@ export component IconMenu inherits Rectangle {
             }
             Rectangle {
                 x: root.menu-offset;
+                y: -root.popup-offset-y;
                 width: root.menu-width;
                 height: root.menu-height;
                 background: Theme.elevated;
@@ -86,6 +97,54 @@ export component IconMenu inherits Rectangle {
                         }
                         Rectangle { x: 8px; y: parent.height - 2px; width: parent.width - 16px; height: 1px; background: Theme.border-strong; }
                     }
+                    if root.palette-index >= 0: Rectangle {
+                        height: 34px;
+                        HorizontalLayout {
+                            width: parent.width;
+                            height: parent.height;
+                            padding-left: 4px;
+                            padding-right: 4px;
+                            for swatch[index] in App.folder-colors: chip := Rectangle {
+                                height: 34px;
+                                horizontal-stretch: 1;
+                                property <string> label: ["默认颜色", "红色", "橙色", "黄色", "绿色", "青色", "蓝色", "紫色", "粉色"][index];
+                                accessible-role: button;
+                                accessible-label: chip.label;
+                                accessible-action-default => { chip.apply(); }
+                                function apply() {
+                                    root.chosen("color-" + index);
+                                    popup.close();
+                                }
+                                Rectangle {
+                                    width: 16px; height: 16px;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 8px;
+                                    background: swatch;
+                                    border-width: index == root.palette-index || hit.has-hover || keys.has-focus ? 2px : 0px;
+                                    border-color: Theme.text;
+                                    if index == root.palette-index: Icon {
+                                        name: "check"; size: 10px; x: 3px; y: 3px; tint: #242932;
+                                    }
+                                }
+                                keys := FocusScope {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    key-pressed(event) => {
+                                        if (event.text == Key.Return || event.text == " ") { chip.apply(); return accept; }
+                                        return reject;
+                                    }
+                                }
+                                hit := TouchArea {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    mouse-cursor: pointer;
+                                    clicked => { chip.apply(); }
+                                    Tooltip { text: @markdown("\{chip.label}"); }
+                                }
+                            }
+                        }
+                    }
                     for command in root.commands: command-row := Rectangle {
                         visible: command.shown;
                         height: command.shown ? 29px : 0px;
@@ -95,6 +154,7 @@ export component IconMenu inherits Rectangle {
                         accessible-action-default => { command-row.invoke(); }
                         function invoke() {
                             if (command.action == "__submenu") {
+                                root.submenu-row-y = self.y;
                                 root.showing-overflow = true;
                             } else {
                                 root.chosen(command.action);
@@ -132,6 +192,12 @@ export component IconMenu inherits Rectangle {
                                     horizontal-stretch: 1;
                                     overflow: elide;
                                 }
+                                if command.hint != "": Text {
+                                    text: command.hint;
+                                    color: Theme.text-dim;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                }
                                 if command.action == "__submenu": Rectangle {
                                     width: 16px;
                                     Icon { name: root.submenu-left ? "previous" : "next"; size: 13px; y: (parent.height - self.height) / 2; }
@@ -153,7 +219,10 @@ export component IconMenu inherits Rectangle {
                                     height: parent.height;
                                     mouse-cursor: pointer;
                                     changed has-hover => {
-                                        if (self.has-hover) { root.showing-overflow = command.action == "__submenu"; }
+                                        if (self.has-hover) {
+                                            root.submenu-row-y = command-row.y;
+                                            root.showing-overflow = command.action == "__submenu";
+                                        }
                                     }
                                     clicked => { command-row.invoke(); }
                                 }
@@ -164,7 +233,7 @@ export component IconMenu inherits Rectangle {
             }
             if root.showing-overflow: Rectangle {
                 x: root.submenu-left ? 0px : root.menu-width;
-                y: root.submenu-y;
+                y: root.submenu-y - root.popup-offset-y;
                 width: root.menu-width;
                 height: root.submenu-height;
                 background: Theme.elevated;
@@ -182,7 +251,7 @@ export component IconMenu inherits Rectangle {
                         accessible-role: button;
                         accessible-label: command.label;
                         accessible-action-default => { root.chosen(command.action); popup.close(); }
-                        Icon { name: command.icon; size: 15px; x: 9px; y: (parent.height - self.height) / 2; }
+                        if command.icon != "": Icon { name: command.icon; size: 15px; x: 9px; y: (parent.height - self.height) / 2; }
                         Text {
                             x: 34px; width: parent.width - 42px; height: parent.height;
                             text: command.label; color: Theme.text; font-size: 13px;
@@ -213,29 +282,69 @@ export component IconMenu inherits Rectangle {
 
 export component FileMenu inherits IconMenu {
     in property <int> file-id: -1;
-    property <bool> has-overflow: App.context-browse == 1 || App.context-convert == 1 || App.context-rename == 1;
-    shown-count: 8 + (App.context-browse == 0 ? 1 : 0)
-        + (App.context-convert == 0 ? 1 : 0) + (App.context-rename == 0 ? 1 : 0) + (root.has-overflow ? 1 : 0);
+    in property <bool> video: false;
+    in property <bool> hidden: false;
+    property <bool> has-overflow: App.context-browse == 1 || (!root.video && App.context-convert == 1) || App.context-rename == 1;
+    shown-count: (root.video ? 11 : 13) + (App.context-browse == 0 ? 1 : 0)
+        + (!root.video && App.context-convert == 0 ? 1 : 0) + (App.context-rename == 0 ? 1 : 0) + (root.has-overflow ? 1 : 0);
     overflow-count: (App.context-browse == 1 ? 1 : 0)
-        + (App.context-convert == 1 ? 1 : 0) + (App.context-rename == 1 ? 1 : 0);
+        + (!root.video && App.context-convert == 1 ? 1 : 0) + (App.context-rename == 1 ? 1 : 0);
     commands: [
-        { label: "浏览图片", icon: "image", action: "preview", shown: App.context-browse == 0 },
-        { label: "转换图片", icon: "convert", action: "context-convert", shown: App.context-convert == 0 },
+        { label: "预览素材", icon: "image", action: "preview", shown: App.context-browse == 0 },
+        { label: "转换图片", icon: "convert", action: "context-convert", shown: !root.video && App.context-convert == 0 },
         { label: "批量重命名", icon: "rename", action: "context-rename", shown: App.context-rename == 0 },
-        { label: "编辑与标注", icon: "edit", action: "edit", shown: true },
+        { label: "编辑与标注", icon: "edit", action: "edit", shown: !root.video },
         { label: "使用默认应用打开", icon: "external", action: "open", shown: true },
-        { label: "复制文件", icon: "copy", action: "copy-file", shown: true, divider: true },
-        { label: "复制图片", icon: "image", action: "copy-image", shown: true },
+        { label: "在资源管理器中显示", icon: "folder", action: "reveal", hint: "Ctrl+Enter", shown: true },
+        { label: "全屏预览", icon: "fullscreen", action: "fullscreen", shown: true },
+        { label: "重命名", icon: "rename", action: "rename", hint: "Ctrl+R", shown: true, divider: true },
+        { label: "复制文件", icon: "copy", action: "copy-file", hint: "Ctrl+C", shown: true },
+        { label: "复制图片", icon: "image", action: "copy-image", shown: !root.video },
         { label: "复制文件名", icon: "text", action: "copy-name", shown: true },
         { label: "复制完整路径", icon: "link", action: "copy-path", shown: true },
-        { label: "在资源管理器中显示", icon: "folder", action: "reveal", shown: true, divider: true },
-        { label: "导出副本", icon: "export", action: "export", shown: true },
+        { label: "设为文件夹封面", icon: "image", action: "cover", shown: true, divider: true },
+        { label: root.hidden ? "恢复显示素材" : "隐藏该素材", icon: "eye", action: "hide", shown: true },
+        { label: "导出副本…", icon: "export", action: "export", shown: true },
+        { label: "删除", icon: "trash", action: "recycle", hint: "Del", shown: true, divider: true },
         { label: "GImage 工具", icon: "grid", action: "__submenu", shown: root.has-overflow, divider: true },
     ];
     overflow: [
-        { label: "浏览图片", icon: "image", action: "preview", shown: App.context-browse == 1 },
-        { label: "转换图片", icon: "convert", action: "context-convert", shown: App.context-convert == 1 },
+        { label: "预览素材", icon: "image", action: "preview", shown: App.context-browse == 1 },
+        { label: "转换图片", icon: "convert", action: "context-convert", shown: !root.video && App.context-convert == 1 },
         { label: "批量重命名", icon: "rename", action: "context-rename", shown: App.context-rename == 1 },
     ];
     chosen(action) => { App.file-action(root.file-id, action); }
+}
+
+export component DirectoryMenu inherits IconMenu {
+    in property <string> directory;
+    in property <bool> tree: false;
+    in property <bool> pinned: false;
+    in property <int> color-index: 0;
+    menu-width: 245px;
+    in property <bool> shortcut: false;
+    in property <bool> sort-library-roots: false;
+    shown-count: root.shortcut ? 2 : root.tree ? 9 : 7;
+    overflow-count: root.shortcut ? 0 : 4;
+    palette-index: root.color-index;
+    commands: [
+        { label: "新建子文件夹…", icon: "plus", action: "new-child", hint: "Ctrl+Shift+N", shown: !root.shortcut },
+        { label: "重命名…", icon: "rename", action: "rename", hint: "Ctrl+R", shown: !root.shortcut },
+        { label: "同级排序", icon: "asc", action: "__submenu", shown: !root.shortcut },
+        { label: "在资源管理器中打开", icon: "external", action: "open", hint: "Ctrl+Enter", shown: true, divider: true },
+        { label: root.pinned ? "取消置顶" : "置顶到资源库", icon: "pin", action: "pin", shown: true },
+        { label: "展开／收起同级文件夹", icon: "depth", action: "siblings", hint: "Ctrl+/", shown: root.tree && !root.shortcut },
+        { label: "展开／收起所有文件夹", icon: "depth", action: "expand-all", hint: "/", shown: root.tree && !root.shortcut },
+        { label: "导出文件夹…", icon: "export", action: "export", shown: !root.shortcut },
+        { label: "删除", icon: "trash", action: "recycle", hint: "Del", shown: !root.shortcut, divider: true },
+    ];
+    overflow: [
+        { label: "名称 A–Z", action: "sort-name-asc", shown: true },
+        { label: "名称 Z–A", action: "sort-name-desc", shown: true },
+        { label: "修改时间从新到旧", action: "sort-time-desc", shown: true },
+        { label: "修改时间从旧到新", action: "sort-time-asc", shown: true },
+    ];
+    chosen(action) => {
+        App.directory-action(root.directory, root.sort-library-roots && (action == "sort-name-asc" || action == "sort-name-desc" || action == "sort-time-desc" || action == "sort-time-asc") ? "root-" + action : action);
+    }
 }

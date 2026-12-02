@@ -92,7 +92,7 @@ impl UiState {
         }
         self.conversion.waiting_for_scan = false;
         self.conversion.initial_loading = true;
-        let marked = self.marked.clone();
+        let marked = self.browser.marked.clone();
         app.set_convert_selected_only(!marked.is_empty());
         app.set_convert_loading(true);
         let core = Arc::clone(&self.core);
@@ -107,6 +107,7 @@ impl UiState {
                     crate::core::collect_filtered_images(&core, &session, 0).map(|images| {
                         images
                             .into_iter()
+                            .filter(|image| !image.format.is_video())
                             .filter(|image| marked.is_empty() || marked.contains(&image.id))
                             .map(|image| TaskItem {
                                 id: image.id,
@@ -153,7 +154,7 @@ impl UiState {
                     paths,
                     settings.effective_scan_depth(),
                     settings.include_hidden,
-                    true,
+                    super::drop_files::PathFilter::Images,
                 )
                 .map(|paths| {
                     let catalog = core.catalog.lock();
@@ -222,7 +223,7 @@ impl UiState {
                 path: display_path(&item.path).into(),
             })
             .collect();
-        let initial = self
+        let initial = self.browser
             .selected
             .and_then(|id| self.conversion.files.iter().position(|item| item.id == id))
             .unwrap_or(0);

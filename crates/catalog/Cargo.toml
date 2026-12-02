@@ -7,6 +7,7 @@ license.workspace = true
 description = "Folder scanner and SQLite metadata index"
 
 [dependencies]
+serde_json.workspace = true
 gimage-core.workspace = true
 rusqlite.workspace = true
 walkdir.workspace = true

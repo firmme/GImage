@@ -48,17 +48,64 @@ pub fn export_image(
     let image = transform_export(image, &options, None)
         .map_err(|message| EngineError::encode(&destination, message))?;
 
-    let bytes = write_atomic(
-        engine,
-        &image,
-        options.format,
-        options.quality,
-        &destination,
-    )?;
-    Ok(ExportStatus::Written(ExportOutcome {
-        path: destination,
-        bytes,
-    }))
+    let (temp, bytes) = stage_export(engine, &image, options.format, options.quality, &destination)?;
+    commit_export(temp, bytes, request, destination, options.output)
+}
+
+fn commit_export(
+    mut temp: TempDestination,
+    bytes: u64,
+    request: &ExportRequest,
+    mut destination: PathBuf,
+    policy: OutputPolicy,
+) -> Result<ExportStatus, EngineError> {
+    for _ in 0..64 {
+        ensure_not_source(&request.source, &destination)?;
+        let commit = match policy {
+            OutputPolicy::Overwrite => fs::rename(temp.path(), &destination),
+            _ => publish_without_replace(temp.path(), &destination),
+        };
+        match commit {
+            Ok(()) => {
+                if policy == OutputPolicy::Overwrite || cfg!(windows) {
+                    temp.disarm();
+                }
+                return Ok(ExportStatus::Written(ExportOutcome { path: destination, bytes }));
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => match policy {
+                OutputPolicy::SkipExisting => return Ok(ExportStatus::Skipped),
+                OutputPolicy::AutoRename => destination = unique_destination(&request.destination),
+                OutputPolicy::Overwrite => return Err(EngineError::io(&destination, error)),
+            },
+            Err(error) => return Err(EngineError::io(&destination, error)),
+        }
+    }
+    Err(EngineError::io(&destination, io::Error::new(io::ErrorKind::AlreadyExists, "无法找到可用的导出文件名")))
+}
+
+#[cfg(windows)]
+fn publish_without_replace(source: &Path, target: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::MoveFileW;
+    use windows::core::PCWSTR;
+
+    let wide_path = |path: &Path| -> io::Result<Vec<u16>> {
+        let parent = path.parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let name = path.file_name().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let path = fs::canonicalize(parent)?.join(name);
+        Ok(path.as_os_str().encode_wide().chain(Some(0)).collect())
+    };
+    let source = wide_path(source)?;
+    let target = wide_path(target)?;
+    unsafe { MoveFileW(PCWSTR(source.as_ptr()), PCWSTR(target.as_ptr())) }
+        .map_err(|error| io::Error::from_raw_os_error((error.code().0 & 0xffff) as i32))
+}
+
+#[cfg(not(windows))]
+fn publish_without_replace(source: &Path, target: &Path) -> io::Result<()> {
+    fs::hard_link(source, target)
 }
 
 pub fn transform_export(image: RgbaImage, options: &ExportOptions, preview_edge: Option<u32>) -> Result<RgbaImage, &'static str> {
@@ -203,11 +250,25 @@ pub fn write_atomic_checked(
     destination: &Path,
     check_destination: impl FnOnce() -> Result<(), EngineError>,
 ) -> Result<u64, EngineError> {
+    let (mut temp, bytes) = stage_export(engine, image, format, quality, destination)?;
+    check_destination()?;
+    fs::rename(temp.path(), destination).map_err(|error| EngineError::io(destination, error))?;
+    temp.disarm();
+    Ok(bytes)
+}
+
+fn stage_export(
+    engine: &dyn ImageEngine,
+    image: &RgbaImage,
+    format: ExportFormat,
+    quality: u8,
+    destination: &Path,
+) -> Result<(TempDestination, u64), EngineError> {
     let parent = destination
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let mut temp = TempDestination::create(parent)?;
+    let temp = TempDestination::create(parent)?;
 
     engine.encode(image, format, quality, temp.path())?;
 
@@ -221,11 +282,7 @@ pub fn write_atomic_checked(
         file.metadata().map_err(|error| EngineError::io(temp.path(), error))?.len()
     };
 
-    check_destination()?;
-    fs::rename(temp.path(), destination).map_err(|error| EngineError::io(destination, error))?;
-    temp.disarm();
-
-    Ok(bytes)
+    Ok((temp, bytes))
 }
 
 /// A unique temp file in the destination directory that deletes itself unless
@@ -325,5 +382,54 @@ fn paths_equal(first: &Path, second: &Path) -> bool {
     #[cfg(not(windows))]
     {
         first == second
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn no_replace_publish_accepts_long_windows_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let nested = (0..6).fold(temp.path().to_owned(), |path, _| path.join("a".repeat(50)));
+        fs::create_dir_all(&nested).unwrap();
+        let source = nested.join("staged.tmp");
+        let target = nested.join("output.png");
+        fs::write(&source, b"image").unwrap();
+        publish_without_replace(&source, &target).unwrap();
+        assert_eq!(fs::read(target).unwrap(), b"image");
+    }
+
+    #[test]
+    fn publishing_two_staged_exports_keeps_the_first_destination() {
+        for policy in [OutputPolicy::SkipExisting, OutputPolicy::AutoRename] {
+            let dir = tempfile::tempdir().unwrap();
+            let requested = dir.path().join("output.png");
+            let request = ExportRequest {
+                source: dir.path().join("source.png"),
+                destination: requested.clone(),
+                params: Default::default(),
+                options: Default::default(),
+            };
+            let first = TempDestination::create(dir.path()).unwrap();
+            let second = TempDestination::create(dir.path()).unwrap();
+            fs::write(first.path(), b"first").unwrap();
+            fs::write(second.path(), b"second").unwrap();
+
+            // Both jobs chose the same free destination before encoding.
+            assert!(matches!(commit_export(first, 5, &request, requested.clone(), policy).unwrap(),
+                ExportStatus::Written(_)));
+            let later = commit_export(second, 6, &request, requested.clone(), policy).unwrap();
+            assert_eq!(fs::read(requested).unwrap(), b"first");
+            match (policy, later) {
+                (OutputPolicy::SkipExisting, ExportStatus::Skipped) => {}
+                (OutputPolicy::AutoRename, ExportStatus::Written(output)) => {
+                    assert_eq!(fs::read(output.path).unwrap(), b"second");
+                }
+                (_, unexpected) => panic!("unexpected export result: {unexpected:?}"),
+            }
+        }
     }
 }

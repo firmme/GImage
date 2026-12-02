@@ -1673,7 +1673,7 @@ dependencies = [
 
 [[package]]
 name = "gimage-app"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1688,6 +1688,7 @@ dependencies = [
  "kamadak-exif",
  "notify",
  "parking_lot",
+ "raw-window-handle",
  "rfd",
  "semver",
  "serde",
@@ -1698,12 +1699,15 @@ dependencies = [
  "time",
  "tracing",
  "tracing-subscriber",
+ "walkdir",
+ "windows",
+ "windows-core",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "gimage-cache"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "gimage-core",
  "image",
@@ -1712,10 +1716,11 @@ dependencies = [
 
 [[package]]
 name = "gimage-catalog"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "gimage-core",
  "rusqlite",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
@@ -1724,7 +1729,7 @@ dependencies = [
 
 [[package]]
 name = "gimage-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "regex",
  "serde",
@@ -1734,7 +1739,7 @@ dependencies = [
 
 [[package]]
 name = "gimage-engine"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "ab_glyph",
  "flate2",
@@ -1752,7 +1757,7 @@ dependencies = [
 
 [[package]]
 name = "gimage-task-queue"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "gimage-core",
 ]

@@ -9,6 +9,8 @@ export struct ImageCell {
     /// 0 = loading, 1 = ready, 2 = failed/unreadable
     state: int,
     favorite: bool,
+    video: bool,
+    hidden: bool,
 }
 
 export struct GridRow {
@@ -54,6 +56,41 @@ export struct FormatChip {
     active: bool,
 }
 
+export struct LibraryRow {
+    name: string,
+    path: string,
+    depth: int,
+    expanded: bool,
+    has-children: bool,
+    color-index: int,
+    pinned: bool,
+    available: bool,
+    shortcut: bool,
+}
+
+export struct WatchDirectoryRow {
+    path: string,
+    status: string,
+    recursive: bool,
+}
+
+export struct InboxRow {
+    name: string,
+    source: string,
+    thumb: image,
+    video: bool,
+    marked: bool,
+}
+
+export struct ChildFolder {
+    name: string,
+    path: string,
+    media: int,
+    color-index: int,
+    pinned: bool,
+    covers: [image],
+}
+
 export struct FormatOption {
     label: string,
 }
@@ -64,14 +101,30 @@ export global App {
     callback page-requested(int);
     in-out property <bool> fullscreen: false;
     in-out property <bool> preview-chrome: true;
+    in-out property <bool> toolbar-menu-open: false;
+    in-out property <bool> toolbox-open: false;
+    in-out property <bool> toolbox-pinned: false;
+    in-out property <bool> toolbox-panel-hovered: false;
+    in-out property <length> toolbox-x: 0px;
+    in-out property <length> toolbox-y: 0px;
+    in-out property <int> preview-pointer-motion: 0;
+    in-out property <[ImageCell]> preview-items: [];
     in-out property <float> dpi-scale: 1;
     in-out property <length> window-width: 1360px;
     in-out property <length> window-height: 860px;
     callback exit-requested();
 
+    in-out property <int> inbox-count: 0;
+    in-out property <[WatchDirectoryRow]> watch-directories: [];
+    callback open-inbox();
+    callback add-watch-directory();
+    callback remove-watch-directory(string);
+    callback set-watch-recursive(string, bool);
+
     // ---- library ----------------------------------------------------------
     in-out property <string> folder-name: "未打开文件夹";
     in-out property <string> folder-path: "";
+    in-out property <bool> can-go-up: false;
     in-out property <bool> temporary-browser: false;
     out property <bool> has-browser-source: folder-path != "" || temporary-browser;
     in-out property <bool> browser-left-open: true;
@@ -86,7 +139,73 @@ export global App {
     in-out property <bool> favorites-only: false;
     in-out property <int> columns: 4;
     in-out property <[GridRow]> grid-rows: [];
+    in-out property <int> file-grid-prefix: 0;
+    in-out property <[ChildFolder]> child-folders: [];
+    in-out property <string> selected-child-folder: "";
+    in-out property <string> child-folder-scope: "";
+    callback select-child-folder(string);
+    callback directory-action(string, string);
+    callback toggle-hidden-assets();
+    in-out property <bool> show-hidden-assets: false;
+    out property <[color]> folder-colors: [#a4a8af, #fe7978, #f4ae6c, #f2d55e, #a0d96e, #70d1c7, #86b7ff, #bb94f7, #e584be];
+    callback folder-viewport(int, int);
+    in-out property <bool> show-descendants: false;
+    in-out property <int> focus-library: 0;
+    in-out property <int> focus-grid: 0;
+    in-out property <bool> tree-keyboard-active: false;
+    in-out property <int> tree-index: -1;
+    in-out property <int> tree-reveal-request: 0;
+    in-out property <length> child-left: 0px;
+    in-out property <length> child-top: 0px;
+    in-out property <length> child-width: 0px;
+    in-out property <length> child-height: 0px;
+    in-out property <length> child-scroll: 0px;
+    in-out property <int> child-columns: 1;
+    in-out property <length> child-card-width: 0px;
+    in-out property <length> child-row-height: 0px;
+    in-out property <length> file-grid-x: 0px;
+    in-out property <length> file-grid-y: 0px;
+    in-out property <length> file-grid-width: 0px;
+    in-out property <length> file-grid-height: 0px;
+    in-out property <length> file-grid-scroll: 0px;
+    in-out property <length> file-card-width: 0px;
+    in-out property <length> file-row-height: 0px;
+    in-out property <bool> box-visible: false;
+    in-out property <length> box-x: 0px;
+    in-out property <length> box-y: 0px;
+    in-out property <length> box-width: 0px;
+    in-out property <length> box-height: 0px;
     in-out property <[FolderRow]> recent-folders: [];
+    in-out property <[LibraryRow]> libraries: [];
+    in-out property <[LibraryRow]> library-tree: [];
+    in-out property <string> tree-focus: "";
+    in-out property <string> tree-rename: "";
+    in-out property <string> drop-highlight: "";
+    in-out property <int> drop-tree-index: -1;
+    in-out property <bool> drop-moving: false;
+    in-out property <string> drop-target: "";
+    in-out property <length> tree-top: 0px;
+    in-out property <length> tree-bottom: 0px;
+    in-out property <length> tree-scroll: 0px;
+    in-out property <length> tree-width: 0px;
+    in-out property <length> media-grid-left: 0px;
+    in-out property <length> media-grid-right: 0px;
+    in-out property <length> media-grid-top: 0px;
+    in-out property <length> media-grid-bottom: 0px;
+    in-out property <int> reveal-grid-index: -1;
+    callback add-library();
+    callback remove-library(string);
+    callback tree-action(string, string);
+    callback tree-rename-accepted(string, string);
+    callback folder-navigation(string);
+    callback browser-key(string, int);
+    callback drag-files(int);
+    in-out property <string> file-rename: "";
+    in-out property <string> file-name-title: "重命名素材";
+    callback file-rename-accepted(string);
+    in-out property <bool> can-go-back: false;
+    in-out property <bool> can-go-forward: false;
+    in-out property <int> active-format-count: 0;
     in-out property <[FormatChip]> format-chips: [];
     in-out property <int> total-images: 0;
     in-out property <int> loaded-images: 0;
@@ -111,6 +230,18 @@ export global App {
 
     // ---- preview ----------------------------------------------------------
     in-out property <int> preview-id: -1;
+    in-out property <bool> preview-video: false;
+    in-out property <bool> sel-video: false;
+    in-out property <bool> sel-hidden: false;
+    in-out property <bool> video-playing: false;
+    in-out property <float> video-time: 0;
+    in-out property <float> video-duration: 0;
+    in-out property <string> video-error: "";
+    in-out property <length> video-x: 0px;
+    in-out property <length> video-y: 0px;
+    in-out property <length> video-width: 0px;
+    in-out property <length> video-height: 0px;
+    callback video-command(string, float);
     in-out property <image> preview-image;
     in-out property <int> preview-w: 0;
     in-out property <int> preview-h: 0;
@@ -258,7 +389,6 @@ export global App {
     callback cell-clicked(int, int);
     callback clear-marked();
     callback select-all();
-    callback extend-marked(int);
     callback scan-depth-changed(int);
     callback cell-double-clicked(int);
     callback star-clicked(int);

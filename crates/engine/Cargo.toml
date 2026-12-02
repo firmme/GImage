@@ -20,7 +20,7 @@ flate2 = "1.0"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = [
-    "Data_Pdf", "Storage_Streams", "Win32_Graphics_Imaging", "Win32_System_Com", "Win32_System_WinRT",
+    "Data_Pdf", "Storage_Streams", "Win32_Storage_FileSystem", "Win32_Graphics_Imaging", "Win32_System_Com", "Win32_System_WinRT",
 ] }
 
 [dev-dependencies]

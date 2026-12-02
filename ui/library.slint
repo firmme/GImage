@@ -1,0 +1,312 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { App, LibraryRow } from "state.slint";
+import { Icon } from "icons.slint";
+import { DirectoryMenu, IconMenu } from "context.slint";
+import { AppButton, Chip, Divider, IconButton, SectionTitle } from "widgets.slint";
+
+component TreeEntry inherits Rectangle {
+    in property <LibraryRow> item;
+    callback activate();
+    callback focus-node();
+    in property <bool> keyboard-selected: false;
+    in property <bool> starts-tree: false;
+    in property <int> row-index: -1;
+    property <bool> drop-targeted: App.drop-highlight == item.path && App.drop-tree-index == root.row-index;
+    property <bool> editing: App.tree-rename == item.path;
+    property <length> symbol-x: min(7px + item.depth * 15px, self.width - 86px);
+    height: 30px;
+    border-radius: 5px;
+    background: root.drop-targeted ? Theme.accent : (!item.shortcut && App.folder-path == item.path) || root.keyboard-selected ? Theme.accent-soft
+        : row-hover.has-hover || label-click.has-hover ? Theme.hover : transparent;
+    border-width: root.drop-targeted ? 2px : 0px;
+    border-color: Theme.accent;
+    accessible-role: button;
+    accessible-label: item.shortcut ? "已置顶 " + item.name : item.name;
+    accessible-action-default => { if (item.available) { root.activate(); } }
+
+    if root.starts-tree: Rectangle {
+        height: 1px;
+        width: parent.width;
+        y: 0px;
+        background: Theme.border;
+    }
+    folder-menu := DirectoryMenu {
+        directory: root.item.path;
+        tree: true;
+        shortcut: root.item.shortcut;
+        sort-library-roots: root.item.depth == 0 && !root.item.shortcut;
+        pinned: root.item.pinned;
+        color-index: root.item.color-index;
+    }
+    row-hover := TouchArea {
+        enabled: (root.item.available || root.item.shortcut) && !root.editing;
+        mouse-cursor: pointer;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
+                root.focus-node();
+                folder-menu.show-at-pointer(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+        clicked => { if (root.item.available) { root.activate(); } }
+        double-clicked => { if (root.item.has-children) { App.tree-action(root.item.path, "toggle"); } }
+    }
+    if root.item.has-children: Icon {
+        name: root.item.expanded ? "chevron-down" : "next";
+        x: root.symbol-x;
+        y: 9px;
+        size: 12px;
+        tint: Theme.text-dim;
+    }
+    if root.item.has-children: TouchArea {
+        x: root.symbol-x - 3px;
+        width: 18px;
+        enabled: (root.item.available || root.item.shortcut) && !root.editing;
+        clicked => { root.focus-node(); App.tree-action(root.item.path, "toggle"); }
+    }
+    Icon {
+        name: root.item.shortcut ? "pin" : "folder";
+        x: root.symbol-x + 18px;
+        y: 7px;
+        size: 16px;
+        tint: root.drop-targeted ? (Theme.dark ? #101722 : #ffffff) : root.item.color-index > 0 ? App.folder-colors[root.item.color-index] : App.folder-path == root.item.path ? Theme.accent : Theme.text-muted;
+    }
+    title := Text {
+        x: root.symbol-x + 41px;
+        width: min(self.preferred-width, max(0px, root.width - self.x - (root.drop-targeted ? 79px : 6px)));
+        height: parent.height;
+        text: root.item.name;
+        color: root.drop-targeted ? (Theme.dark ? #101722 : #ffffff) : !root.item.available ? Theme.text-dim : App.folder-path == root.item.path ? Theme.accent : Theme.text;
+        font-size: 13px;
+        overflow: elide;
+        vertical-alignment: center;
+        visible: !root.editing;
+    }
+    label-click := TouchArea {
+        x: title.x;
+        width: title.width;
+        enabled: (root.item.available || root.item.shortcut) && !root.editing;
+        mouse-cursor: pointer;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
+                root.focus-node();
+                folder-menu.show-at-pointer(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+        clicked => { if (root.item.available) { root.activate(); } }
+        double-clicked => { if (!root.item.shortcut) { App.tree-action(root.item.path, "rename"); } }
+        Tooltip { text: @markdown("\{root.item.path}"); }
+    }
+    if root.drop-targeted: Text {
+        width: 76px;
+        x: parent.width - self.width;
+        height: parent.height;
+        text: App.drop-moving ? "移动到此处" : "复制到此处";
+        color: Theme.dark ? #101722 : #ffffff;
+        font-weight: 600;
+        font-size: 11px;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+    }
+    if root.editing: FocusScope {
+        x: title.x;
+        width: parent.width - self.x - 5px;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) { App.tree-rename = ""; root.focus-node(); return accept; }
+            return reject;
+        }
+        field := TextInput {
+            text: root.item.name;
+            width: parent.width;
+            height: parent.height;
+            single-line: true;
+            vertical-alignment: center;
+            color: Theme.text;
+            init => { self.focus(); self.select-all(); }
+            accepted => {
+                App.tree-rename-accepted(root.item.path, self.text);
+                App.tree-rename = "";
+                root.focus-node();
+            }
+            accessible-label: "目录名称";
+        }
+    }
+}
+
+export component LibrarySidebar inherits Rectangle {
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.border;
+    property <length> tree-top: tree.absolute-position.y;
+    property <length> tree-bottom: tree-top + tree.visible-height;
+    property <length> tree-scroll: tree.content-y;
+    function report-tree-geometry() {
+        App.tree-top = root.tree-top;
+        App.tree-bottom = root.tree-bottom;
+        App.tree-scroll = root.tree-scroll;
+        App.tree-width = root.width;
+    }
+    changed tree-top => { root.report-tree-geometry(); }
+    changed tree-bottom => { root.report-tree-geometry(); }
+    changed tree-scroll => { root.report-tree-geometry(); }
+    changed width => { root.report-tree-geometry(); }
+    property <bool> show-all-formats: false;
+    property <int> focus-request: App.focus-library;
+    changed focus-request => { if (root.focus-request > 0) { root.focus-tree(); } }
+    init => {
+        root.report-tree-geometry();
+        if (root.focus-request > 0) { root.focus-tree(); }
+    }
+    function focus-tree() {
+        if (App.library-tree.length > 0) {
+            if (App.tree-index < 0) { App.tree-focus = App.library-tree[0].path; App.tree-index = 0; }
+            tree-keys.focus();
+        }
+    }
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 3px;
+        SectionTitle { text: "最近打开"; height: 24px; }
+        if App.recent-folders.length == 0: Text {
+            text: "暂无目录";
+            color: Theme.text-dim;
+            font-size: 12px;
+            height: 26px;
+            vertical-alignment: center;
+        }
+        for folder in App.recent-folders: Rectangle {
+            height: 30px;
+            border-radius: 5px;
+            background: App.folder-path == folder.path ? Theme.accent-soft : recent.has-hover ? Theme.hover : transparent;
+            Icon { name: "folder"; size: 16px; x: 8px; y: 7px; tint: Theme.text-muted; }
+            Text {
+                x: 32px; width: parent.width - 38px; height: parent.height;
+                text: folder.name; color: Theme.text; font-size: 13px;
+                vertical-alignment: center; overflow: elide;
+            }
+            menu := IconMenu {
+                shown-count: 3;
+                commands: [
+                    { label: "在资源管理器中打开", icon: "external", action: "open", shown: true },
+                    { label: "复制文件夹路径", icon: "link", action: "copy-path", shown: true },
+                    { label: "从最近打开移除", icon: "close", action: "remove", shown: true },
+                ];
+                chosen(action) => { App.folder-action(folder.path, action); }
+                recent := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { App.folder-action(folder.path, "browse"); }
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
+                            menu.show-at-pointer(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                        }
+                    }
+                    Tooltip { text: @markdown("\{folder.path}"); }
+                }
+            }
+        }
+        Rectangle { height: 3px; }
+        Divider {}
+        AppButton {
+            icon: "image";
+            text: App.inbox-count > 0 ? "待收录 · \{App.inbox-count}" : "待收录";
+            ghost: true;
+            horizontal-stretch: 1;
+            clicked => { App.open-inbox(); }
+        }
+        Divider {}
+        HorizontalLayout {
+            height: 34px;
+            SectionTitle { text: "资源库"; }
+            Rectangle { horizontal-stretch: 1; }
+            IconButton { icon: "plus"; side: 26px; tip: "添加资源库"; clicked => { App.add-library(); } }
+        }
+        tree-keys := FocusScope {
+            vertical-stretch: 1;
+            key-pressed(event) => {
+                if (App.library-tree.length == 0 || App.tree-rename != "" || event.modifiers.alt) { return reject; }
+                let shortcut = App.tree-index >= 0 && App.library-tree[App.tree-index].shortcut;
+                if (shortcut && (event.text == "/" || event.text == Key.Delete || event.text == Key.F2 || event.text == Key.LeftArrow || event.text == Key.RightArrow)) { return accept; }
+                if (event.text == "/") { App.directory-action(App.tree-focus, event.modifiers.control ? "siblings" : "expand-all"); return accept; }
+                if (event.modifiers.control) {
+                    if (shortcut && event.text != Key.Return) { return accept; }
+                    if (event.text == Key.Return) { App.directory-action(App.tree-focus, "open"); return accept; }
+                    if (event.text == "r" || event.text == "R") { App.directory-action(App.tree-focus, "rename"); return accept; }
+                    if (event.modifiers.shift && (event.text == "n" || event.text == "N")) { App.directory-action(App.tree-focus, "new-child"); return accept; }
+                    return reject;
+                }
+                if (event.text == Key.Delete) { App.directory-action(App.tree-focus, "recycle"); return accept; }
+                if (event.text == Key.F6) { return reject; }
+                if (event.text == Key.LeftArrow) { App.tree-action(App.tree-focus, "collapse"); return accept; }
+                if (event.text == Key.RightArrow) { App.tree-action(App.tree-focus, "expand"); return accept; }
+                if (event.text == Key.UpArrow) { App.tree-action(App.tree-focus, "up"); return accept; }
+                if (event.text == Key.DownArrow) { App.tree-action(App.tree-focus, "down"); return accept; }
+                if (event.text == Key.F2) { App.tree-action(App.tree-focus, "rename"); return accept; }
+                if (event.text == Key.Return || event.text == " ") { App.tree-action(App.tree-focus, "open"); return accept; }
+                return reject;
+            }
+            changed has-focus => {
+                App.tree-keyboard-active = self.has-focus;
+                if (self.has-focus && App.tree-index < 0 && App.library-tree.length > 0) {
+                    App.tree-index = 0;
+                    App.tree-focus = App.library-tree[0].path;
+                }
+            }
+            tree := ListView {
+                property <int> active-index: App.tree-index;
+                property <int> reveal-request: App.tree-reveal-request;
+                function reveal-active() {
+                    if (self.active-index >= 0) {
+                        let top = self.active-index * 30px;
+                        if (top < -self.content-y) { self.content-y = -top; }
+                        else if (top + 30px > -self.content-y + self.visible-height) {
+                            self.content-y = -max(0px, top + 30px - self.visible-height);
+                        }
+                    }
+                }
+                changed active-index => { self.reveal-active(); }
+                changed reveal-request => { self.reveal-active(); }
+                horizontal-scrollbar-policy: always-off;
+                for folder[index] in App.library-tree: TreeEntry {
+                    item: folder;
+                    row-index: index;
+                    starts-tree: index > 0 && !folder.shortcut && App.library-tree[index - 1].shortcut;
+                    keyboard-selected: tree-keys.has-focus && App.tree-index == index;
+                    focus-node => { App.tree-focus = folder.path; App.tree-index = index; tree-keys.focus(); }
+                    activate => { App.tree-focus = folder.path; App.tree-index = index; tree-keys.focus(); App.tree-action(folder.path, "open"); }
+                }
+            }
+        }
+        if App.format-chips.length > 0: Divider {}
+        if App.format-chips.length > 0: HorizontalLayout {
+            height: 28px;
+            SectionTitle { text: App.active-format-count > 0 ? "格式 · \{App.active-format-count}" : "格式"; }
+            Rectangle { horizontal-stretch: 1; }
+            if App.format-chips.length > 6: AppButton {
+                text: root.show-all-formats ? "收起" : "更多";
+                compact: true; ghost: true;
+                clicked => { root.show-all-formats = !root.show-all-formats; }
+            }
+        }
+        if App.format-chips.length > 0: formats := ScrollView {
+            property <int> cols: max(1, floor((self.width - 12px) / 56px));
+            property <int> count: root.show-all-formats ? App.format-chips.length : min(6, App.format-chips.length);
+            height: min(116px, ceil(self.count / self.cols) * 29px);
+            content-height: ceil(self.count / self.cols) * 29px;
+            horizontal-scrollbar-policy: always-off;
+            vertical-scrollbar-policy: as-needed;
+            changed count => { if (!root.show-all-formats) { self.content-y = 0px; } }
+            for f[index] in App.format-chips: Chip {
+                visible: index < formats.count;
+                emphasized-selection: true;
+                x: mod(index, formats.cols) * 56px;
+                y: floor(index / formats.cols) * 29px;
+                width: 52px;
+                height: 26px;
+                text: f.label;
+                active: f.active;
+                clicked => { App.format-chip-clicked(f.label); }
+            }
+        }
+    }
+}

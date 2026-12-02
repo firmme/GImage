@@ -29,8 +29,6 @@ pub struct TaskSnapshot {
 #[derive(Clone, Debug)]
 pub struct ScanReport {
     pub max_image_depth: usize,
-    pub folder_id: i64,
-    pub path: PathBuf,
     pub added: u32,
     pub updated: u32,
     pub removed: u32,
@@ -50,7 +48,23 @@ pub struct FolderSummary {
 }
 
 #[derive(Debug)]
+pub struct ChildFolderInfo {
+    pub path: PathBuf,
+    pub media: i32,
+    pub color_index: i32,
+    pub pinned: bool,
+    pub covers: Vec<gimage_catalog::ScannedFile>,
+}
+
+#[derive(Debug)]
 pub enum AppEvent {
+    LibraryTreeReady { serial: u64, rows: Vec<crate::LibraryRow>, paths: Vec<PathBuf>, libraries: Vec<crate::LibraryRow> },
+    FolderMetadataReady { revision: u64, folders: Vec<ChildFolderInfo> },
+    TreeBranchesReady { serial: u64, branches: Vec<PathBuf> },
+    FileOperationFinished { generation: u64, result: crate::transfer::FileOperationResult, changes: crate::folder_watch::FolderChanges, intake: bool },
+    InboxChanged { revision: u64, snapshot: crate::intake_watch::WatchSnapshot },
+    InboxThumbnails(Vec<(crate::intake_watch::Asset, Option<std::sync::Arc<RgbaImage>>)>),
+    InboxPreview { revision: u64, result: Result<slint::SharedPixelBuffer<slint::Rgba8Pixel>, String> },
     UpdateChecked(Result<Option<crate::updater::Update>, String>),
     UpdateDownloaded(Result<crate::updater::StagedUpdate, String>),
     DroppedBrowser {
@@ -79,6 +93,8 @@ pub enum AppEvent {
         generation: u64,
         report: Result<ScanReport, String>,
     },
+    DirectoryContents { generation: u64, children: Vec<ChildFolderInfo>, descendants: bool, subtree_available: bool, sort: gimage_core::FolderSort },
+    FolderCardOrder { revision: u64, parent: PathBuf, paths: Vec<PathBuf> },
     PageReady {
         generation: u64,
         offset: u32,
@@ -92,14 +108,14 @@ pub enum AppEvent {
     ThumbReady {
         generation: u64,
         cache_epoch: u64,
-        id: i64,
+        target: crate::core::ThumbTarget,
         px: u32,
         image: std::sync::Arc<RgbaImage>,
     },
     ThumbFailed {
         generation: u64,
         cache_epoch: u64,
-        id: i64,
+        target: crate::core::ThumbTarget,
         px: u32,
         error: String,
     },

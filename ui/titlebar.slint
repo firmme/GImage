@@ -2,6 +2,123 @@ import { Theme } from "theme.slint";
 import { App } from "state.slint";
 import { AppButton, IconButton, SearchBox, Segmented } from "widgets.slint";
 import { IconMenu } from "context.slint";
+import { Icon } from "icons.slint";
+
+component ToolTile inherits Rectangle {
+    in property <string> label;
+    in property <string> icon;
+    out property <bool> hovered: pointer.has-hover;
+    callback chosen();
+    border-radius: Theme.radius-sm;
+    background: pointer.has-hover || keys.has-focus ? Theme.hover : Theme.surface;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.chosen(); }
+    forward-focus: keys;
+    VerticalLayout {
+        alignment: center;
+        spacing: 8px;
+        Rectangle {
+            height: 24px;
+            Icon { name: root.icon; size: 24px; x: (parent.width - self.width) / 2; }
+        }
+        Text {
+            text: root.label;
+            font-size: 12px;
+            color: Theme.text;
+            horizontal-alignment: center;
+        }
+    }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) { App.toolbox-open = false; return accept; }
+            if (event.text == Key.Return || event.text == " ") { root.chosen(); return accept; }
+            return reject;
+        }
+    }
+    pointer := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.chosen(); }
+    }
+}
+
+component ToolboxTrigger inherits Rectangle {
+    width: 90px;
+    property <bool> trigger-hovered: trigger.hovered;
+    property <bool> panel-hovered: App.toolbox-panel-hovered;
+
+    function open(pin: bool) {
+        if (App.toolbar-menu-open) { return; }
+        if (!App.toolbox-open) {
+            App.toolbox-x = root.absolute-position.x;
+            App.toolbox-y = root.absolute-position.y + root.height;
+            App.toolbox-panel-hovered = false;
+            App.toolbox-pinned = pin;
+            App.toolbox-open = true;
+        } else if (pin) {
+            App.toolbox-pinned = true;
+        }
+        hide-delay.stop();
+    }
+
+    function update-hover() {
+        if (root.trigger-hovered || root.panel-hovered || App.toolbox-pinned) { hide-delay.stop(); }
+        else if (App.toolbox-open) { hide-delay.start(); hide-delay.restart(); }
+    }
+
+    changed trigger-hovered => {
+        if (root.trigger-hovered) { root.open(false); }
+        root.update-hover();
+    }
+    changed panel-hovered => { root.update-hover(); }
+
+    trigger := AppButton {
+        compact: true; text: "工具箱"; icon: "grid"; ghost: true;
+        active: App.page == 5 || App.page == 6 || App.toolbox-open;
+        clicked => {
+            if (App.toolbox-open && App.toolbox-pinned) { App.toolbox-open = false; }
+            else { root.open(true); }
+        }
+    }
+
+    hide-delay := Timer {
+        interval: 180ms;
+        running: false;
+        triggered => { self.stop(); App.toolbox-open = false; }
+    }
+}
+
+export component ToolboxPanel inherits Rectangle {
+    width: 218px;
+    height: 95px;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.border-strong;
+    background: Theme.elevated;
+    drop-shadow-color: #00000055;
+    drop-shadow-blur: 8px;
+    drop-shadow-offset-y: 3px;
+
+    property <bool> hovered: surface.has-hover || convert.hovered || rename.hovered;
+    property <bool> pinned: App.toolbox-pinned;
+    changed hovered => { App.toolbox-panel-hovered = self.hovered; }
+    changed pinned => { if (self.pinned) { convert.focus(); } }
+    init => { if (self.pinned) { convert.focus(); } }
+
+    surface := TouchArea {}
+    HorizontalLayout {
+        padding: 8px;
+        spacing: 8px;
+        convert := ToolTile {
+            label: "批量转换"; icon: "convert";
+            chosen => { App.toolbox-open = false; App.open-batch-export(); }
+        }
+        rename := ToolTile {
+            label: "批量重命名"; icon: "rename";
+            chosen => { App.toolbox-open = false; App.open-rename(); }
+        }
+    }
+}
 
 export component TitleBar inherits Rectangle {
     in property <bool> maximized;
@@ -9,6 +126,7 @@ export component TitleBar inherits Rectangle {
     callback maximize();
     property <bool> browser-actions: App.page == 0 && App.has-browser-source;
     property <bool> preview-actions: App.page == 1 && App.preview-id >= 0;
+    property <bool> image-tools: root.preview-actions && !App.preview-video && !App.sel-missing;
 
     height: 40px;
     background: App.page == 1 ? Theme.canvas : Theme.bg;
@@ -22,22 +140,6 @@ export component TitleBar inherits Rectangle {
         TouchArea { double-clicked => { root.maximize(); } }
     }
 
-    scope-title := Text {
-        width: max(80px, root.width - (root.browser-actions ? 960px : App.page == 1 ? 700px : 710px));
-        height: parent.height;
-        x: (parent.width - self.width) / 2 - (root.browser-actions ? 96px : 0px);
-        text: App.page == 0 ? (App.has-browser-source ? App.folder-name : "图片库")
-            : App.page == 1 ? App.preview-title
-            : App.page == 2 ? App.sel-name
-            : App.page == 3 ? "任务" : App.page == 5 ? "转换" : App.page == 6 ? "重命名" : "设置";
-        color: Theme.text;
-        font-size: 14px;
-        font-weight: 600;
-        overflow: elide;
-        vertical-alignment: center;
-        horizontal-alignment: center;
-        Tooltip { text: @markdown("\{App.page == 0 ? App.folder-path : App.page < 3 ? App.sel-path : ""}"); }
-    }
 
     HorizontalLayout {
         padding-left: 8px;
@@ -64,30 +166,21 @@ export component TitleBar inherits Rectangle {
             text: "浏览";
             icon: "grid";
             ghost: true;
-            active: App.page == 0;
+            active: App.page <= 1;
             clicked => { App.page-requested(0); }
         }
-        if App.page != 1: AppButton {
-            compact: true;
-            text: "预览";
-            icon: "image";
-            ghost: true;
-            clicked => { App.page-requested(1); }
+        if !App.fullscreen: ToolboxTrigger {}
+        if App.page == 0: IconButton {
+            icon: "previous"; tip: "后退 · Alt+←"; enabled: App.can-go-back;
+            clicked => { App.folder-navigation("back"); }
         }
-        if App.page == 1: AppButton {
-            compact: true;
-            text: "编辑";
-            icon: "edit";
-            enabled: App.preview-id >= 0 && !App.sel-missing;
-            clicked => { App.file-action(App.preview-id, "edit"); }
+        if App.page == 0: IconButton {
+            icon: "next"; tip: "前进 · Alt+→"; enabled: App.can-go-forward;
+            clicked => { App.folder-navigation("forward"); }
         }
-        if App.page == 1: AppButton {
-            compact: true;
-            text: "打印";
-            icon: "print";
-            ghost: true;
-            enabled: App.preview-id >= 0 && !App.sel-missing;
-            clicked => { App.file-action(App.preview-id, "print"); }
+        if App.page == 0: IconButton {
+            icon: "arrow-up"; tip: "上一级 · Alt+↑"; enabled: App.can-go-up;
+            clicked => { App.folder-navigation("up"); }
         }
         if App.page == 2: IconButton {
             icon: "undo"; tip: "撤销 · Ctrl+Z"; enabled: App.can-undo && !App.edit-saving;
@@ -106,24 +199,22 @@ export component TitleBar inherits Rectangle {
             clicked => { App.save-edit(); }
         }
 
-        AppButton {
-            compact: true;
-            text: "转换";
-            icon: "convert";
-            ghost: true;
-            active: App.page == 5;
-            clicked => { App.open-batch-export(); }
+        scope-title := Text {
+            property <string> path-tip: App.page == 0 ? App.folder-path : App.page < 3 ? App.sel-path : "";
+            min-width: 65px;
+            horizontal-stretch: 1;
+            text: App.page == 0 ? (App.has-browser-source ? App.folder-name : "素材库")
+                : App.page == 1 ? App.preview-title
+                : App.page == 2 ? App.sel-name
+                : App.page == 3 ? "任务" : App.page == 5 ? "转换" : App.page == 6 ? "重命名" : "设置";
+            color: Theme.text;
+            font-size: 14px;
+            font-weight: 600;
+            overflow: elide;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            if self.path-tip != "": Tooltip { text: @markdown("\{scope-title.path-tip}"); }
         }
-        AppButton {
-            compact: true;
-            text: "重命名";
-            icon: "rename";
-            ghost: true;
-            active: App.page == 6;
-            clicked => { App.open-rename(); }
-        }
-
-        Rectangle { horizontal-stretch: 1; }
 
         if root.browser-actions: SearchBox {
             width: 156px;
@@ -146,38 +237,36 @@ export component TitleBar inherits Rectangle {
         if App.page == 0: IconButton {
             icon: "folder"; tip: "打开目录"; clicked => { App.open-folder(); }
         }
+
         if !App.fullscreen || App.active-tasks > 0: IconButton {
             icon: "tasks";
             tip: App.active-tasks > 0 ? "\{App.active-tasks} 个任务运行中" : "任务";
             active: App.page == 3;
             clicked => { App.page-requested(3); }
         }
-        if !App.fullscreen: IconButton {
-            icon: "settings";
-            tip: "设置";
-            active: App.page == 4;
-            clicked => { App.page-requested(4); }
-        }
         menu-anchor := IconMenu {
+            changed open => { App.toolbar-menu-open = self.open; }
             width: 32px;
             menu-width: 220px;
-            shown-count: 6 + (root.preview-actions ? 4 : App.page == 2 ? 1 : 0)
+            shown-count: 4 + (App.page != 0 || App.fullscreen ? 1 : 0) + (App.fullscreen && App.active-tasks == 0 ? 1 : 0) + (root.preview-actions ? (App.preview-video ? 2 : 4) : App.page == 2 ? 1 : 0)
+                + (root.image-tools ? 2 : 0)
                 + (App.page == 2 && App.edit-dirty ? 1 : 0)
-                + (root.browser-actions ? 1 + (App.scanning ? 0 : 1) : 0)
-                + (App.page != 5 ? 1 : 0);
+                + (root.browser-actions ? 2 + (App.scanning ? 0 : 1) : 0);
             commands: [
-                { label: "打开图片…", icon: "image", action: "open-image", shown: true },
-                { label: "打开目录…", icon: "folder", action: "open-folder", shown: true },
+                { label: "打开素材…", icon: "image", action: "open-image", shown: true },
+                { label: "打开目录…", icon: "folder", action: "open-folder", shown: App.page != 0 || App.fullscreen },
                 { label: "用其它软件打开…", icon: "external", action: "open-with", shown: root.preview-actions, divider: true },
                 { label: "打开文件目录", icon: "folder", action: "reveal", shown: root.preview-actions },
-                { label: "设置为桌面背景", icon: "image", action: "wallpaper", shown: root.preview-actions },
-                { label: "导出副本…", icon: "export", action: "export", shown: root.preview-actions || App.page == 2 },
+                { label: "编辑", icon: "edit", action: "edit", shown: root.image-tools, divider: true },
+                { label: "打印", icon: "print", action: "print", shown: root.image-tools },
+                { label: "设置为桌面背景", icon: "image", action: "wallpaper", shown: root.preview-actions && !App.preview-video },
+                { label: "导出副本…", icon: "export", action: "export", shown: (root.preview-actions && !App.preview-video) || App.page == 2 },
                 { label: "清除草稿", icon: "trash", action: "clear-edit", shown: App.page == 2 && App.edit-dirty },
                 { label: App.favorites-only ? "显示全部图片" : "只看收藏", icon: "star", action: "favorite", shown: root.browser-actions, divider: true },
+                { label: App.show-hidden-assets ? "仅显示可见素材" : "显示隐藏素材", icon: "eye", action: "hidden-assets", shown: root.browser-actions },
                 { label: "重新扫描", icon: "refresh", action: "refresh", shown: root.browser-actions && !App.scanning },
-                { label: "批量转换", icon: "convert", action: "convert", shown: App.page != 5 },
                 { label: Theme.dark ? "切换浅色主题" : "切换深色主题", icon: "theme", action: "theme", shown: true, divider: true },
-                { label: "任务", icon: "tasks", action: "tasks", shown: true },
+                { label: "任务", icon: "tasks", action: "tasks", shown: App.fullscreen && App.active-tasks == 0 },
                 { label: "设置", icon: "settings", action: "settings", shown: true },
                 { label: "文件关联…", icon: "link", action: "association", shown: true },
             ];
@@ -186,12 +275,13 @@ export component TitleBar inherits Rectangle {
                 else if (action == "open-folder") { App.open-folder(); }
                 else if (action == "open-with") { App.file-action(App.preview-id, "open-with"); }
                 else if (action == "reveal") { App.file-action(App.preview-id, "reveal"); }
+                else if (action == "edit" || action == "print") { App.file-action(App.preview-id, action); }
                 else if (action == "wallpaper") { App.file-action(App.preview-id, "wallpaper"); }
                 else if (action == "export") { App.open-export(); }
                 else if (action == "clear-edit") { App.reset-edits(); }
                 else if (action == "favorite") { App.favorites-filter-changed(!App.favorites-only); }
+                else if (action == "hidden-assets") { App.toggle-hidden-assets(); }
                 else if (action == "refresh") { App.refresh(); }
-                else if (action == "convert") { App.open-batch-export(); }
                 else if (action == "theme") { App.theme-toggled(!Theme.dark); }
                 else if (action == "tasks") { App.page-requested(3); }
                 else if (action == "settings") { App.page-requested(4); }
@@ -200,7 +290,10 @@ export component TitleBar inherits Rectangle {
             IconButton {
                 icon: "menu";
                 tip: "功能菜单";
-                clicked => { menu-anchor.show-at(-184px, root.height - 4px); }
+                clicked => {
+                    App.toolbox-open = false;
+                    menu-anchor.show-at(-184px, root.height - 4px);
+                }
             }
         }
         if !App.fullscreen: IconButton {

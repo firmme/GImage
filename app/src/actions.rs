@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use gimage_core::{
     EditParams, ExportFormat, ExportOptions, ImageFilter, ImageMeta, MetadataPolicy, OutputPolicy,
-    RenameOptions, RenameRule, Settings, SortSpec,
+    RenameOptions, RenameRule, SortSpec,
 };
 use gimage_engine::{
     ExportRequest, ExportStatus, export_image,
@@ -16,7 +16,7 @@ use crate::core::{
 };
 use crate::events::{AppEvent, FolderSummary, RenderKind, ScanReport, TaskSnapshot};
 use crate::util::{
-    export_destination, file_version, format_time_ms, meta_line, now_ms, size_text,
+    export_destination, file_version, size_text,
 };
 
 pub const PAGE_SIZE: u32 = 300;
@@ -29,7 +29,7 @@ fn open_catalog(core: &AppCore) -> parking_lot::MutexGuard<'_, gimage_catalog::C
 
 /// Start a new scan generation. Cancels any in-flight scan and clears the UI
 /// state through the caller (the caller owns the UI thread).
-pub fn begin_scan(core: &Arc<AppCore>, path: PathBuf, sort: SortSpec, mut filter: ImageFilter) -> u64 {
+pub fn begin_scan(core: &Arc<AppCore>, path: PathBuf, sort: SortSpec, mut filter: ImageFilter, show_hidden_assets: bool) -> u64 {
     filter.max_directory_depth = Some(core.settings_snapshot().effective_scan_depth());
     let generation = core.next_generation();
     if let Some(token) = core.scan_cancel.lock().take() {
@@ -46,7 +46,7 @@ pub fn begin_scan(core: &Arc<AppCore>, path: PathBuf, sort: SortSpec, mut filter
         total: 0,
         temporary_catalog: None,
     }));
-    spawn_scan(core.clone(), path, generation, cancel, sort, filter);
+    spawn_scan(core.clone(), path, generation, cancel, sort, filter, show_hidden_assets);
     generation
 }
 
@@ -57,8 +57,10 @@ fn spawn_scan(
     cancel: gimage_core::CancellationToken,
     sort: SortSpec,
     filter: ImageFilter,
+    show_hidden_assets: bool,
 ) {
-    let _ = std::thread::Builder::new()
+    let receiver = Arc::clone(&core);
+    let started = std::thread::Builder::new()
         .name("gimage-scan".into())
         .spawn(move || {
             let started = Instant::now();
@@ -166,7 +168,37 @@ fn spawn_scan(
                 }
             };
 
-            let page = {
+            let mut children = crate::util::child_directories(&path, settings.include_hidden);
+            let folder_sort = settings.folder_sorts.get(&path).copied().unwrap_or_default();
+            crate::util::sort_directories(&mut children, folder_sort);
+            let has_direct_media = output.files.iter().any(|file| file.path.parent() == Some(path.as_path())
+                && (show_hidden_assets || !settings.hidden_assets.contains(&file.path)));
+            let subtree_available = !children.is_empty() && !has_direct_media && scan_depth > 0;
+            let descendants = subtree_available && filter.query.trim().is_empty();
+            let mut filter = filter;
+            filter.excluded_paths = if show_hidden_assets { Vec::new() } else {
+                settings.hidden_assets.iter().filter(|asset| asset.starts_with(&path)).cloned().collect()
+            };
+            filter.max_directory_depth = Some(if descendants { scan_depth } else { 0 });
+            filter.directory_prefix = filter.directory_prefix
+                .filter(|selected| descendants && children.contains(selected));
+            {
+                let mut session = core.session.lock();
+                let Some(session) = session.as_mut().filter(|session| session.generation == generation) else { return };
+                session.filter = filter.clone();
+            }
+            let children = children.into_iter().map(|path| crate::events::ChildFolderInfo {
+                media: -1,
+                color_index: i32::from(settings.folder_colors.get(&path).copied().unwrap_or(0)),
+                pinned: settings.pinned_folders.contains(&path),
+                covers: Vec::new(),
+                path,
+            }).collect();
+            if !core.is_current(generation) { return; }
+            core.emit(AppEvent::DirectoryContents { generation, children, descendants, subtree_available, sort: folder_sort });
+            let page = if descendants && filter.directory_prefix.is_none() {
+                Ok(gimage_catalog::QueryPage { items: Vec::new(), total: 0 })
+            } else {
                 let catalog = open_catalog(&core);
                 catalog.images_page(folder_id, &sort, &filter, 0, PAGE_SIZE)
             };
@@ -186,8 +218,6 @@ fn spawn_scan(
                     core.emit(AppEvent::ScanFinished {
                         generation,
                         report: Ok(ScanReport {
-                            folder_id,
-                            path: path.clone(),
                             added: sync.added,
                             updated: sync.updated,
                             removed: sync.removed,
@@ -210,6 +240,9 @@ fn spawn_scan(
 
             publish_library(&core);
         });
+    if let Err(error) = started {
+        receiver.emit(AppEvent::ScanFinished { generation, report: Err(format!("无法启动扫描：{error}")) });
+    }
 }
 
 /// Query one page of the current session on a background thread.
@@ -220,10 +253,12 @@ pub fn load_page(core: &Arc<AppCore>, generation: u64, offset: u32) {
     if session.generation != generation || session.id == 0 {
         return;
     }
-    let core = Arc::clone(core);
-    let _ = std::thread::Builder::new()
+    let worker = Arc::clone(core);
+    let started = std::thread::Builder::new()
         .name("gimage-page".into())
         .spawn(move || {
+            let core = worker;
+            if !core.is_current(generation) { return; }
             let page = {
                 let catalog = core.catalog_for(&session);
                 catalog.images_page(session.id, &session.sort, &session.filter, offset, PAGE_SIZE)
@@ -249,6 +284,9 @@ pub fn load_page(core: &Arc<AppCore>, generation: u64, offset: u32) {
                 }),
             }
         });
+    if let Err(error) = started {
+        core.emit(AppEvent::PageFailed { generation, error: error.to_string() });
+    }
 }
 
 /// Refresh the folder sidebar + database stats. Cheap enough to run on scans.
@@ -258,7 +296,7 @@ pub fn publish_library(core: &AppCore) {
         let catalog = open_catalog(core);
         let records = catalog.list_folders().unwrap_or_default();
         let mut folders = Vec::new();
-        for record in records.iter().filter(|record| !hidden.contains(&record.path)).take(12) {
+        for record in records.iter().filter(|record| !hidden.contains(&record.path) && record.path.is_dir()).take(5) {
             let count = catalog
                 .images_page(
                     record.id,
@@ -299,7 +337,7 @@ pub fn request_thumbnail(core: &Arc<AppCore>, meta: &ImageMeta, px: u32, generat
     let _ = core.thumbs.send(crate::core::ThumbRequest {
         generation,
         cache_epoch: core.cache.epoch(),
-        id: meta.id,
+        target: crate::core::ThumbTarget::Asset(meta.id),
         path: meta.path.clone(),
         size_bytes: meta.size_bytes,
         mtime_ns: meta.modified_ns,
@@ -644,6 +682,8 @@ pub fn start_rename(core: &Arc<AppCore>, items: Vec<TaskItem>, options: RenameOp
 
             let planned_for_work = items.clone();
             let core_for_progress = Arc::clone(&core_thread);
+            let core_for_work = Arc::clone(&core_thread);
+            let temp_catalog = core_thread.current_session().and_then(|session| session.temporary_catalog);
             let outcome = run_batch(
                 items,
                 BatchOptions { concurrency, retry_failed: true },
@@ -651,9 +691,21 @@ pub fn start_rename(core: &Arc<AppCore>, items: Vec<TaskItem>, options: RenameOp
                 move |item, _| {
                     let new_name = item.rename_target.as_ref().ok_or("缺少预览确认的文件名")?;
                     let destination = item.path.with_file_name(new_name);
+                    let source = item.path.canonicalize().unwrap_or_else(|_| item.path.clone());
                     crate::native::rename_without_replace(&item.path, &destination).map_err(|error| {
                         format!("{} → {new_name}：{error}", item.path.display())
-                    })
+                    })?;
+                    let destination = destination.canonicalize().unwrap_or(destination);
+                    let permanent = core_for_work.catalog.lock().remap_path(&source, &destination);
+                    let temporary = if item.id >= crate::core::FIRST_TEMP_IMAGE_ID {
+                        temp_catalog.as_ref().map(|catalog| catalog.lock().remap_path(&source, &destination)).transpose()
+                    } else {
+                        Ok(None)
+                    };
+                    if let Err(error) = permanent.and(temporary) {
+                        core_for_work.toast(format!("文件已改名，但索引更新失败：{error}"), true);
+                    }
+                    Ok(())
                 },
                 move |event| {
                     if let BatchEvent::Progress { done, failed, total } = event {
@@ -734,32 +786,6 @@ pub fn cache_stats_text(core: &AppCore) -> String {
     )
 }
 
-/// Convert the session filter into a description for the UI footer.
-pub fn filter_description(filter: &ImageFilter) -> String {
-    let mut parts = Vec::new();
-    if !filter.query.trim().is_empty() {
-        parts.push(format!("搜索「{}」", filter.query.trim()));
-    }
-    if filter.favorites_only {
-        parts.push("仅收藏".to_string());
-    }
-    if !filter.formats.is_empty() {
-        parts.push(format!("{} 种格式", filter.formats.len()));
-    }
-    if parts.is_empty() {
-        "全部图片".to_string()
-    } else {
-        parts.join(" · ")
-    }
-}
-
-pub fn settings_summary(settings: &Settings) -> String {
-    format!(
-        "并发 {} · 缩略图 {}px · 缓存 {}/{} MB",
-        settings.concurrency, settings.thumbnail_px, settings.memory_cache_mb, settings.disk_cache_mb
-    )
-}
-
 pub fn export_options_from_ui(
     format: ExportFormat,
     quality: u8,
@@ -826,16 +852,8 @@ pub fn missing_text(meta: &ImageMeta) -> String {
     }
 }
 
-pub fn meta_caption(meta: &ImageMeta) -> String {
-    meta_line(meta)
-}
-
 pub fn folder_display_name(path: &std::path::Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
-}
-
-pub fn now_timestamp() -> String {
-    format_time_ms(now_ms())
 }

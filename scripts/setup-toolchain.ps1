@@ -34,7 +34,7 @@ if (-not $MinGWBin -and @($requiredTools | Where-Object { -not (Get-Command $_ -
     return
 }
 if (-not $MinGWBin) {
-    $MinGWBin = 'E:\tools\mingw64\bin'
+    throw '请将 MinGW-w64 的 bin 目录加入 PATH，或用 GIMAGE_MINGW_BIN 指定该目录。'
 }
 foreach ($tool in $requiredTools) {
     if (-not (Test-Path -LiteralPath (Join-Path $MinGWBin $tool) -PathType Leaf)) {

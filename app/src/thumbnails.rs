@@ -54,7 +54,12 @@ fn thumb_worker(core: Arc<AppCore>, rx: Receiver<ThumbRequest>, disk: Sender<Cac
         );
         let (image, generated) = match core.cache.get(&key) {
             Some(image) => (image, false),
-            None => match core.engine.thumbnail(&request.path, request.px) {
+            None => match if gimage_core::ImageFormat::from_media_path(&request.path).is_some_and(|format| format.is_video()) {
+                crate::video::thumbnail(&request.path, request.px)
+                    .ok_or_else(|| gimage_core::EngineError::decode(&request.path, "没有可用的视频缩略图"))
+            } else {
+                core.engine.thumbnail(&request.path, request.px)
+            } {
                 Ok(image) => {
                     let image = Arc::new(image);
                     core.cache
@@ -65,7 +70,7 @@ fn thumb_worker(core: Arc<AppCore>, rx: Receiver<ThumbRequest>, disk: Sender<Cac
                     core.emit(AppEvent::ThumbFailed {
                         generation: request.generation,
                         cache_epoch: request.cache_epoch,
-                        id: request.id,
+                        target: request.target,
                         px: request.px,
                         error: error.user_message(),
                     });
@@ -76,7 +81,7 @@ fn thumb_worker(core: Arc<AppCore>, rx: Receiver<ThumbRequest>, disk: Sender<Cac
         core.emit(AppEvent::ThumbReady {
             generation: request.generation,
             cache_epoch: request.cache_epoch,
-            id: request.id,
+            target: request.target,
             px: request.px,
             image: Arc::clone(&image),
         });
@@ -300,8 +305,4 @@ pub fn spawn_probe_worker(
                 }
             }
         });
-}
-
-pub fn render_kind_is(kind: RenderKind, other: RenderKind) -> bool {
-    kind == other
 }

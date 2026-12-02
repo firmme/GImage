@@ -1,4 +1,11 @@
 import { Theme } from "theme.slint";
+
+export component WindowOutline inherits Rectangle {
+    background: transparent;
+    border-width: 1px;
+    border-color: Theme.window-outline;
+}
+
 export component SlimScrollbar inherits Rectangle {
     in property <length> content;
     in property <length> viewport;
@@ -50,6 +57,7 @@ export component AppButton inherits Rectangle {
     in property <bool> ghost: false;
     in property <bool> compact: false;
     in property <bool> enabled: true;
+    out property <bool> hovered: ta.has-hover;
     callback clicked();
 
     height: Theme.control-h;
@@ -109,7 +117,7 @@ export component AppButton inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { root.mouse-focus = true; focus.focus(); root.clicked(); }
     }
-    Tooltip { text: @markdown("\{root.tip}"); }
+    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
 }
 
 export component HelpMark inherits Rectangle {
@@ -123,7 +131,7 @@ export component HelpMark inherits Rectangle {
     }
     accessible-role: text;
     accessible-label: tip;
-    Tooltip { text: @markdown("\{root.tip}"); }
+    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
 }
 
 export component IconButton inherits Rectangle {
@@ -183,7 +191,7 @@ export component IconButton inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { root.mouse-focus = true; focus.focus(); root.clicked(); }
     }
-    Tooltip { text: @markdown("\{root.tip}"); }
+    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
 }
 
 // ---------------------------------------------------------------------------
@@ -192,6 +200,7 @@ export component IconButton inherits Rectangle {
 export component Chip inherits Rectangle {
     in property <string> text;
     in property <bool> active: false;
+    in property <bool> emphasized-selection: false;
     in property <bool> closable: false;
     callback clicked();
     callback close-clicked();
@@ -199,8 +208,8 @@ export component Chip inherits Rectangle {
     height: 28px;
     border-radius: 14px;
     border-width: 1px;
-    border-color: active ? Theme.border-strong : Theme.border;
-    background: active ? Theme.elevated : (ta.has-hover ? Theme.hover : transparent);
+    border-color: active && emphasized-selection ? Theme.accent : active ? Theme.border-strong : Theme.border;
+    background: active && emphasized-selection ? Theme.primary : active ? Theme.elevated : (ta.has-hover ? Theme.hover : transparent);
 
     HorizontalLayout {
         padding-left: 11px;
@@ -208,9 +217,10 @@ export component Chip inherits Rectangle {
         spacing: 4px;
         alignment: center;
         Text {
-            text: root.text;
-            color: root.active ? Theme.text : Theme.text-muted;
+            text: root.active && root.emphasized-selection ? "✓ " + root.text : root.text;
+            color: root.active && root.emphasized-selection ? Theme.on-primary : root.active ? Theme.text : Theme.text-muted;
             font-size: 12px;
+            font-weight: root.active && root.emphasized-selection ? 700 : 400;
             vertical-alignment: center;
         }
         if root.closable: Text {
@@ -227,6 +237,8 @@ export component Chip inherits Rectangle {
     }
     accessible-role: button;
     accessible-label: text;
+    accessible-checkable: emphasized-selection;
+    accessible-checked: active;
     accessible-action-default => { root.clicked(); }
 }
 
@@ -585,7 +597,7 @@ export component MetaRow inherits Rectangle {
                 overflow: elide;
                 vertical-alignment: center;
             }
-            Tooltip { text: @markdown("\{root.value}"); }
+            if root.value != "": Tooltip { text: @markdown("\{root.value}"); }
             ContextMenuArea {
                 Menu {
                     MenuItem { title: "复制"; activated => { App.copy-text(root.value); } }

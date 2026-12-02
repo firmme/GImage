@@ -1,8 +1,9 @@
 import { AboutSlint, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { App } from "state.slint";
+import { ConfirmDialog } from "dialogs.slint";
 import {
-    AppButton, AppToggle, HelpMark, Segmented, Stepper,
+    AppButton, AppToggle, HelpMark, IconButton, Segmented, Stepper, WindowOutline,
 } from "widgets.slint";
 
 component SettingsCard inherits Rectangle {
@@ -35,22 +36,25 @@ component SettingRow inherits HorizontalLayout {
             text: root.label;
             color: Theme.text;
             font-size: 12px;
-            Tooltip { text: @markdown("\{root.hint}"); }
+            if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
         }
     }
     @children
 }
 
-export component SettingsPage inherits Rectangle {
+component SettingsPage inherits Rectangle {
     background: Theme.bg;
+    callback dismiss();
+    property <bool> advanced: false;
 
     VerticalLayout {
         Rectangle {
             height: 56px;
             background: Theme.bg;
+            WindowMoveArea { width: parent.width; height: parent.height; }
             HorizontalLayout {
                 padding-left: 24px;
-                padding-right: 24px;
+                padding-right: 12px;
                 padding-top: 11px;
                 padding-bottom: 11px;
                 spacing: 10px;
@@ -66,10 +70,21 @@ export component SettingsPage inherits Rectangle {
                 }
                 Rectangle { horizontal-stretch: 1; }
                 AppButton {
+                    text: root.advanced ? "收起高级设置" : "高级设置";
+                    ghost: true;
+                    clicked => { root.advanced = !root.advanced; }
+                }
+                AppButton {
                     text: "保存并应用";
                     icon: "check";
                     primary: true;
                     clicked => { App.settings-apply(); }
+                }
+                IconButton {
+                    icon: "close";
+                    tip: "关闭设置";
+                    close-button: true;
+                    clicked => { root.dismiss(); }
                 }
             }
         }
@@ -89,6 +104,58 @@ export component SettingsPage inherits Rectangle {
                         spacing: 14px;
                         horizontal-stretch: 1;
                         alignment: start;
+
+                        SettingsCard {
+                            title: "资源库";
+                            for library in App.libraries: SettingRow {
+                                label: library.name;
+                                hint: library.path;
+                                AppButton {
+                                    text: "打开位置"; icon: "external"; ghost: true; compact: true;
+                                    enabled: library.available;
+                                    clicked => { App.folder-action(library.path, "open"); }
+                                }
+                                AppButton {
+                                    text: "移除"; icon: "close"; ghost: true; compact: true;
+                                    clicked => { App.remove-library(library.path); }
+                                }
+                            }
+                            AppButton {
+                                text: "添加资源库"; icon: "plus"; ghost: true;
+                                clicked => { App.add-library(); }
+                            }
+                        }
+
+                        SettingsCard {
+                            title: "监控目录";
+                            for directory in App.watch-directories: VerticalLayout {
+                                spacing: 6px;
+                                Text {
+                                    text: directory.path;
+                                    color: Theme.text;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                    Tooltip { text: @markdown("\{directory.path}"); }
+                                }
+                                SettingRow {
+                                    label: directory.status;
+                                    AppButton {
+                                        text: "包含子目录";
+                                        icon: directory.recursive ? "check" : "folder";
+                                        active: directory.recursive; compact: true;
+                                        clicked => { App.set-watch-recursive(directory.path, !directory.recursive); }
+                                    }
+                                    AppButton {
+                                        text: "移除"; icon: "close"; ghost: true; compact: true;
+                                        clicked => { App.remove-watch-directory(directory.path); }
+                                    }
+                                }
+                            }
+                            AppButton {
+                                text: "添加监控目录"; icon: "plus"; ghost: true;
+                                clicked => { App.add-watch-directory(); }
+                            }
+                        }
 
                         SettingsCard {
                             title: "外观";
@@ -111,13 +178,12 @@ export component SettingsPage inherits Rectangle {
                                 }
                             }
                             SettingRow {
-                                label: "低性能模式";
-                                hint: "关闭过渡动画，减少滚动时的重绘";
+                                label: "减少动画";
                                 AppToggle { checked <=> App.settings-low-power; }
                             }
                         }
 
-                        SettingsCard {
+                        if root.advanced: SettingsCard {
                             title: "内存与缓存";
                             SettingRow {
                                 label: "内存缓存上限（MB）";
@@ -131,7 +197,6 @@ export component SettingsPage inherits Rectangle {
                             }
                             SettingRow {
                                 label: "磁盘缓存上限（MB）";
-                                hint: "保存后按新上限清理";
                                 Stepper {
                                     width: 128px;
                                     min-value: 32;
@@ -182,7 +247,6 @@ export component SettingsPage inherits Rectangle {
                             }
                             SettingRow {
                                 label: "后台并发任务数";
-                                hint: "普通机器建议 2；过高会与解码内部线程争抢 CPU";
                                 Stepper {
                                     width: 128px;
                                     min-value: 1;
@@ -193,7 +257,7 @@ export component SettingsPage inherits Rectangle {
                             }
                         }
 
-                        SettingsCard {
+                        if root.advanced: SettingsCard {
                             title: "文件右键菜单";
                             SettingRow {
                                 label: "添加到 Windows 资源管理器";
@@ -226,7 +290,7 @@ export component SettingsPage inherits Rectangle {
                             }
                         }
 
-                        SettingsCard {
+                        if root.advanced: SettingsCard {
                             title: "数据";
                             Text {
                                 text: App.db_stats;
@@ -247,7 +311,7 @@ export component SettingsPage inherits Rectangle {
                                     font-size: 12px;
                                     wrap: word-wrap;
                                 }
-                                HelpMark { tip: App.engine-detail; }
+                                if root.advanced && App.engine-detail != "": HelpMark { tip: App.engine-detail; }
                                 Rectangle { horizontal-stretch: 1; }
                                 AppButton {
                                     text: App.update-busy ? App.update-status : "检查更新";
@@ -256,7 +320,7 @@ export component SettingsPage inherits Rectangle {
                                     clicked => { App.check-updates(); }
                                 }
                             }
-                            HorizontalLayout {
+                            if root.advanced: HorizontalLayout {
                                 alignment: start;
                                 AboutSlint { width: 270px; height: 95px; }
                             }
@@ -266,4 +330,40 @@ export component SettingsPage inherits Rectangle {
             }
         }
     }
+}
+
+export component SettingsWindow inherits Window {
+    title: "GImage · 设置";
+    icon: @image-url("assets/gimage.png");
+    preferred-width: 900px;
+    preferred-height: 520px;
+    min-width: 680px;
+    min-height: 450px;
+    no-frame: true;
+    resize-border-width: 6px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    callback dismiss();
+    forward-focus: settings-keys;
+    settings-keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape && !App.confirm-open) { root.dismiss(); return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            SettingsPage {
+                vertical-stretch: 1;
+                dismiss => { root.dismiss(); }
+            }
+            if App.toast-message != "": Text {
+                height: 32px;
+                text: App.toast-message;
+                color: App.toast-error ? Theme.danger : Theme.text;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+    if App.confirm-open: ConfirmDialog {}
+    WindowOutline { width: parent.width; height: parent.height; }
 }

@@ -2,7 +2,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use gimage_core::types::SCANNABLE_EXTENSIONS;
 use gimage_core::{CancellationToken, ImageFormat};
 use walkdir::{DirEntry, WalkDir};
 
@@ -97,17 +96,6 @@ fn entry_allowed(entry: &DirEntry, options: &ScanOptions) -> bool {
         return false;
     }
     true
-}
-
-/// Recognise a scannable image purely from its extension. Both the shared
-/// allow-list and `ImageFormat::from_path` are consulted so that adding an
-/// extension in core automatically makes it scannable here.
-fn image_format_for(path: &Path) -> Option<ImageFormat> {
-    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    if !SCANNABLE_EXTENSIONS.iter().any(|known| *known == extension) {
-        return None;
-    }
-    ImageFormat::from_path(path)
 }
 
 /// `SystemTime` -> nanoseconds since the UNIX epoch, saturating instead of
@@ -256,7 +244,7 @@ pub fn scan_folder(
             continue;
         }
 
-        let Some(format) = image_format_for(path) else {
+        let Some(format) = ImageFormat::from_media_path(path) else {
             skipped = skipped.saturating_add(1);
             continue;
         };
@@ -334,12 +322,13 @@ mod tests {
     }
 
     #[test]
-    fn scan_finds_images_and_skips_everything_else() {
+    fn scan_finds_images_and_videos_and_skips_everything_else() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         write_file(&root.join("top.jpg"), 3);
         write_file(&root.join("nested/mid.png"), 4);
         write_file(&root.join("nested/deep/deep.JPEG"), 5);
+        write_file(&root.join("nested/clip.MP4"), 5);
         write_file(&root.join("notes.txt"), 6);
         write_file(&root.join(".hidden.jpg"), 7);
         write_file(&root.join(".hidden_dir/inside.jpg"), 8);
@@ -355,10 +344,9 @@ mod tests {
         .unwrap();
 
         assert!(!out.canceled);
-        assert_eq!(names(&out), vec!["deep.JPEG", "mid.png", "top.jpg"]);
-        // top.jpg, mid.png, deep.JPEG, notes.txt, .hidden.jpg. The hidden and
-        // junk directories are pruned before their contents are enumerated.
-        assert_eq!(out.files_seen, 5);
+        assert_eq!(names(&out), vec!["clip.MP4", "deep.JPEG", "mid.png", "top.jpg"]);
+        // Hidden and system directories are pruned before their contents are enumerated.
+        assert_eq!(out.files_seen, 6);
         assert_eq!(out.skipped, 2);
 
         let format_of = |name: &str| {
@@ -371,6 +359,7 @@ mod tests {
         assert_eq!(format_of("top.jpg"), ImageFormat::Jpeg);
         assert_eq!(format_of("mid.png"), ImageFormat::Png);
         assert_eq!(format_of("deep.JPEG"), ImageFormat::Jpeg);
+        assert!(format_of("clip.MP4").is_video());
 
         for file in &out.files {
             assert!(file.size_bytes > 0);

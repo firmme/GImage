@@ -1,15 +1,16 @@
 import { Theme } from "theme.slint";
-import { App, ConvertRow, FolderRow, FormatChip, GridRow, ImageCell, RenameRow, TaskRow } from "state.slint";
+import { App, ChildFolder, ConvertRow, FolderRow, FormatChip, GridRow, ImageCell, LibraryRow, RenameRow, TaskRow } from "state.slint";
 import { BrowserPage } from "browser.slint";
-import { PreviewPage } from "preview.slint";
 import { EditorPage } from "editor.slint";
 import { TasksPage } from "tasks.slint";
-import { SettingsPage } from "settings.slint";
+export { SettingsWindow } from "settings.slint";
+export { InboxWindow } from "inbox.slint";
 import { ConvertPage } from "convert.slint";
 import { RenamePage } from "rename.slint";
 import { ConfirmDialog, ExportDialog } from "dialogs.slint";
 
-import { TitleBar } from "titlebar.slint";
+import { TitleBar, ToolboxPanel } from "titlebar.slint";
+import { AppButton, WindowOutline } from "widgets.slint";
 
 component Toast inherits Rectangle {
     in property <string> message;
@@ -39,7 +40,7 @@ component Toast inherits Rectangle {
 }
 
 export component MainWindow inherits Window {
-    title: "GImage · 图像工具箱";
+    title: "GImage · 素材管理";
     icon: @image-url("assets/gimage.png");
     no-frame: true;
     resize-border-width: root.window-maximized || App.fullscreen ? 0px : 6px;
@@ -60,7 +61,23 @@ export component MainWindow inherits Window {
     callback toggle-fullscreen();
     forward-focus: window-keys;
     window-keys := FocusScope {
+        property <int> active-page: App.page;
+        property <int> grid-focus-request: App.focus-grid;
+        changed grid-focus-request => { self.focus(); }
+        changed active-page => {
+            App.toolbox-open = false;
+            if (self.active-page <= 1) { self.focus(); }
+        }
         key-pressed(event) => {
+            if (App.file-rename != "") {
+                if (event.text == Key.Escape) { App.file-rename = ""; return accept; }
+                return reject;
+            }
+            if (App.confirm-open || App.export-open) { return reject; }
+            if (event.text == Key.Escape && App.toolbox-open) {
+                App.toolbox-open = false;
+                return accept;
+            }
             if (App.page == 0 && App.marked-count > 0 && event.text == Key.Escape) {
                 App.clear-marked();
                 return accept;
@@ -69,6 +86,49 @@ export component MainWindow inherits Window {
                 || (App.fullscreen && event.text == Key.Escape)) {
                 root.toggle-fullscreen();
                 return accept;
+            }
+            if (App.page == 1 && (event.text == Key.Escape || event.text == " ")) {
+                if (App.fullscreen) { root.toggle-fullscreen(); }
+                App.page-requested(0);
+                return accept;
+            }
+            if (App.page == 1 && !event.modifiers.alt) {
+                if (App.preview-video && (event.text == "k" || event.text == "K")) { App.video-command("toggle", 0); return accept; }
+                if (event.text == Key.LeftArrow) { App.prev-image(); return accept; }
+                if (event.text == Key.RightArrow) { App.next-image(); return accept; }
+            }
+            if (App.page == 0) {
+                if (event.text == Key.F6) {
+                    if (App.tree-keyboard-active && App.browser-left-open) { window-keys.focus(); }
+                    else { App.browser-left-open = true; App.focus-library += 1; }
+                    return accept;
+                }
+                if (event.modifiers.alt) {
+                    if (event.text == Key.LeftArrow) { App.folder-navigation("back"); return accept; }
+                    if (event.text == Key.RightArrow) { App.folder-navigation("forward"); return accept; }
+                    if (event.text == Key.UpArrow) { App.folder-navigation("up"); return accept; }
+                    return reject;
+                }
+                if (event.modifiers.control) {
+                    if (event.text == Key.Return) { App.browser-key("reveal", 0); return accept; }
+                    if (event.text == "r" || event.text == "R") { App.browser-key("rename", 0); return accept; }
+                    if (event.modifiers.shift && (event.text == "n" || event.text == "N")) { App.browser-key("new-child", 0); return accept; }
+                    if (event.text == "a" || event.text == "A") { App.select-all(); return accept; }
+                    if (event.text == "c" || event.text == "C") { App.browser-key("copy", 0); return accept; }
+                    if (event.text == "x" || event.text == "X") { App.browser-key("cut", 0); return accept; }
+                    if (event.text == "v" || event.text == "V") { App.browser-key("paste", 0); return accept; }
+                } else {
+                    if (event.text == " " || event.text == Key.Return) { App.browser-key("preview", 0); return accept; }
+                    if (event.text == Key.Backspace) { App.folder-navigation("back"); return accept; }
+                    if (event.text == Key.F2) { App.browser-key("rename", 0); return accept; }
+                    if (event.text == Key.F5) { App.refresh(); return accept; }
+                    if (event.text == Key.Delete) { App.browser-key("delete", 0); return accept; }
+                    let step = event.modifiers.shift ? "extend" : "step";
+                    if (event.text == Key.LeftArrow) { App.browser-key(step, -1); return accept; }
+                    if (event.text == Key.RightArrow) { App.browser-key(step, 1); return accept; }
+                    if (event.text == Key.UpArrow) { App.browser-key(step, -App.columns); return accept; }
+                    if (event.text == Key.DownArrow) { App.browser-key(step, App.columns); return accept; }
+                }
             }
             if (event.modifiers.control && (event.text == "o" || event.text == "O")) {
                 App.open-image();
@@ -90,21 +150,28 @@ export component MainWindow inherits Window {
                 maximize => { root.toggle-maximize(); }
             }
             if !App.fullscreen && App.page != 1: Rectangle { height: 1px; background: Theme.border; }
-            if App.page == 0: BrowserPage { vertical-stretch: 1; }
-            if App.page == 1: PreviewPage {
+            if App.page <= 1: BrowserPage {
                 vertical-stretch: 1;
                 fullscreen-requested => { root.toggle-fullscreen(); }
             }
             if App.page == 2: EditorPage { vertical-stretch: 1; }
             if App.page == 3: TasksPage { vertical-stretch: 1; }
-            if App.page == 4: SettingsPage { vertical-stretch: 1; }
             if App.page == 5: ConvertPage { vertical-stretch: 1; }
             if App.page == 6: RenamePage { vertical-stretch: 1; }
         }
-        if App.fullscreen && App.preview-chrome: TitleBar {
+        if App.fullscreen && App.preview-chrome && !App.preview-video: TitleBar {
             x: 0;
             y: 0;
             width: parent.width;
+        }
+        if !App.fullscreen && App.toolbox-open && App.toolbox-pinned: TouchArea {
+            y: 40px;
+            height: parent.height - self.y;
+            clicked => { App.toolbox-open = false; }
+        }
+        if !App.fullscreen && App.toolbox-open: ToolboxPanel {
+            x: App.page == 1 && App.preview-video && App.browser-left-open ? 8px : App.toolbox-x;
+            y: App.toolbox-y;
         }
 
         if App.export-open: ExportDialog {
@@ -115,6 +182,44 @@ export component MainWindow inherits Window {
             width: app-root.width;
             height: app-root.height;
         }
+        if App.file-rename != "": Rectangle {
+            width: parent.width;
+            height: parent.height;
+            background: #00000065;
+            TouchArea { clicked => { App.file-rename = ""; } }
+            Rectangle {
+                width: 360px;
+                height: 140px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.border-strong;
+                background: Theme.elevated;
+                TouchArea {}
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 8px;
+                    Text { text: App.file-name-title; color: Theme.text; font-weight: 600; }
+                    field := TextInput {
+                        height: 34px;
+                        single-line: true;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                        text: App.file-rename;
+                        init => { self.focus(); self.select-all(); }
+                        accepted => { App.file-rename-accepted(self.text); App.file-rename = ""; }
+                    }
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 6px;
+                        AppButton { text: "取消"; clicked => { App.file-rename = ""; } }
+                        AppButton { text: "保存"; primary: true; clicked => { App.file-rename-accepted(field.text); App.file-rename = ""; } }
+                    }
+                }
+            }
+        }
+        if !root.window-maximized && !App.fullscreen: WindowOutline { width: parent.width; height: parent.height; }
         if App.toast-message != "": Toast {
             width: min(self.error ? 760px : 560px, app-root.width - 48px);
             x: (app-root.width - self.width) / 2;
@@ -126,5 +231,5 @@ export component MainWindow inherits Window {
     }
 }
 
-export { App, ImageCell, GridRow, TaskRow, FolderRow, FormatChip, ConvertRow, RenameRow }
+export { App, ChildFolder, ImageCell, GridRow, TaskRow, FolderRow, LibraryRow, FormatChip, ConvertRow, RenameRow }
 export { Theme }

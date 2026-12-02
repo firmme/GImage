@@ -8,14 +8,16 @@ GImage 是基于 **Rust + Slint** 的本地桌面图片工具，支持浏览、�
 
 当前版本已具备浏览、预览、非破坏性编辑、导出与批处理的代码和 UI 接线，正在进行稳定性完善。下面区分已存在的实现和仍待验收的能力。
 
-## 当前状态（2026-11-18）
+## 当前功能
 
 | 功能 | 实现状态 |
 | --- | --- |
-| 原生桌面窗口 | 无边框 Slint 窗口、应用图标、自定义窗口控件、浏览 / 预览 / 编辑 / 任务 / 设置 |
+| 原生桌面窗口 | 无边框 Slint 窗口、描边与 Windows 系统阴影、独立设置和待收录窗口 |
 | 目录浏览 | 后台递归扫描、目录变更监听、SQLite 索引、分页、排序、搜索、格式及收藏筛选 |
+| 资源库 | 树状浏览、键盘导航、拖拽整理、目录颜色、同级排序和置顶快捷入口 |
+| 监控目录 | 自动发现已有和新增图片、视频，在待收录列表中预览并批量移动到资源库 |
 | 缩略图 | 后台生成、内存 LRU + 磁盘缓存、网格按行请求 |
-| 预览与编辑 | 原生全屏、可输入的缩放百分比、EXIF、旋转 / 翻转 / 裁剪 / 调色、标注、草稿、撤销重做 |
+| 预览与编辑 | 图片和视频预览、空格切换、底部缩略图、原生全屏、可输入的缩放百分比、EXIF、旋转 / 翻转 / 裁剪 / 调色、标注、草稿、撤销重做 |
 | 右键与剪贴板 | 文件、预览、最近文件夹、输入框和图片信息支持右键操作。可复制文件、图片、文件名及普通 Windows 路径 |
 | 图像后端 | 纯 Rust image 后端，JPEG / PNG / WebP / GIF / BMP / TIFF / ICO；实际读写能力由运行时探测决定，动画仅首帧 |
 | 导出 | 格式转换、尺寸限制、冲突策略、原子写入、原图覆盖保护 |
@@ -23,9 +25,9 @@ GImage 是基于 **Rust + Slint** 的本地桌面图片工具，支持浏览、�
 | 设置 | 主题、扫描选项、并发数、缓存配置及清理 |
 | 目录同步安全 | 不完整扫描保留未发现的索引；过期扫描不能更新当前目录计数 |
 
-上述为源码和接线状态，不代表所有 UI、格式和性能验收已经完成。此次执行 `cargo test --workspace --offline`，**76 项单元测试通过**，其中包含 4 项新增回归测试。记录见 [测试日志](docs/test-results-2026-11-18.log) 和 [开发进度](docs/progress.md)。
+运行 `cargo test --workspace --offline` 可复核自动化测试。原生交互、格式兼容性和大目录性能见 [测试计划](docs/test-plan.md)。
 
-仍未实现：批量回收站删除、标签、GPU 画布、RAW / PSD、动画播放。万图滚动、内存峰值、DPI 与完整 UI 交互仍需按 [测试计划](docs/test-plan.md) 验收；默认离线，不计划云同步。
+浏览页支持本地资源库、图片和视频预览、收藏、批量回收站操作。标签、GPU 编辑画布和动图播放尚未提供。应用默认离线。
 
 ## 本轮修复
 
@@ -52,7 +54,7 @@ GImage 是基于 **Rust + Slint** 的本地桌面图片工具，支持浏览、�
 
 - Windows 10/11 x64。
 - Rust stable（仓库 `rust-toolchain.toml` 固定 `stable-x86_64-pc-windows-gnu`，rustup 会自动安装对应工具链）。
-- MinGW-w64（需要 `gcc.exe`、`dlltool.exe`、`ar.exe` 和用于嵌入 Windows 图标的 `windres.exe`）。本机已装在 `E:\tools\mingw64\bin`，其他机器可设置 `GIMAGE_MINGW_BIN`。
+- MinGW-w64（需要 `gcc.exe`、`dlltool.exe`、`ar.exe` 和用于嵌入 Windows 图标的 `windres.exe`）。将 MinGW-w64 加入 PATH，或设置 `GIMAGE_MINGW_BIN`。
 - 首次构建需要能获取 crates.io 依赖；之后可离线构建（依赖已在本地 Cargo 缓存时）。
 
 ### 构建、测试、运行
@@ -68,7 +70,7 @@ cargo build -p gimage-app
 cargo test --workspace
 
 # 运行调试版二进制
-E:/RustBuild/gimage/debug/gimage.exe
+./target/debug/gimage.exe
 ```
 
 在图库右击图片可复制、预览、编辑、导出或打开文件位置。预览页底栏显示序号、文件大小和像素尺寸。缩放框支持下拉选项、滚轮以 5 个百分点为步长调节和键入百分比。按 `F11` 进入全屏，移动鼠标唤出工具栏，按 `Esc` 退出。点击左侧圆形感叹号显示或关闭 EXIF。
@@ -77,7 +79,7 @@ E:/RustBuild/gimage/debug/gimage.exe
 
 编辑和撤销记录保留在本次运行的内存草稿中，离开编辑页后可继续。在编辑页点击「保存」或按 `Ctrl+S`，确认后原子替换图片。重新编码可能移除元数据。也可使用「导出副本」保存草稿，动画和多页图片通过此方式输出当前帧。
 
-构建产物不在仓库内：`.cargo/config.toml` 把 target 目录固定到 `E:/RustBuild/gimage`。release 产物位于 `E:/RustBuild/gimage/release/gimage.exe`。
+Cargo 默认写入仓库中已忽略的 `target/`。可在本地设置 `CARGO_TARGET_DIR` 指定其他目录。
 
 ### 开发脚本
 
@@ -131,7 +133,7 @@ GImage/
 │  └─ package.ps1          # release 构建 + 打包
 ├─ Cargo.toml              # workspace 与 profile
 ├─ rust-toolchain.toml     # stable-x86_64-pc-windows-gnu
-└─ .cargo/config.toml      # target-dir = E:/RustBuild/gimage
+└─ .cargo/config.toml      # Cargo 网络配置
 ```
 
 ## 开发约定
@@ -145,7 +147,7 @@ GImage/
 7. **能力运行时探测。** 不硬编码“支持全部格式”；`CodecCapabilities` 决定 UI 展示哪些导出选项。
 8. **路径用 `PathBuf` / `OsString`。** 不要在全局提前转 `String` 后再做 IO；用户可见错误用中文。
 9. **测试与证据。** 新功能至少配一个成功用例和一个失败/取消用例；不得把未执行的测试写成已通过。
-10. **构建目录不提交。** target 在 `E:/RustBuild/gimage`，`dist/` 为打包产物，均已忽略。
+10. **构建目录不提交。** `target/` 和打包产物 `dist/` 均已忽略。
 
 ## 文档
 

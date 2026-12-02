@@ -13,13 +13,14 @@ use gimage_core::{
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use crate::actions;
-use crate::core::{AppCore, ExportEdits, TaskItem};
-use crate::events::{AppEvent, RenderKind, TaskSnapshot};
+use crate::core::{AppCore, ExportEdits, TaskItem, ThumbRequest, ThumbTarget};
+use crate::events::{AppEvent, ChildFolderInfo, RenderKind, TaskSnapshot};
+use crate::folder_watch::FolderChanges;
 use crate::marks::{self, Draft};
 use crate::preview_buffer::PREVIEW_EDGE;
 use crate::updater;
 use crate::util::*;
-use crate::{App, FolderRow, FormatChip, GridRow, ImageCell, MainWindow, TaskRow, Theme};
+use crate::{App, ChildFolder, FolderRow, FormatChip, GridRow, ImageCell, MainWindow, SettingsWindow, TaskRow, Theme};
 
 #[path = "conversion.rs"]
 mod conversion;
@@ -29,23 +30,13 @@ pub(crate) mod drop_files;
 #[path = "rename_page.rs"]
 pub(crate) mod rename_page;
 use rename_page::RenameState;
-
-pub struct Entry {
-    pub meta: ImageMeta,
-    pub thumb: Option<slint::Image>,
-    pub state: i32,
-    pub error: Option<String>,
-    pub row: usize,
-    pub col: usize,
-}
-
-struct PreviewState {
-    seq: u64,
-    id: i64,
-    width: u32,
-    height: u32,
-    detail_requested: bool,
-}
+#[path = "library.rs"]
+mod library;
+#[path = "inbox.rs"]
+mod inbox;
+#[path = "browser.rs"]
+mod browser;
+use browser::{BrowserState, Entry, FolderCovers, PreviewState, SelectionMode};
 
 #[derive(Clone)]
 struct EditState {
@@ -83,6 +74,7 @@ impl EditState {
 }
 
 enum PendingConfirm {
+    Recycle(Vec<PathBuf>),
     Update(updater::Update),
     Export(Vec<TaskItem>, ExportOptions),
     Conversion(ExportOptions),
@@ -96,7 +88,7 @@ enum EditorDestination {
     Page(i32),
     Preview(i64),
     Editor(i64),
-    Folder(PathBuf),
+    Folder(PathBuf, bool),
     Image(PathBuf),
     Drop(Vec<PathBuf>),
     Exit,
@@ -105,30 +97,20 @@ enum EditorDestination {
 pub struct UiState {
     pub core: Arc<AppCore>,
     ui: MainWindow,
-    rows: Rc<VecModel<GridRow>>,
+    browser: BrowserState,
+    settings_window: Option<SettingsWindow>,
     task_model: Rc<VecModel<TaskRow>>,
     folder_model: Rc<VecModel<FolderRow>>,
-    format_model: Rc<VecModel<FormatChip>>,
-    entries: Vec<Entry>,
-    requested: HashSet<(i64, u32)>,
-    total: u64,
-    loaded: u32,
-    loading_more: bool,
-    columns: usize,
-    visible_rows: Range<usize>,
+    library: library::LibraryState,
+    inbox: inbox::InboxState,
+    video: Option<crate::video::Player>,
+    video_pending: Option<PathBuf>,
     generation: u64,
     page: i32,
-    selected: Option<i64>,
-    marked: HashSet<i64>,
-    mark_request: u64,
     drop_request: u64,
-    selection_anchor: Option<i64>,
     conversion: ConversionState,
     rename: RenameState,
     workbench_file: Option<TaskItem>,
-    sort: SortSpec,
-    filter: ImageFilter,
-    preview: PreviewState,
     edit: EditState,
     drafts: HashMap<i64, EditState>,
     saving: Option<i64>,
@@ -136,43 +118,42 @@ pub struct UiState {
     tasks: Vec<TaskSnapshot>,
     pending_confirm: Option<PendingConfirm>,
     toast_until: Option<Instant>,
-    pending_reload: Option<Instant>,
     pending_edit_render: Option<Instant>,
-    pending_columns: Option<Instant>,
     clipboard: Option<arboard::Clipboard>,
     mark_draft: Draft,
 }
 
 impl UiState {
     pub fn new(core: Arc<AppCore>, ui: &MainWindow) -> Self {
-        let settings = core.settings_snapshot();
+        let mut settings = core.settings_snapshot();
+        let original_roots = settings.library_roots.clone();
+        let mut seen = HashSet::new();
+        settings.library_roots.retain_mut(|path| {
+            if let Ok(canonical) = path.canonicalize() {
+                *path = canonical;
+            }
+            seen.insert(path.clone())
+        });
+        if settings.library_roots != original_roots {
+            core.update_settings(settings.clone());
+        }
         let mut state = Self {
             core,
             ui: ui.clone_strong(),
-            rows: Rc::new(VecModel::from(Vec::<GridRow>::new())),
+            browser: BrowserState::new(settings.sort.clone()),
+            settings_window: None,
             task_model: Rc::new(VecModel::from(Vec::<TaskRow>::new())),
             folder_model: Rc::new(VecModel::from(Vec::<FolderRow>::new())),
-            format_model: Rc::new(VecModel::from(Vec::<FormatChip>::new())),
-            entries: Vec::new(),
-            requested: HashSet::new(),
-            total: 0,
-            loaded: 0,
-            loading_more: false,
-            columns: 4,
-            visible_rows: 0..0,
+            library: library::LibraryState::default(),
+            inbox: inbox::InboxState::default(),
+            video: None,
+            video_pending: None,
             generation: 0,
             page: 0,
-            selected: None,
-            marked: HashSet::new(),
-            mark_request: 0,
             drop_request: 0,
-            selection_anchor: None,
             conversion: ConversionState::default(),
             rename: RenameState::default(),
             workbench_file: None,
-            sort: settings.sort.clone(),
-            filter: ImageFilter::default(),
-            preview: PreviewState { seq: 0, id: -1, width: 0, height: 0, detail_requested: false },
             edit: EditState::empty(),
             drafts: HashMap::new(),
             saving: None,
@@ -180,13 +161,13 @@ impl UiState {
             tasks: Vec::new(),
             pending_confirm: None,
             toast_until: None,
-            pending_reload: None,
             pending_edit_render: None,
-            pending_columns: None,
             clipboard: None,
             mark_draft: Draft::default(),
         };
         state.install(ui);
+        state.rebuild_library();
+        state.configure_inbox();
         state
     }
 
@@ -198,12 +179,13 @@ impl UiState {
         let app = ui.global::<App>();
         let settings = self.core.settings_snapshot();
 
-        app.set_grid_rows(ModelRc::new(self.rows.clone()));
+        app.set_grid_rows(ModelRc::new(self.browser.rows.clone()));
+        app.set_preview_items(ModelRc::new(self.browser.preview_items.clone()));
         app.set_resolution_presets(conversion::resolution_presets());
         app.set_preview_base_edge(PREVIEW_EDGE as i32);
         app.set_tasks(ModelRc::new(self.task_model.clone()));
         app.set_recent_folders(ModelRc::new(self.folder_model.clone()));
-        app.set_format_chips(ModelRc::new(self.format_model.clone()));
+        app.set_format_chips(ModelRc::new(self.browser.format_model.clone()));
 
         let theme = ui.global::<Theme>();
         #[cfg(windows)]
@@ -274,350 +256,9 @@ impl UiState {
             )
             .into(),
         );
-        app.set_version_info(
-            format!(
-                "GImage 0.1.0 · Rust + Slint 原生 UI\n构建时间：{}",
-                option_env!("GIMAGE_BUILD_DATE").unwrap_or("本地构建")
-            )
-            .into(),
-        );
+        app.set_version_info(format!("GImage {}", env!("CARGO_PKG_VERSION")).into());
         app.set_library_stats("尚未建立索引".into());
         app.set_scan_status("选择一个文件夹开始浏览".into());
-    }
-
-    // -----------------------------------------------------------------------
-    // Rows and thumbnails
-    // -----------------------------------------------------------------------
-    fn cell_for(&self, entry: &Entry) -> ImageCell {
-        ImageCell {
-            id: entry.meta.id as i32,
-            name: file_name_of(&entry.meta.path).into(),
-            marked: self.marked.contains(&entry.meta.id),
-            thumb: entry.thumb.clone().unwrap_or_default(),
-            state: entry.state,
-            favorite: entry.meta.favorite,
-        }
-    }
-
-    fn rebuild_rows(&mut self) {
-        let columns = self.columns.max(1);
-        for (index, entry) in self.entries.iter_mut().enumerate() {
-            entry.row = index / columns;
-            entry.col = index % columns;
-            if !self.visible_rows.contains(&entry.row) && entry.thumb.take().is_some() {
-                entry.state = 0;
-            }
-        }
-        let mut rows = Vec::new();
-        for chunk in self.entries.chunks(columns) {
-            let cells: Vec<ImageCell> = chunk.iter().map(|entry| self.cell_for(entry)).collect();
-            rows.push(GridRow {
-                cells: ModelRc::new(VecModel::from(cells)),
-            });
-        }
-        self.rows.set_vec(rows);
-        if let Some(app) = self.app() {
-            app.set_grid_rows(ModelRc::new(self.rows.clone()));
-        }
-        self.request_visible_thumbnails();
-    }
-
-    fn refresh_row(&mut self, entry_index: usize) {
-        if let Some(entry) = self.entries.get(entry_index)
-            && let Some(row) = self.rows.row_data(entry.row)
-        {
-            row.cells.set_row_data(entry.col, self.cell_for(entry));
-        }
-    }
-
-    fn reset_thumbnails(&mut self) {
-        self.requested.clear();
-        for entry in &mut self.entries {
-            entry.thumb = None;
-            entry.state = 0;
-            entry.error = None;
-        }
-        self.rebuild_rows();
-        if let Some(app) = self.app() {
-            app.set_sel_thumb(slint::Image::default());
-        }
-    }
-
-    fn entry_index(&self, id: i64) -> Option<usize> {
-        self.entries.iter().position(|entry| entry.meta.id == id)
-    }
-
-    fn request_thumb_at(&mut self, index: usize) {
-        let Some(entry) = self.entries.get_mut(index) else {
-            return;
-        };
-        if entry.state != 0 || entry.thumb.is_some() {
-            return;
-        }
-        let px = self.core.settings_snapshot().thumbnail_px;
-        let key = (entry.meta.id, px);
-        if !self.requested.insert(key) {
-            return;
-        }
-        let meta = entry.meta.clone();
-        actions::request_thumbnail(&self.core, &meta, px, self.generation);
-    }
-
-    fn request_visible_thumbnails(&mut self) {
-        if self.page != 0 { return; }
-        let start = self.entries.partition_point(|entry| entry.row < self.visible_rows.start);
-        let end = self.entries.partition_point(|entry| entry.row < self.visible_rows.end);
-        for index in start..end {
-            self.request_thumb_at(index);
-        }
-    }
-
-    fn update_thumbnail_viewport(&mut self, rows: Range<usize>) {
-        if self.visible_rows == rows { return; }
-        let previous = std::mem::replace(&mut self.visible_rows, rows);
-        let start = self.entries.partition_point(|entry| entry.row < previous.start);
-        let end = self.entries.partition_point(|entry| entry.row < previous.end);
-        for index in start..end {
-            let entry = &mut self.entries[index];
-            if !self.visible_rows.contains(&entry.row) && entry.thumb.take().is_some() {
-                entry.state = 0;
-                self.refresh_row(index);
-            }
-        }
-        self.request_visible_thumbnails();
-    }
-
-    // -----------------------------------------------------------------------
-    // Selection & pages
-    // -----------------------------------------------------------------------
-    fn select(&mut self, id: i64) {
-        let meta = self
-            .entries
-            .iter()
-            .find(|entry| entry.meta.id == id)
-            .map(|entry| entry.meta.clone())
-            .or_else(|| actions::image_meta_for(&self.core, id));
-        let Some(meta) = meta else {
-            return;
-        };
-        self.selected = Some(id);
-        let thumb = self
-            .entry_index(id)
-            .and_then(|index| self.entries[index].thumb.clone());
-        if meta.width.is_none() && !meta.missing {
-            actions::request_probe(&self.core, id, meta.path.clone());
-        }
-        let Some(app) = self.app() else { return };
-        app.set_selected_id(id as i32);
-        app.set_sel_name(file_name_of(&meta.path).into());
-        app.set_sel_dir(dir_display(&meta).into());
-        app.set_sel_path(display_path(&meta.path).into());
-        app.set_sel_format(meta.format.label().into());
-        app.set_sel_dims(
-            meta.dimension_text()
-                .unwrap_or_else(|| "尺寸未知".to_string())
-                .into(),
-        );
-        app.set_sel_size(size_text(meta.size_bytes).into());
-        app.set_sel_modified(format_time_ns(meta.modified_ns).into());
-        app.set_sel_favorite(meta.favorite);
-        app.set_sel_missing(meta.missing);
-        app.set_sel_status(actions::missing_text(&meta).into());
-        if let Some(thumb) = thumb {
-            app.set_sel_thumb(thumb);
-        }
-    }
-
-    fn clear_selection(&mut self) {
-        self.selected = None;
-        if let Some(app) = self.app() {
-            app.set_selected_id(-1);
-            app.set_sel_thumb(slint::Image::default());
-        }
-    }
-
-    fn set_marked(&mut self, marked: HashSet<i64>) {
-        self.mark_request = self.mark_request.wrapping_add(1);
-        let changed: HashSet<_> = self.marked.symmetric_difference(&marked).copied().collect();
-        self.marked = marked;
-        for entry in &self.entries {
-            if changed.contains(&entry.meta.id)
-                && let Some(row) = self.rows.row_data(entry.row)
-            {
-                row.cells.set_row_data(entry.col, self.cell_for(entry));
-            }
-        }
-        self.ui.global::<App>().set_marked_count(self.marked.len() as i32);
-    }
-
-    fn select_all_browser(&mut self) {
-        if self.page != 0 || self.ui.global::<App>().get_scanning() {
-            return;
-        }
-        let Some(session) = self.core.current_session().filter(|session| session.id > 0) else { return };
-        self.mark_request = self.mark_request.wrapping_add(1);
-        let request = self.mark_request;
-        let generation = self.generation;
-        let core = Arc::clone(&self.core);
-        let started = std::thread::Builder::new().name("gimage-select-all".into()).spawn(move || {
-            let ids = core.catalog_for(&session).image_ids(session.id, &session.filter).map_err(|error| error.to_string());
-            core.emit(AppEvent::BrowserAllSelected { generation, request, ids });
-        });
-        if let Err(error) = started {
-            self.toast(format!("无法全选：{error}"), true);
-        }
-    }
-
-    fn select_browser_cell(&mut self, id: i64, mode: i32) {
-        if self.page != 0 { return; }
-        let mut marked = self.marked.clone();
-        match mode {
-            1 | 3 => {
-                if mode == 1 && marked.is_empty() && self.selected != Some(id) {
-                    marked.extend(self.selected);
-                }
-                if !marked.insert(id) { marked.remove(&id); }
-                self.selection_anchor = Some(id);
-            }
-            2 => {
-                let anchor = self.selection_anchor.or(self.selected).and_then(|anchor| self.entry_index(anchor));
-                if let (Some(anchor), Some(current)) = (anchor, self.entry_index(id)) {
-                    marked.extend(self.entries[anchor.min(current)..=anchor.max(current)]
-                        .iter().map(|entry| entry.meta.id));
-                } else {
-                    marked.insert(id);
-                    self.selection_anchor = Some(id);
-                }
-            }
-            4 if self.selection_anchor.is_some() => {}
-            _ => {
-                self.selection_anchor = Some(id);
-            }
-        }
-        self.set_marked(marked);
-        self.select(id);
-    }
-
-    fn extend_browser_selection(&mut self, step: i32) {
-        if self.page != 0 { return; }
-        let Some(index) = self.selected.and_then(|id| self.entry_index(id)) else { return; };
-        let target = (index as i64 + i64::from(step)).clamp(0, self.entries.len() as i64 - 1) as usize;
-        self.select_browser_cell(self.entries[target].meta.id, 2);
-    }
-
-    fn set_preview_window(&self, id: i64, path: PathBuf) {
-        let mut neighbors = Vec::new();
-        if let Some(session) = self.core.current_session().filter(|session| session.id > 0) {
-            let catalog = self.core.catalog_for(&session);
-            for delta in [1, -1] {
-                if let Ok(Some(meta)) =
-                    catalog.neighbor(session.id, &session.sort, &session.filter, id, delta)
-                {
-                    neighbors.push(meta.path);
-                }
-            }
-        }
-        self.core.preview_buffer.set_window(path, neighbors);
-    }
-
-    fn clear_preview_buffer(&mut self) {
-        self.core.preview_buffer.clear();
-        if let Some(app) = self.app() {
-            app.set_preview_image(slint::Image::default());
-        }
-    }
-
-    fn open_preview(&mut self, id: i64) {
-        if self.saving.is_some() || self.confirm_editor_leave(EditorDestination::Preview(id)) {
-            return;
-        }
-        let Some(meta) = self
-            .entries
-            .iter()
-            .find(|entry| entry.meta.id == id)
-            .map(|entry| entry.meta.clone())
-            .or_else(|| actions::image_meta_for(&self.core, id))
-        else {
-            return;
-        };
-        if self.page == 2 && self.saving.is_none() {
-            self.park_editor();
-        }
-        self.leave_conversion_if_open();
-        self.leave_rename_if_open();
-        self.set_preview_window(id, meta.path.clone());
-        let seq = actions::request_render(
-            &self.core,
-            RenderKind::Preview,
-            id,
-            meta.path.clone(),
-            EditParams::default(),
-            Some(PREVIEW_EDGE),
-        );
-        self.preview = PreviewState { seq, id, width: 0, height: 0, detail_requested: false };
-        self.page = 1;
-        self.update_thumbnail_viewport(0..0);
-        self.select(id);
-        let position = self.core.current_session().and_then(|session| {
-            self.core.catalog_for(&session).image_position(session.id, &session.sort, &session.filter, id).ok().flatten()
-        }).or_else(|| self.entry_index(id).map(|index| index as u64 + 1)).unwrap_or(1);
-        let total = self.total.max(position).min(i32::MAX as u64) as i32;
-        let title = file_name_of(&meta.path);
-        let Some(app) = self.app() else { return };
-        app.set_preview_w(0);
-        app.set_preview_h(0);
-        app.set_exif_open(false);
-        app.set_exif_text("正在读取…".into());
-        app.set_preview_id(id as i32);
-        app.set_preview_loading(true);
-        app.set_preview_title(title.into());
-        let (w, h) = oriented_dimensions(&meta);
-        app.set_preview_source_w(w as i32);
-        app.set_preview_source_h(h as i32);
-        app.set_preview_pos(position as i32);
-        app.set_preview_total(total);
-        app.set_page(1);
-    }
-
-    fn set_preview_detail(&mut self, detail: bool) {
-        if self.page != 1 || self.preview.detail_requested == detail || self.preview.width == 0 {
-            return;
-        }
-        if let Some(meta) = actions::image_meta_for(&self.core, self.preview.id) {
-            self.preview.detail_requested = detail;
-            self.preview.seq = actions::request_render(
-                &self.core, RenderKind::Preview, meta.id, meta.path, EditParams::default(),
-                if detail { None } else { Some(PREVIEW_EDGE) },
-            );
-        }
-    }
-
-    fn read_exif(&mut self) {
-        let Some(meta) = actions::image_meta_for(&self.core, self.preview.id) else { return };
-        let core = Arc::clone(&self.core);
-        std::thread::spawn(move || {
-            let text = crate::util::exif_text(&meta.path);
-            core.emit(AppEvent::ExifReady { id: meta.id, text });
-        });
-    }
-
-    fn navigate(&mut self, delta: i32) {
-        let Some(session) = self.core.current_session() else {
-            return;
-        };
-        let Some(current) = self.selected else {
-            return;
-        };
-        let neighbor = {
-            let catalog = self.core.catalog_for(&session);
-            catalog
-                .neighbor(session.id, &session.sort, &session.filter, current, delta)
-                .ok()
-                .flatten()
-        };
-        if let Some(meta) = neighbor {
-            self.open_preview(meta.id);
-        }
     }
 
     fn park_editor(&mut self) {
@@ -654,8 +295,7 @@ impl UiState {
         if self.ui.window().is_fullscreen() {
             self.ui.invoke_toggle_fullscreen();
         }
-        let Some(meta) = self
-            .entries
+        let Some(meta) = self.browser.entries
             .iter()
             .find(|entry| entry.meta.id == id)
             .map(|entry| entry.meta.clone())
@@ -663,6 +303,10 @@ impl UiState {
         else {
             return;
         };
+        if meta.format.is_video() {
+            self.toast("视频可预览，图片编辑仅适用于图片。".into(), true);
+            return;
+        }
         if self.page == 1 {
             self.clear_preview_buffer();
         }
@@ -1036,7 +680,7 @@ impl UiState {
             .set_title("选择图片文件夹")
             .pick_folder();
         if let Some(path) = picked {
-            self.open_folder(path);
+            self.open_folder_at(path, true);
         }
     }
 
@@ -1045,8 +689,11 @@ impl UiState {
             return;
         }
         let mut dialog = rfd::FileDialog::new()
-            .set_title("打开图片")
-            .add_filter("图片", gimage_core::types::SCANNABLE_EXTENSIONS);
+            .set_title("打开素材")
+            .add_filter("图片和视频", &[
+                gimage_core::types::SCANNABLE_EXTENSIONS,
+                gimage_core::types::VIDEO_EXTENSIONS,
+            ].concat());
         if let Some(session) = self.core.current_session() {
             dialog = dialog.set_directory(session.path);
         }
@@ -1066,7 +713,7 @@ impl UiState {
         let indexed = (|| -> anyhow::Result<(PathBuf, PathBuf, i64)> {
             let path = path.canonicalize()?;
             let folder = path.parent().ok_or_else(|| anyhow::anyhow!("无法定位文件目录"))?.to_owned();
-            let format = ImageFormat::from_path(&path).ok_or_else(|| anyhow::anyhow!("无法识别图片格式"))?;
+            let format = ImageFormat::from_media_path(&path).ok_or_else(|| anyhow::anyhow!("无法识别素材格式"))?;
             let (size_bytes, modified) = file_version(&path)?;
             let mut catalog = self.core.catalog.lock();
             let folder_id = catalog.upsert_folder(&folder)?;
@@ -1097,7 +744,11 @@ impl UiState {
     }
 
     fn open_folder(&mut self, path: PathBuf) {
-        if self.saving.is_some() || self.confirm_editor_leave(EditorDestination::Folder(path.clone())) {
+        self.open_folder_at(path, false);
+    }
+
+    fn open_folder_at(&mut self, path: PathBuf, new_root: bool) {
+        if self.saving.is_some() || self.confirm_editor_leave(EditorDestination::Folder(path.clone(), new_root)) {
             return;
         }
         if self.ui.window().is_fullscreen() {
@@ -1110,37 +761,47 @@ impl UiState {
             }
             return;
         }
+        let path = path.canonicalize().unwrap_or(path);
+        self.record_folder(&path, new_root);
         self.leave_conversion_if_open();
         self.leave_rename_if_open();
         self.set_marked(HashSet::new());
-        self.selection_anchor = None;
+        self.browser.selection_anchor = None;
         let mut settings = self.core.settings_snapshot();
         settings.last_folder = Some(path.clone());
         if let Ok(canonical) = path.canonicalize() {
             settings.hidden_recent_folders.retain(|hidden| hidden != &canonical);
         }
-        if settings.sort.key != self.sort.key
-            || settings.sort.direction != self.sort.direction
+        if settings.sort.key != self.browser.sort.key
+            || settings.sort.direction != self.browser.sort.direction
         {
-            settings.sort = self.sort.clone();
+            settings.sort = self.browser.sort.clone();
         }
         self.core.update_settings(settings.clone());
         let _ = settings.save(&gimage_core::paths::settings_path());
 
-        self.entries.clear();
-        self.requested.clear();
-        self.loaded = 0;
-        self.total = 0;
-        self.loading_more = false;
-        self.rows.set_vec(Vec::new());
+        self.browser.entries.clear();
+        self.browser.requested.clear();
+        self.browser.loaded = 0;
+        self.browser.total = 0;
+        self.browser.loading_more = false;
+        self.browser.rows.set_vec(Vec::new());
         self.clear_selection();
         self.clear_preview_buffer();
-        self.preview = PreviewState { seq: 0, id: -1, width: 0, height: 0, detail_requested: false };
+        self.browser.preview = PreviewState { seq: 0, id: -1, width: 0, height: 0, detail_requested: false };
         self.park_editor();
-        self.filter = ImageFilter::default();
-        self.sort = settings.sort.clone();
-        self.format_model.set_vec(Vec::new());
+        self.browser.filter = ImageFilter::default();
+        self.browser.pending_reload = None;
+        self.browser.query_pending = false;
+        self.browser.descendant_source = false;
+        self.browser.sort = settings.sort.clone();
+        self.browser.format_model.set_vec(Vec::new());
+        self.ui.global::<App>().set_active_format_count(0);
 
+        self.browser.folder_covers.clear();
+        self.browser.child_folder_model.set_vec(Vec::new());
+        self.browser.folder_metadata_revision = self.browser.folder_metadata_revision.wrapping_add(1);
+        self.browser.visible_folders = 0..0;
         if let Some(app) = self.app() {
             app.set_preview_id(-1);
             app.set_preview_w(0);
@@ -1152,6 +813,11 @@ impl UiState {
                     .into(),
             );
             app.set_folder_path(display_path(&path).into());
+            app.set_child_folders(ModelRc::default());
+            app.set_file_grid_prefix(0);
+            app.set_selected_child_folder("".into());
+            app.set_child_folder_scope("".into());
+            app.set_show_descendants(false);
             app.set_temporary_browser(false);
             app.set_scanning(true);
             app.set_scan_status("正在扫描文件夹…".into());
@@ -1161,164 +827,16 @@ impl UiState {
             app.set_loaded_images(0);
             app.set_total_images(0);
             app.set_can_load_more(false);
-            app.set_grid_rows(ModelRc::new(self.rows.clone()));
+            app.set_grid_rows(ModelRc::new(self.browser.rows.clone()));
         }
-        self.generation = actions::begin_scan(&self.core, path, self.sort.clone(), self.filter.clone());
+        self.generation = actions::begin_scan(&self.core, path, self.browser.sort.clone(), self.browser.filter.clone(), self.ui.global::<App>().get_show_hidden_assets());
         self.page = 0;
         if let Some(app) = self.app() { app.set_page(0); }
     }
 
-    fn refresh(&mut self) {
-        self.reload_view();
-    }
-
-    fn reload_view(&mut self) {
-        if let Some(mut session) = self.core.current_session() {
-            if session.temporary_catalog.is_some() {
-                self.generation = self.core.next_generation();
-                session.generation = self.generation;
-                session.sort = self.sort.clone();
-                session.filter = self.filter.clone();
-                self.core.set_session(Some(session));
-                actions::load_page(&self.core, self.generation, 0);
-                return;
-            }
-            self.generation = actions::begin_scan(
-                &self.core,
-                session.path.clone(),
-                self.sort.clone(),
-                self.filter.clone(),
-            );
-            self.entries.clear();
-            self.requested.clear();
-            self.loaded = 0;
-            self.total = 0;
-            self.loading_more = false;
-            self.rows.set_vec(Vec::new());
-            self.clear_selection();
-            if let Some(app) = self.app() {
-                app.set_scanning(true);
-                app.set_scan_status("正在重新扫描…".into());
-                app.set_grid_rows(ModelRc::new(self.rows.clone()));
-                app.set_loaded_images(0);
-                app.set_total_images(0);
-            }
-        }
-    }
-
-    fn load_more(&mut self) {
-        if self.loading_more || self.loaded as u64 >= self.total {
-            return;
-        }
-        self.loading_more = true;
-        if let Some(app) = self.app() {
-            app.set_loading_more(true);
-        }
-        actions::load_page(&self.core, self.generation, self.loaded);
-    }
-
-    fn update_sort(&mut self, index: i32, descending: bool) {
-        self.sort = sort_spec(index, descending);
-        let mut settings = self.core.settings_snapshot();
-        settings.sort = self.sort.clone();
-        self.core.update_settings(settings.clone());
-        let _ = settings.save(&gimage_core::paths::settings_path());
-        if let Some(app) = self.app() {
-            app.set_sort_index(index);
-            app.set_sort_descending(descending);
-        }
-        self.reload_view();
-    }
-
-    fn change_scan_depth(&mut self, depth: i32) {
-        let depth = depth.clamp(0, 5) as u8;
-        let mut settings = self.core.settings_snapshot();
-        if settings.effective_scan_depth() == depth { return; }
-        settings.recursive_scan = depth > 0;
-        if depth > 0 { settings.scan_depth = depth; }
-        if let Err(error) = settings.save(&gimage_core::paths::settings_path()) {
-            self.toast(format!("无法保存扫描深度：{error}"), true);
-            return;
-        }
-        self.core.update_settings(settings.clone());
-        let app = self.ui.global::<App>();
-        app.set_scan_depth_limit(i32::from(depth));
-        app.set_settings_recursive(settings.recursive_scan);
-        self.reload_view();
-    }
-
-    fn set_favorites_filter(&mut self, only: bool) {
-        self.filter.favorites_only = only;
-        if let Some(app) = self.app() {
-            app.set_favorites_only(only);
-        }
-        self.reload_view();
-    }
-
-    fn toggle_format_filter(&mut self, label: &str) {
-        let Some(format) = self.core.current_session().and_then(|session| {
-            self.core.catalog_for(&session).folder_formats_at_depth(session.id, session.filter.max_directory_depth).ok()
-        }).and_then(|formats| formats.into_iter().find(|format| format.label() == label)) else {
-            return;
-        };
-        if let Some(position) = self.filter.formats.iter().position(|f| f == &format) {
-            self.filter.formats.remove(position);
-        } else {
-            self.filter.formats.push(format);
-        }
-        self.rebuild_formats();
-        self.reload_view();
-    }
-
-    fn rebuild_formats(&mut self) {
-        let formats = self.core.current_session().and_then(|session| {
-            self.core.catalog_for(&session).folder_formats_at_depth(session.id, session.filter.max_directory_depth).ok()
-        }).unwrap_or_default();
-        self.format_model.set_vec(formats.iter().map(|format| FormatChip {
-            label: format.label().into(),
-            active: self.filter.formats.contains(format),
-        }).collect::<Vec<_>>());
-    }
-
-    fn toggle_favorite(&mut self, id: i64) {
-        let Some(meta) = self
-            .entries
-            .iter()
-            .find(|entry| entry.meta.id == id)
-            .map(|entry| entry.meta.clone())
-            .or_else(|| actions::image_meta_for(&self.core, id))
-        else {
-            return;
-        };
-        let favorite = !meta.favorite;
-        if let Err(error) = actions::set_favorite(&self.core, id, favorite) {
-            if let Some(app) = self.app() {
-                app.set_toast_message(format!("收藏失败：{error}").into());
-                app.set_toast_error(true);
-            }
-            return;
-        }
-        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.meta.id == id) {
-            entry.meta.favorite = favorite;
-        }
-        if let Some(index) = self.entry_index(id) {
-            self.refresh_row(index);
-        }
-        if let Some(app) = self.app() {
-            app.set_sel_favorite(favorite);
-            app.set_toast_message(if favorite { "已加入收藏" } else { "已取消收藏" }.into());
-            app.set_toast_error(false);
-        }
-        self.toast_until = Some(Instant::now() + Duration::from_secs(3));
-        if self.filter.favorites_only {
-            self.reload_view();
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Event pump
-    // -----------------------------------------------------------------------
     pub fn tick(&mut self) {
+        self.update_video();
+        self.update_inbox_video();
         self.drain_events();
         let now = Instant::now();
         self.tick_conversion(now);
@@ -1326,19 +844,20 @@ impl UiState {
         // Keep pending changes while the user is previewing or editing, or
         // while a scan is already reconciling the folder.
         if self.page == 0
-            && !self.loading_more
-            && self.pending_reload.is_none()
+            && !self.browser.query_pending
+            && !self.browser.loading_more
+            && self.browser.pending_reload.is_none()
             && self.app().is_some_and(|app| {
                 !app.get_scanning()
                     && !app.get_export_open()
                     && !app.get_confirm_open()
             })
         {
-            let changed = self.core.folder_watch.try_lock().is_some_and(|watch| {
-                watch.as_ref().is_some_and(|watch| watch.take_due(self.generation, now))
+            let changed = self.core.folder_watch.try_lock().and_then(|watch| {
+                watch.as_ref().and_then(|watch| watch.take_due(self.generation, now))
             });
-            if changed {
-                self.reload_view();
+            if let Some(changed) = changed {
+                self.refresh_after_changes(changed);
             }
         }
         if let Some(until) = self.toast_until
@@ -1348,12 +867,13 @@ impl UiState {
             if let Some(app) = self.app() {
                 app.set_toast_message("".into());
             }
+            self.sync_settings_window();
         }
-        if let Some(due) = self.pending_reload
+        if let Some(due) = self.browser.pending_reload
             && now >= due
         {
-            self.pending_reload = None;
-            self.reload_view();
+            self.browser.pending_reload = None;
+            self.query_view();
         }
         if let Some(due) = self.pending_edit_render
             && now >= due
@@ -1361,10 +881,10 @@ impl UiState {
             self.pending_edit_render = None;
             self.edit_render_now();
         }
-        if let Some(due) = self.pending_columns
+        if let Some(due) = self.browser.pending_columns
             && now >= due
         {
-            self.pending_columns = None;
+            self.browser.pending_columns = None;
             self.rebuild_rows();
         }
     }
@@ -1376,7 +896,51 @@ impl UiState {
     }
 
     fn handle_event(&mut self, event: AppEvent) {
+        let settings_changed = matches!(&event, AppEvent::SettingsStats { .. } | AppEvent::CacheStats(_)
+            | AppEvent::LibraryUpdated { .. } | AppEvent::Toast { .. } | AppEvent::UpdateChecked(_)
+            | AppEvent::UpdateDownloaded(_));
         match event {
+            AppEvent::LibraryTreeReady { serial, rows, paths, libraries } => {
+                self.finish_library_tree(serial, rows, paths, libraries);
+                self.sync_settings_window();
+            }
+            AppEvent::FolderMetadataReady { revision, folders } => self.finish_folder_metadata(revision, folders),
+            AppEvent::TreeBranchesReady { serial, branches } => self.finish_tree_group(serial, branches),
+            AppEvent::InboxChanged { revision, snapshot } => self.inbox_changed(revision, snapshot),
+            AppEvent::InboxThumbnails(images) => self.inbox_thumbnails(images),
+            AppEvent::InboxPreview { revision, result } => self.inbox_preview(revision, result),
+            AppEvent::FileOperationFinished { generation, result, changes, intake } => {
+                if intake { self.inbox_move_finished(&result); }
+                let refresh = result.count > 0 || result.error.is_some();
+                let active = self.core.current_session().map(|session| session.path);
+                let relocated = active.as_ref().and_then(|path| result.moves.iter()
+                    .find_map(|(old, new)| library::remap_under(path, old, new)));
+                for (old, new) in result.moves {
+                    self.remap_library_paths(&old, &new);
+                }
+                if !intake {
+                    if let Some(error) = result.error {
+                        self.toast(error, true);
+                    } else if result.count > 0 {
+                        self.toast(format!("已处理 {} 个项目", result.count), false);
+                    }
+                }
+                if self.page == 0 && let Some(path) = relocated {
+                    self.invalidate_library_tree(changes);
+                    self.open_folder(path);
+                } else if refresh && self.page == 0 && generation == self.generation {
+                    if let Some(path) = active.filter(|path| !path.is_dir())
+                        && let Some(parent) = path.ancestors().skip(1).find(|path| path.is_dir())
+                    {
+                        self.invalidate_library_tree(changes);
+                        self.open_folder(parent.to_owned());
+                    } else {
+                        self.refresh_after_changes(changes);
+                    }
+                } else {
+                    self.invalidate_library_tree(changes);
+                }
+            }
             AppEvent::UpdateChecked(result) => self.update_checked(result),
             AppEvent::UpdateDownloaded(result) => self.update_downloaded(result),
             AppEvent::DroppedBrowser { request, generation, page, preview, result } => {
@@ -1384,7 +948,7 @@ impl UiState {
             }
             AppEvent::DroppedConversion { token, items } => self.conversion_dropped(token, items),
             AppEvent::BrowserAllSelected { generation, request, ids } => {
-                if self.page == 0 && generation == self.generation && request == self.mark_request {
+                if self.page == 0 && !self.browser.query_pending && self.browser.pending_reload.is_none() && generation == self.generation && request == self.browser.mark_request {
                     match ids {
                         Ok(ids) => self.set_marked(ids.into_iter().collect()),
                         Err(error) => self.toast(format!("无法全选：{error}"), true),
@@ -1394,7 +958,7 @@ impl UiState {
             AppEvent::RenameLoaded { token, entries } => self.rename_loaded(token, entries),
             AppEvent::RenamePreview { token, revision, order, targets } => self.rename_preview_ready(token, revision, order, targets),
             AppEvent::SettingsStats { cache, catalog, engine } => {
-                if self.page == 4 && let Some(app) = self.app() {
+                if let Some(app) = self.app() {
                     app.set_cache_stats(cache.into());
                     app.set_db_stats(catalog.into());
                     app.set_engine_detail(engine.into());
@@ -1402,7 +966,7 @@ impl UiState {
             }
             AppEvent::ConversionLoaded { token, items } => self.conversion_loaded(token, items),
             AppEvent::ExifReady { id, text } => {
-                if self.preview.id == id && let Some(app) = self.app() {
+                if self.browser.preview.id == id && let Some(app) = self.app() {
                     app.set_exif_text(text.into());
                 }
             }
@@ -1478,21 +1042,71 @@ impl UiState {
                     self.load_conversion();
                 }
             }
+            AppEvent::DirectoryContents { generation, children, descendants, subtree_available, sort } => {
+                if generation != self.generation { return; }
+                self.browser.folder_order_revision = self.browser.folder_order_revision.wrapping_add(1);
+                let app = self.ui.global::<App>();
+                let mut previous: HashMap<_, _> = self.browser.folder_covers.drain(..)
+                    .map(|cover| (cover.path.clone(), cover)).collect();
+                let mut folders = Vec::with_capacity(children.len());
+                for child in children {
+                    let path = display_path(&child.path);
+                    let cover = previous.remove(&path)
+                        .filter(|cover| child.media < 0 || cover.sources == child.covers)
+                        .unwrap_or_else(|| FolderCovers::new(child.path.clone(), child.media, child.covers));
+                    folders.push(ChildFolder {
+                        name: actions::folder_display_name(&child.path).into(),
+                        path: path.into(),
+                        media: cover.media,
+                        color_index: child.color_index,
+                        pinned: child.pinned,
+                        covers: ModelRc::new(cover.images.clone()),
+                    });
+                    self.browser.folder_covers.push(cover);
+                }
+                let scope = app.get_child_folder_scope();
+                if !scope.is_empty() && !folders.iter().any(|folder| folder.path == scope) {
+                    app.set_selected_child_folder("".into());
+                    app.set_child_folder_scope("".into());
+                    self.browser.filter.directory_prefix = None;
+                }
+                if !app.get_child_folders().iter().eq(folders.iter().cloned()) {
+                    self.browser.child_folder_model.set_vec(folders);
+                    app.set_child_folders(ModelRc::new(self.browser.child_folder_model.clone()));
+                }
+                self.update_folder_card_preferences();
+                self.browser.descendant_source = subtree_available;
+                app.set_show_descendants(descendants);
+                self.request_folder_covers();
+                if let Some(session) = self.core.current_session() {
+                    let current_sort = self.core.settings.read().folder_sorts.get(&session.path).copied().unwrap_or_default();
+                    if sort != current_sort {
+                        self.sort_folder_cards(&session.path, current_sort);
+                    }
+                }
+            }
+            AppEvent::FolderCardOrder { revision, parent, paths } => self.finish_folder_card_sort(revision, &parent, paths),
             AppEvent::PageReady { generation, offset, total, items } => {
                 if generation != self.generation {
                     return;
                 }
-                self.loading_more = false;
+                let query_changed = std::mem::take(&mut self.browser.query_pending);
+                if query_changed {
+                    let descendants = self.browser.descendant_source && self.browser.filter.query.trim().is_empty();
+                    self.ui.global::<App>().set_show_descendants(descendants);
+                }
+                self.request_folder_covers();
+                self.browser.loading_more = false;
                 if offset == 0 {
-                    self.entries.clear();
-                    self.requested.clear();
-                } else if offset < self.loaded {
+                    self.browser.entries.clear();
+                    self.browser.requested.clear();
+                } else if offset < self.browser.loaded {
                     return;
                 }
-                self.total = total;
-                self.loaded = offset.saturating_add(items.len() as u32);
+                self.browser.total = total;
+                self.browser.loaded = offset.saturating_add(items.len() as u32);
                 for item in items {
-                    self.entries.push(Entry {
+                    self.browser.entries.push(Entry {
                         meta: item,
                         thumb: None,
                         state: 0,
@@ -1502,27 +1116,31 @@ impl UiState {
                     });
                 }
                 self.rebuild_rows();
-                if offset == 0 && self.page == 1 && self.preview.id >= 0 {
+                if offset == 0 && self.page == 1 && self.browser.preview.id >= 0 {
+                    self.browser.preview_items.set_vec(Vec::new());
                     let position = self.core.current_session().and_then(|session| {
                         self.core.catalog_for(&session).image_position(
-                            session.id, &session.sort, &session.filter, self.preview.id
+                            session.id, &session.sort, &session.filter, self.browser.preview.id
                         ).ok().flatten()
                     }).unwrap_or(1);
                     if let Some(app) = self.app() {
                         app.set_preview_pos(position as i32);
-                        app.set_preview_total(self.total.max(position) as i32);
+                        app.set_preview_total(self.browser.total.max(position) as i32);
                     }
-                    if let Some(meta) = actions::image_meta_for(&self.core, self.preview.id) {
+                    if let Some(meta) = actions::image_meta_for(&self.core, self.browser.preview.id)
+                        && !meta.format.is_video()
+                    {
                         self.set_preview_window(meta.id, meta.path);
                         if self.app().is_some_and(|app| !app.get_preview_loading()) {
                             self.core.preview_buffer.prefetch();
                         }
                     }
+                    self.refresh_preview_items();
                 }
                 if let Some(app) = self.app() {
                     app.set_total_images(total.min(i32::MAX as u64) as i32);
-                    app.set_loaded_images(self.loaded as i32);
-                    app.set_can_load_more((self.loaded as u64) < total);
+                    app.set_loaded_images(self.browser.loaded as i32);
+                    app.set_can_load_more((self.browser.loaded as u64) < total);
                     app.set_loading_more(false);
                 }
             }
@@ -1530,56 +1148,81 @@ impl UiState {
                 if generation != self.generation {
                     return;
                 }
-                self.loading_more = false;
+                if self.browser.query_pending {
+                    self.clear_browser_results();
+                }
+                self.browser.loading_more = false;
                 if let Some(app) = self.app() {
                     app.set_loading_more(false);
                     app.set_toast_message(format!("加载图片失败：{error}").into());
                     app.set_toast_error(true);
                 }
             }
-            AppEvent::ThumbReady { generation, cache_epoch, id, px, image } => {
+            AppEvent::ThumbReady { generation, cache_epoch, target, px, image } => {
                 if generation != self.generation || cache_epoch != self.core.cache.epoch() {
                     return;
                 }
-                self.requested.remove(&(id, px));
                 if px != self.core.settings.read().thumbnail_px {
                     return;
                 }
+                let id = match target {
+                    ThumbTarget::Asset(id) => id,
+                    ThumbTarget::Preview(id) => {
+                        self.finish_preview_thumb(id, Some(&image));
+                        return;
+                    }
+                    ThumbTarget::Folder { path, slot } => {
+                        self.finish_folder_cover(&path, slot, Some(&image));
+                        return;
+                    }
+                };
+                self.browser.requested.remove(&(id, px));
                 let Some(index) = self.entry_index(id) else {
                     return;
                 };
-                if self.page != 0 || !self.visible_rows.contains(&self.entries[index].row) {
+                if self.page != 0 || !self.browser.visible_rows.contains(&self.browser.entries[index].row) {
                     return;
                 }
                 let image = to_slint_image(&image);
-                self.entries[index].thumb = Some(image.clone());
-                self.entries[index].state = 1;
-                self.entries[index].error = None;
+                self.browser.entries[index].thumb = Some(image.clone());
+                self.browser.entries[index].state = 1;
+                self.browser.entries[index].error = None;
                 self.refresh_row(index);
-                if self.selected == Some(id)
+                if self.browser.selected == Some(id)
                     && let Some(app) = self.app()
                 {
                     app.set_sel_thumb(image);
                 }
             }
-            AppEvent::ThumbFailed { generation, cache_epoch, id, px, error } => {
+            AppEvent::ThumbFailed { generation, cache_epoch, target, px, error } => {
                 if generation != self.generation || cache_epoch != self.core.cache.epoch() {
                     return;
                 }
-                self.requested.remove(&(id, px));
                 if px != self.core.settings.read().thumbnail_px {
                     return;
                 }
+                let id = match target {
+                    ThumbTarget::Asset(id) => id,
+                    ThumbTarget::Preview(id) => {
+                        self.finish_preview_thumb(id, None);
+                        return;
+                    }
+                    ThumbTarget::Folder { path, slot } => {
+                        self.finish_folder_cover(&path, slot, None);
+                        return;
+                    }
+                };
+                self.browser.requested.remove(&(id, px));
                 let Some(index) = self.entry_index(id) else {
                     return;
                 };
-                self.entries[index].state = 2;
-                self.entries[index].error = Some(error);
+                self.browser.entries[index].state = 2;
+                self.browser.entries[index].error = Some(error);
                 self.refresh_row(index);
             }
             AppEvent::ProbeReady { id, info } => {
                 let Ok(info) = info else { return };
-                if let Some(entry) = self.entries.iter_mut().find(|entry| entry.meta.id == id) {
+                if let Some(entry) = self.browser.entries.iter_mut().find(|entry| entry.meta.id == id) {
                     entry.meta.width = Some(info.width);
                     entry.meta.height = Some(info.height);
                     entry.meta.orientation = info.orientation;
@@ -1587,10 +1230,10 @@ impl UiState {
                 if let Some(index) = self.entry_index(id) {
                     self.refresh_row(index);
                 }
-                if self.selected == Some(id) {
+                if self.browser.selected == Some(id) {
                     self.select(id);
                 }
-                if self.preview.id == id && let Some(app) = self.app() {
+                if self.browser.preview.id == id && let Some(app) = self.app() {
                     let (w, h) = if (5..=8).contains(&info.orientation) {
                         (info.height, info.width)
                     } else {
@@ -1612,11 +1255,11 @@ impl UiState {
                 match kind {
                     RenderKind::Conversion => self.conversion_preview_ready(seq, image),
                     RenderKind::Preview => {
-                        if self.page != 1 || seq != self.preview.seq {
+                        if self.page != 1 || seq != self.browser.preview.seq {
                             return;
                         }
-                        self.preview.width = width;
-                        self.preview.height = height;
+                        self.browser.preview.width = width;
+                        self.browser.preview.height = height;
                         if let Some(app) = self.app() {
                             app.set_preview_image(slint::Image::from_rgba8(image));
                             app.set_preview_w(width as i32);
@@ -1649,7 +1292,7 @@ impl UiState {
                         self.conversion_preview_failed(seq, error);
                         return;
                     }
-                    RenderKind::Preview => self.page == 1 && seq == self.preview.seq,
+                    RenderKind::Preview => self.page == 1 && seq == self.browser.preview.seq,
                     RenderKind::Editor => seq == self.edit.seq,
                 };
                 if !current {
@@ -1693,14 +1336,16 @@ impl UiState {
                 let rows: Vec<FolderRow> = folders
                     .iter()
                     .filter(|folder| !hidden.contains(&PathBuf::from(&folder.path)))
+                    .take(5)
                     .map(|folder| FolderRow {
                         id: folder.id as i32,
                         name: folder.name.clone().into(),
-                        path: folder.path.clone().into(),
+                        path: display_path(std::path::Path::new(&folder.path)).into(),
                         count: folder.count as i32,
                     })
                     .collect();
                 self.folder_model.set_vec(rows);
+                self.rebuild_library();
                 if let Some(app) = self.app() {
                     app.set_recent_folders(ModelRc::new(self.folder_model.clone()));
                     app.set_library_stats(stats.clone().into());
@@ -1715,6 +1360,9 @@ impl UiState {
             AppEvent::RefreshRequested => {
                 self.reload_view();
             }
+        }
+        if settings_changed {
+            self.sync_settings_window();
         }
     }
 
@@ -1752,7 +1400,7 @@ impl UiState {
     // Editing callbacks
     // -----------------------------------------------------------------------
     fn jump_to_editor_for_selected(&mut self) {
-        if let Some(id) = self.selected {
+        if let Some(id) = self.browser.selected {
             self.open_editor(id);
         }
     }
@@ -1796,7 +1444,7 @@ impl UiState {
         if self.saving.is_some() {
             return;
         }
-        if self.selected.is_none() {
+        if self.browser.selected.is_none() {
             self.set_page(5);
             return;
         }
@@ -1819,7 +1467,7 @@ impl UiState {
         if let Some(app) = self.app() {
             app.set_export_open(false);
         }
-        let target_items = self.selected
+        let target_items = self.browser.selected
             .and_then(|id| actions::image_meta_for(&self.core, id)
                 .map(|meta| TaskItem { id, path: meta.path, edits: self.draft_for(id).map(EditState::export_edits), rename_target: None }))
             .into_iter()
@@ -1849,6 +1497,7 @@ impl UiState {
             return;
         };
         match pending {
+            PendingConfirm::Recycle(paths) => self.perform_file_operation(paths, None, false),
             PendingConfirm::Update(update) => self.download_update(update),
             PendingConfirm::SaveEdit => self.save_edit(),
             PendingConfirm::Conversion(options) => self.start_conversion(options),
@@ -1860,7 +1509,7 @@ impl UiState {
                 self.save_destination = Some(destination);
                 self.save_edit();
             }
-            PendingConfirm::Exit => { let _ = self.ui.hide(); }
+            PendingConfirm::Exit => self.close_windows(),
             PendingConfirm::Export(items, options) => {
                 actions::start_export(&self.core, items, options, "导出 1 张图片".into());
             }
@@ -1889,7 +1538,7 @@ impl UiState {
             EditorDestination::Page(page) => self.set_page(page),
             EditorDestination::Preview(id) => self.open_preview(id),
             EditorDestination::Editor(id) => self.open_editor(id),
-            EditorDestination::Folder(path) => self.open_folder(path),
+            EditorDestination::Folder(path, new_root) => self.open_folder_at(path, new_root),
             EditorDestination::Image(path) => self.open_image_path(path),
             EditorDestination::Drop(paths) => self.drop_paths(paths),
             EditorDestination::Exit => self.request_exit(),
@@ -1967,6 +1616,10 @@ impl UiState {
     }
 
     pub fn can_exit(&mut self) -> bool {
+        if self.inbox.is_moving() {
+            self.toast("正在移动待收录素材，请稍候。".into(), false);
+            return false;
+        }
         if self.ui.global::<App>().get_update_busy() {
             self.toast("正在处理更新，请稍候".into(), false);
             return false;
@@ -1981,6 +1634,10 @@ impl UiState {
         let pending = usize::from(!self.edit.params.is_identity())
             + self.drafts.values().filter(|draft| !draft.params.is_identity()).count();
         if pending == 0 {
+            self.hide_inbox();
+            if let Some(window) = &self.settings_window {
+                let _ = window.hide();
+            }
             return true;
         }
         self.pending_confirm = Some(PendingConfirm::Exit);
@@ -1995,7 +1652,15 @@ impl UiState {
     }
 
     fn request_exit(&mut self) {
-        if self.can_exit() { let _ = self.ui.hide(); }
+        if self.can_exit() { self.close_windows(); }
+    }
+
+    fn close_windows(&mut self) {
+        if let Some(window) = &self.settings_window {
+            let _ = window.hide();
+        }
+        self.hide_inbox();
+        let _ = self.ui.hide();
     }
 
     fn open_rename(&mut self) {
@@ -2079,7 +1744,7 @@ impl UiState {
         if let Err(error) = staged.launch() {
             self.toast(error, true);
         } else {
-            let _ = self.ui.hide();
+            self.close_windows();
         }
     }
 
@@ -2088,27 +1753,29 @@ impl UiState {
     // -----------------------------------------------------------------------
     fn settings_apply(&mut self) {
         let Some(app) = self.app() else { return };
+        let draft = self.settings_window.as_ref().map(|window| window.global::<App>())
+            .unwrap_or_else(|| self.ui.global::<App>());
         let previous = self.core.settings_snapshot();
         let mut settings = previous.clone();
-        settings.theme = if app.get_settings_dark() {
+        settings.theme = if draft.get_settings_dark() {
             gimage_core::Theme::Dark
         } else {
             gimage_core::Theme::Light
         };
-        settings.thumbnail_px = app.get_settings_thumb_px().max(1) as u32;
+        settings.thumbnail_px = draft.get_settings_thumb_px().max(1) as u32;
         if !Settings::THUMBNAIL_SIZES.contains(&settings.thumbnail_px) {
             settings.thumbnail_px = 320;
         }
-        settings.concurrency = app.get_settings_concurrency().max(1) as u32;
-        settings.memory_cache_mb = app.get_settings_mem_mb().max(16) as u32;
-        settings.disk_cache_mb = app.get_settings_disk_mb().max(32) as u32;
-        settings.recursive_scan = app.get_settings_recursive();
-        settings.include_hidden = app.get_settings_hidden();
-        settings.low_power = app.get_settings_low_power();
+        settings.concurrency = draft.get_settings_concurrency().max(1) as u32;
+        settings.memory_cache_mb = draft.get_settings_mem_mb().max(16) as u32;
+        settings.disk_cache_mb = draft.get_settings_disk_mb().max(32) as u32;
+        settings.recursive_scan = draft.get_settings_recursive();
+        settings.include_hidden = draft.get_settings_hidden();
+        settings.low_power = draft.get_settings_low_power();
         settings.file_menu_positions = [
-            app.get_settings_context_browse(), app.get_settings_context_convert(), app.get_settings_context_rename(),
+            draft.get_settings_context_browse(), draft.get_settings_context_convert(), draft.get_settings_context_rename(),
         ].map(|position| position.clamp(0, 2) as u8);
-        settings.explorer_menu_enabled = app.get_settings_explorer_menu();
+        settings.explorer_menu_enabled = draft.get_settings_explorer_menu();
         let settings = settings.normalized();
         let update_explorer_menu = settings.explorer_menu_enabled || previous.explorer_menu_enabled;
         if update_explorer_menu {
@@ -2160,7 +1827,7 @@ impl UiState {
         app.set_toast_error(false);
         self.toast_until = Some(Instant::now() + Duration::from_secs(4));
         if settings.recursive_scan != previous.recursive_scan || settings.include_hidden != previous.include_hidden {
-            self.reload_view();
+            self.refresh();
         } else if settings.thumbnail_px != previous.thumbnail_px {
             self.reset_thumbnails();
         }
@@ -2195,10 +1862,115 @@ impl UiState {
         });
     }
 
+    fn show_settings(&mut self) {
+        if self.settings_window.is_none() {
+            let window = match SettingsWindow::new() {
+                Ok(window) => window,
+                Err(error) => { self.toast(format!("无法打开设置：{error}"), true); return; }
+            };
+            let app = window.global::<App>();
+            let weak = window.as_weak();
+            window.on_dismiss(move || {
+                if let Some(window) = weak.upgrade() {
+                    let _ = window.hide();
+                }
+            });
+            macro_rules! forward {
+                ($on:ident, $invoke:ident $(, $argument:ident)*) => {{
+                    let main = self.ui.as_weak();
+                    app.$on(move |$($argument),*| {
+                        if let Some(main) = main.upgrade() {
+                            main.global::<App>().$invoke($($argument),*);
+                        }
+                    });
+                }};
+            }
+            forward!(on_settings_apply, invoke_settings_apply);
+            forward!(on_cache_clear, invoke_cache_clear);
+            forward!(on_check_updates, invoke_check_updates);
+            forward!(on_open_data_folder, invoke_open_data_folder);
+            forward!(on_add_library, invoke_add_library);
+            forward!(on_add_watch_directory, invoke_add_watch_directory);
+            forward!(on_remove_watch_directory, invoke_remove_watch_directory, path);
+            forward!(on_set_watch_recursive, invoke_set_watch_recursive, path, enabled);
+            forward!(on_remove_library, invoke_remove_library, path);
+            forward!(on_folder_action, invoke_folder_action, path, action);
+            forward!(on_theme_toggled, invoke_theme_toggled, dark);
+            forward!(on_confirm_accepted, invoke_confirm_accepted);
+            forward!(on_confirm_discarded, invoke_confirm_discarded);
+            forward!(on_confirm_canceled, invoke_confirm_canceled);
+            self.settings_window = Some(window);
+        }
+        let window = self.settings_window.as_ref().unwrap();
+        if !window.window().is_visible() {
+            let app = window.global::<App>();
+            let settings = self.core.settings_snapshot();
+            app.set_settings_dark(matches!(settings.theme, gimage_core::Theme::Dark));
+            app.set_settings_thumb_px(settings.thumbnail_px as i32);
+            app.set_settings_concurrency(settings.concurrency as i32);
+            app.set_settings_mem_mb(settings.memory_cache_mb as i32);
+            app.set_settings_disk_mb(settings.disk_cache_mb as i32);
+            app.set_settings_recursive(settings.recursive_scan);
+            app.set_settings_hidden(settings.include_hidden);
+            app.set_settings_low_power(settings.low_power);
+            app.set_settings_explorer_menu(settings.explorer_menu_enabled);
+            let [browse, convert, rename] = settings.file_menu_positions.map(i32::from);
+            app.set_settings_context_browse(browse);
+            app.set_settings_context_convert(convert);
+            app.set_settings_context_rename(rename);
+        }
+        if let Err(error) = window.show() {
+            self.toast(format!("无法显示设置：{error}"), true);
+        } else {
+            use slint::winit_030::WinitWindowAccessor;
+            crate::native::set_window_shadow(window.window(), true);
+            window.window().set_minimized(false);
+            let _ = window.window().with_winit_window(|native| native.focus_window());
+            self.sync_settings_window();
+            self.refresh_settings_stats();
+        }
+    }
+
+    pub fn sync_settings_window(&self) {
+        let Some(window) = self.settings_window.as_ref().filter(|window| window.window().is_visible()) else { return };
+        let source = self.ui.global::<App>();
+        let settings = window.global::<App>();
+        let theme = self.ui.global::<Theme>();
+        let window_theme = window.global::<Theme>();
+        window_theme.set_dark(theme.get_dark());
+        window_theme.set_low_power(theme.get_low_power());
+        window_theme.set_font(theme.get_font());
+        macro_rules! sync {
+            ($($get:ident => $set:ident),* $(,)?) => { $(settings.$set(source.$get());)* };
+        }
+        sync!(
+            get_libraries => set_libraries,
+            get_watch_directories => set_watch_directories,
+            get_cache_stats => set_cache_stats,
+            get_db_stats => set_db_stats,
+            get_engine_detail => set_engine_detail,
+            get_version_info => set_version_info,
+            get_update_busy => set_update_busy,
+            get_update_status => set_update_status,
+            get_toast_message => set_toast_message,
+            get_toast_error => set_toast_error,
+            get_confirm_title => set_confirm_title,
+            get_confirm_body => set_confirm_body,
+            get_confirm_label => set_confirm_label,
+            get_confirm_danger => set_confirm_danger,
+            get_confirm_discard => set_confirm_discard,
+        );
+        settings.set_confirm_open(source.get_confirm_open() && matches!(self.pending_confirm, Some(PendingConfirm::Update(_))));
+    }
+
     // -----------------------------------------------------------------------
     // Helpers used by wiring
     // -----------------------------------------------------------------------
     fn set_page(&mut self, page: i32) {
+        if page == 4 {
+            self.show_settings();
+            return;
+        }
         if self.saving.is_some() {
             return;
         }
@@ -2220,6 +1992,7 @@ impl UiState {
         }
         if self.page == 1 && page != 1 {
             self.clear_preview_buffer();
+            self.browser.preview_items.set_vec(Vec::new());
         }
         self.page = page;
         if page != 0 {
@@ -2230,12 +2003,11 @@ impl UiState {
         }
         match page {
             1 => {
-                if let Some(id) = self.selected {
+                if let Some(id) = self.browser.selected {
                     self.open_preview(id);
                 }
             }
             3 => self.rebuild_task_model(),
-            4 => self.refresh_settings_stats(),
             5 => self.load_conversion(),
             6 => self.load_rename(),
             _ => {}
@@ -2251,6 +2023,7 @@ impl UiState {
     }
 
     fn remove_recent_folder(&mut self, path: PathBuf) {
+        let path = path.canonicalize().unwrap_or(path);
         let mut settings = self.core.settings_snapshot();
         if settings.last_folder.as_ref().and_then(|folder| folder.canonicalize().ok()).as_ref() == Some(&path) {
             settings.last_folder = None;
@@ -2303,10 +2076,6 @@ impl UiState {
     }
 }
 
-fn actions_sort(settings: &Settings) -> SortSpec {
-    settings.sort.clone()
-}
-
 
 // ---------------------------------------------------------------------------
 // Callback wiring
@@ -2326,22 +2095,6 @@ fn push(queue: &ActionQueue, action: impl FnOnce(&mut UiState) + 'static) {
 }
 
 impl UiState {
-    fn set_search(&mut self, text: String) {
-        if text == self.filter.query {
-            return;
-        }
-        self.filter.query = text;
-        self.pending_reload = Some(Instant::now() + Duration::from_millis(320));
-    }
-
-    fn on_columns(&mut self, columns: i32) {
-        let columns = (columns.max(1) as usize).min(12);
-        if columns != self.columns {
-            self.columns = columns;
-            self.pending_columns = Some(Instant::now() + Duration::from_millis(120));
-        }
-    }
-
     fn reveal(&mut self, id: i64) {
         if let Some(meta) = actions::image_meta_for(&self.core, id) {
             reveal_in_explorer(&meta.path);
@@ -2375,7 +2128,7 @@ impl UiState {
         };
         match action {
             "context-convert" | "context-rename" => {
-                if !self.marked.contains(&id) {
+                if !self.browser.marked.contains(&id) {
                     self.workbench_file = Some(TaskItem { id, path: meta.path, edits: None, rename_target: None });
                 }
                 self.set_page(if action == "context-convert" { 5 } else { 6 });
@@ -2383,7 +2136,24 @@ impl UiState {
             }
             "preview" => self.open_preview(id),
             "edit" => self.open_editor(id),
-            "open" => open_folder_in_shell(&meta.path),
+            "open" => {
+                if let Err(error) = crate::native::open_default(&meta.path) { self.toast(error, true); }
+            }
+            "fullscreen" => {
+                self.open_preview(id);
+                if self.page == 1 && !self.ui.window().is_fullscreen() { self.ui.invoke_toggle_fullscreen(); }
+            }
+            "rename" => {
+                if self.page == 1 { self.set_page(0); }
+                self.request_file_rename(meta.path);
+            }
+            "cover" => self.set_folder_cover(meta.path),
+            "hide" => self.set_asset_visibility(meta.path),
+            "recycle" => {
+                if self.browser.query_pending || self.browser.pending_reload.is_some() { return; }
+                if self.page == 1 { self.set_page(0); }
+                self.confirm_recycle(self.selection_paths(Some(id)));
+            }
             "open-with" => {
                 if let Err(error) = crate::native::open_with(&meta.path) {
                     self.toast(error, true);
@@ -2411,9 +2181,13 @@ impl UiState {
             "reveal" => reveal_in_explorer(&meta.path),
             "copy-path" => self.copy_text(display_path(&meta.path)),
             "copy-name" => self.copy_text(file_name_of(&meta.path)),
-            "copy-file" => self.copy_to_clipboard("已复制文件", |clipboard| {
-                clipboard.set().file_list(&[meta.path])
-            }),
+            "copy-file" => {
+                let paths = self.selection_paths(Some(id));
+                match crate::transfer::put_clipboard(&paths, false) {
+                    Ok(()) => self.toast("已复制文件".into(), false),
+                    Err(error) => self.toast(error, true),
+                }
+            }
             "copy-image" => {
                 let core = Arc::clone(&self.core);
                 let params = if self.page == 2 {
@@ -2429,6 +2203,11 @@ impl UiState {
                     core.emit(AppEvent::CopyImage(result));
                 });
             }
+            "export" if meta.format.is_video() => {
+                if let Some(destination) = rfd::FileDialog::new().set_title("导出素材到").pick_folder() {
+                    self.transfer_to(vec![meta.path], destination, false);
+                }
+            }
             "export" => {
                 self.select(id);
                 self.open_export_copy();
@@ -2440,7 +2219,7 @@ impl UiState {
     fn edit_param(&mut self, field: &str, value: f32) {
         match field {
             "open-editor" => {
-                if let Some(id) = self.selected {
+                if let Some(id) = self.browser.selected {
                     self.open_editor(id);
                 }
             }
@@ -2479,6 +2258,9 @@ impl UiState {
 
     fn set_theme(&mut self, dark: bool) {
         self.ui.global::<Theme>().set_dark(dark);
+        if let Some(window) = &self.settings_window {
+            window.global::<App>().set_settings_dark(dark);
+        }
         let mut settings = self.core.settings_snapshot();
         settings.theme = if dark {
             gimage_core::Theme::Dark
@@ -2537,6 +2319,8 @@ impl UiState {
 }
 
 pub fn wire(ui: &MainWindow, queue: ActionQueue) {
+    library::wire(ui, Rc::clone(&queue));
+    inbox::wire(ui, &queue);
     let app = ui.global::<App>();
     {
         let queue = Rc::clone(&queue);
@@ -2567,6 +2351,9 @@ pub fn wire(ui: &MainWindow, queue: ActionQueue) {
                 }
                 if action == "open" {
                     open_folder_in_shell(&path);
+                }
+                if action == "browse" {
+                    s.open_folder_at(path.clone(), true);
                 }
                 if action == "remove" {
                     s.remove_recent_folder(path);
@@ -2619,16 +2406,12 @@ pub fn wire(ui: &MainWindow, queue: ActionQueue) {
     simple!(on_select_all, |s| s.select_all_browser());
     simple!(on_clear_marked, |s| {
         s.set_marked(HashSet::new());
-        s.selection_anchor = None;
+        s.browser.selection_anchor = None;
         s.clear_selection();
     });
     {
         let queue = Rc::clone(&queue);
         app.on_scan_depth_changed(move |depth| push(&queue, move |s| s.change_scan_depth(depth)));
-    }
-    {
-        let queue = Rc::clone(&queue);
-        app.on_extend_marked(move |step| push(&queue, move |s| s.extend_browser_selection(step)));
     }
     simple!(on_convert_pick_folder, |s| s.choose_conversion_directory());
     simple!(on_convert_open_folder, |s| s.open_conversion_directory());
@@ -2687,6 +2470,12 @@ pub fn wire(ui: &MainWindow, queue: ActionQueue) {
     }
     {
         let queue = Rc::clone(&queue);
+        app.on_select_child_folder(move |path| {
+            push(&queue, move |s| s.select_child_folder(path.as_str()));
+        });
+    }
+    {
+        let queue = Rc::clone(&queue);
         app.on_open_folder_path(move |path| {
             let queue = Rc::clone(&queue);
             let path = PathBuf::from(path.to_string());
@@ -2732,6 +2521,14 @@ pub fn wire(ui: &MainWindow, queue: ActionQueue) {
     }
     {
         let queue = Rc::clone(&queue);
+        app.on_folder_viewport(move |first, end| {
+            push(&queue, move |s| {
+                s.set_folder_viewport(first.max(0) as usize..end.max(first).max(0) as usize);
+            });
+        });
+    }
+    {
+        let queue = Rc::clone(&queue);
         app.on_browser_viewport(move |first, end| {
             push(&queue, move |s| {
                 if s.page == 0 {
@@ -2743,14 +2540,18 @@ pub fn wire(ui: &MainWindow, queue: ActionQueue) {
     {
         let queue = Rc::clone(&queue);
         app.on_cell_clicked(move |id, mode| {
-            push(&queue, move |s| s.select_browser_cell(id as i64, mode));
+            push(&queue, move |s| s.select_browser_cell(id as i64, SelectionMode::card(mode)));
         });
     }
     {
         let queue = Rc::clone(&queue);
         app.on_cell_double_clicked(move |id| {
             let queue = Rc::clone(&queue);
-            push(&queue, move |s| s.open_preview(id as i64));
+            push(&queue, move |s| {
+                if !s.browser.query_pending && s.browser.pending_reload.is_none() {
+                    s.open_preview(id as i64);
+                }
+            });
         });
     }
     {

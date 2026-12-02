@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender};
 use gimage_cache::ThumbnailCache;
@@ -61,10 +60,17 @@ pub struct TaskRuntime {
 }
 
 #[derive(Clone, Debug)]
+pub enum ThumbTarget {
+    Asset(i64),
+    Preview(i64),
+    Folder { path: String, slot: usize },
+}
+
+#[derive(Clone, Debug)]
 pub struct ThumbRequest {
     pub generation: u64,
     pub cache_epoch: u64,
-    pub id: i64,
+    pub target: ThumbTarget,
     pub path: PathBuf,
     pub size_bytes: u64,
     pub mtime_ns: i64,
@@ -108,9 +114,6 @@ pub struct AppCore {
     next_seq: AtomicU64,
     pub session: Mutex<Option<FolderSession>>,
     pub data_dir: PathBuf,
-    pub cache_dir: PathBuf,
-    pub db_path: PathBuf,
-    pub started: Instant,
 }
 
 impl AppCore {
@@ -126,8 +129,6 @@ impl AppCore {
         renders: Sender<Option<RenderRequest>>,
         probes: Sender<(i64, PathBuf)>,
         data_dir: PathBuf,
-        cache_dir: PathBuf,
-        db_path: PathBuf,
     ) -> Self {
         let capabilities = engine.capabilities();
         let journal = TaskJournal::open(&data_dir.join("task-recovery"));
@@ -156,9 +157,6 @@ impl AppCore {
             next_seq: AtomicU64::new(1),
             session: Mutex::new(None),
             data_dir,
-            cache_dir,
-            db_path,
-            started: Instant::now(),
         }
     }
 
@@ -197,9 +195,15 @@ impl AppCore {
     }
 
     pub fn reserve_temp_image_ids(&self, count: usize) -> Option<i64> {
-        self.next_temp_image_id.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
-            id.checked_add(count as i64).filter(|&last| last <= i64::from(i32::MAX))
-        }).ok()
+        let count = i64::try_from(count).ok()?;
+        let mut start = self.next_temp_image_id.load(Ordering::Relaxed);
+        loop {
+            let end = start.checked_add(count).filter(|&id| id <= i64::from(i32::MAX))?;
+            match self.next_temp_image_id.compare_exchange_weak(start, end, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return Some(start),
+                Err(current) => start = current,
+            }
+        }
     }
 
     pub fn is_current(&self, generation: u64) -> bool {
@@ -307,10 +311,6 @@ impl AppCore {
             .unwrap_or_default()
     }
 
-    pub fn remove_task(&self, id: u64) {
-        self.tasks.lock().remove(&id);
-    }
-
     pub fn task_cancel(&self, id: u64) -> bool {
         match self.tasks.lock().get(&id) {
             Some(task) => {
@@ -352,13 +352,6 @@ impl AppCore {
         &self.data_dir
     }
 
-    pub fn cache_dir(&self) -> &Path {
-        &self.cache_dir
-    }
-
-    pub fn db_path(&self) -> &Path {
-        &self.db_path
-    }
 }
 
 /// Collect every image matching the session filter (paged, so a 100k-image

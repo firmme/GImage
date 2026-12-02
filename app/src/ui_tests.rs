@@ -9,9 +9,9 @@ use gimage_core::{
 use gimage_engine::RustImageEngine;
 use i_slint_backend_testing::ElementHandle;
 use slint::platform::{Key, PointerEventButton as Button, WindowEvent};
-use slint::{ComponentHandle, LogicalPosition, ModelRc, PhysicalSize, VecModel};
+use slint::{ComponentHandle, LogicalPosition, Model, ModelRc, PhysicalSize, VecModel};
 
-use crate::{App, GridRow, ImageCell, MainWindow, actions, core::AppCore, ui};
+use crate::{App, ChildFolder, GridRow, ImageCell, LibraryRow, MainWindow, actions, core::AppCore, ui};
 
 fn window() -> MainWindow {
     i_slint_backend_testing::init_no_event_loop();
@@ -62,6 +62,547 @@ fn right_click_opens_the_clicked_file_menu() {
 }
 
 #[test]
+fn file_menu_tracks_clicks_and_opens_inward_at_window_edges() {
+    let window = window();
+    let app = window.global::<App>();
+    app.set_browser_right_open(false);
+    app.set_page(1);
+    app.set_preview_id(42);
+    let received = Rc::new(RefCell::new(None));
+    let capture = Rc::clone(&received);
+    app.on_file_action(move |id, action| *capture.borrow_mut() = Some((id, action)));
+
+    // The first command is inset below the corner where the menu meets the pointer.
+    for (anchor, first_command) in [
+        ((380.0, 130.0), (395.0, 149.0)),
+        ((1300.0, 750.0), (1095.0, 295.0)),
+    ] {
+        *received.borrow_mut() = None;
+        let at = LogicalPosition::new(anchor.0, anchor.1);
+        pointer(&window, Button::Right, at, at);
+        let command = LogicalPosition::new(first_command.0, first_command.1);
+        pointer(&window, Button::Left, command, command);
+        assert_eq!(*received.borrow(), Some((42, "preview".into())), "anchor {anchor:?}");
+    }
+}
+
+#[test]
+fn file_card_star_toggles_without_selecting_or_opening_the_file() {
+    let window = window();
+    let app = window.global::<App>();
+    app.set_folder_path("D:\\Media".into());
+    let cells = Rc::new(VecModel::from(vec![ImageCell {
+        id: 42,
+        name: "asset.png".into(),
+        ..Default::default()
+    }]));
+    app.set_grid_rows(ModelRc::new(VecModel::from(vec![GridRow {
+        cells: ModelRc::new(cells.clone()),
+    }])));
+    let clicks = Rc::new(RefCell::new(Vec::new()));
+    let observed = clicks.clone();
+    app.on_star_clicked(move |id| {
+        observed.borrow_mut().push(id);
+        let mut cell = cells.row_data(0).unwrap();
+        cell.favorite = !cell.favorite;
+        cells.set_row_data(0, cell);
+    });
+    app.on_cell_clicked(|_, _| panic!("star click must not select the card"));
+    app.on_cell_double_clicked(|_| panic!("star click must not open the card"));
+
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(284.0, 165.0),
+    });
+    let star = ElementHandle::find_by_accessible_label(&window, "收藏文件").next().unwrap();
+    assert_eq!(star.accessible_checked(), Some(false));
+    star.mock_single_click(Button::Left);
+    let starred = ElementHandle::find_by_accessible_label(&window, "取消收藏").next().unwrap();
+    assert_eq!(starred.accessible_checked(), Some(true));
+    starred.mock_single_click(Button::Left);
+    assert_eq!(*clicks.borrow(), [42, 42]);
+}
+
+#[test]
+fn tree_folder_menu_anchors_at_the_label_pointer() {
+    let window = window();
+    let app = window.global::<App>();
+    let folder = LibraryRow {
+        name: "Library folder".into(),
+        path: "D:\\Media".into(),
+        available: true,
+        ..Default::default()
+    };
+    app.set_libraries(ModelRc::new(VecModel::from(vec![folder.clone()])));
+    app.set_library_tree(ModelRc::new(VecModel::from(vec![folder.clone()])));
+    let received = Rc::new(RefCell::new(None));
+    let capture = Rc::clone(&received);
+    app.on_directory_action(move |path, action| *capture.borrow_mut() = Some((path, action)));
+
+    let row = ElementHandle::find_by_accessible_label(&window, "Library folder").next().unwrap();
+    let origin = row.absolute_position();
+    let anchor = LogicalPosition::new(origin.x + 65.0, origin.y + 15.0);
+    pointer(&window, Button::Right, anchor, anchor);
+    let command = LogicalPosition::new(anchor.x + 15.0, anchor.y + 53.0);
+    pointer(&window, Button::Left, command, command);
+    assert_eq!(*received.borrow(), Some((folder.path, "new-child".into())));
+}
+
+#[test]
+fn titlebar_toolbox_opens_on_hover_without_taking_focus_from_search_or_the_menu() {
+    use std::time::Duration;
+    let window = window();
+    let app = window.global::<App>();
+    app.set_folder_path("D:\\Media".into());
+    let tool = Rc::new(RefCell::new(None));
+    let capture = Rc::clone(&tool);
+    app.on_open_rename(move || *capture.borrow_mut() = Some("rename"));
+    let find = |name| {
+        ElementHandle::find_by_accessible_label(&window, name)
+            .find(|item| item.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::Button))
+    };
+    let move_to = |item: &ElementHandle| {
+        let at = item.absolute_position();
+        window.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(at.x + item.size().width / 2.0, at.y + item.size().height / 2.0),
+        });
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
+    };
+    assert!(find("批量转换").is_none());
+    let placeholder = ElementHandle::find_by_accessible_label(&window, "搜索文件名").next().unwrap();
+    let at = placeholder.absolute_position();
+    let search = LogicalPosition::new(at.x + 20.0, at.y + placeholder.size().height / 2.0);
+    // Focusing the search field removes its placeholder before the pointer is released.
+    pointer(&window, Button::Left, search, search);
+    let trigger = find("工具箱").unwrap();
+    assert!(!app.get_toolbar_menu_open());
+    move_to(&trigger);
+    assert!(app.get_toolbox_open(), "hovering at {:?} must open the panel", trigger.absolute_position());
+    window.window().dispatch_event(WindowEvent::KeyPressed { text: "a".into() });
+    window.window().dispatch_event(WindowEvent::KeyReleased { text: "a".into() });
+    assert_eq!(app.get_search_text(), "a", "hovering the toolbox must not steal focus");
+    let convert = find("批量转换").expect("the open toolbox contains a conversion tile");
+    let rename = find("批量重命名").unwrap();
+    assert_eq!(convert.absolute_position().y, rename.absolute_position().y);
+    assert!(convert.absolute_position().x < rename.absolute_position().x);
+    move_to(&rename);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(250));
+    assert!(find("批量重命名").is_some());
+    let away = LogicalPosition::new(700.0, 200.0);
+    window.window().dispatch_event(WindowEvent::PointerMoved { position: away });
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(250));
+    assert!(find("批量重命名").is_none());
+    move_to(&trigger);
+    find("批量重命名").unwrap().mock_single_click(Button::Left);
+    assert_eq!(*tool.borrow(), Some("rename"));
+    find("功能菜单").unwrap().mock_single_click(Button::Left);
+    move_to(&trigger);
+    assert!(find("设置").is_some());
+    assert!(find("批量转换").is_none());
+}
+
+#[test]
+fn settings_window_can_be_closed_from_its_custom_header() {
+    i_slint_backend_testing::init_no_event_loop();
+    let settings = crate::SettingsWindow::new().unwrap();
+    settings.show().unwrap();
+    let weak = settings.as_weak();
+    settings.on_dismiss(move || weak.upgrade().unwrap().hide().unwrap());
+    ElementHandle::find_by_accessible_label(&settings, "关闭设置")
+        .next().unwrap().mock_single_click(Button::Left);
+    assert!(!settings.window().is_visible());
+}
+
+#[test]
+fn preview_shows_close_on_activity_and_moves_image_actions_into_the_menu() {
+    use std::time::Duration;
+    let window = window();
+    let app = window.global::<App>();
+    app.set_page(1);
+    app.set_preview_id(42);
+    app.set_preview_pos(2);
+    app.set_preview_total(3);
+    app.set_preview_items(ModelRc::new(VecModel::from(vec![
+        ImageCell { id: 41, name: "before.png".into(), ..Default::default() },
+        ImageCell { id: 42, name: "current.png".into(), ..Default::default() },
+        ImageCell { id: 43, name: "after.png".into(), ..Default::default() },
+    ])));
+    let received = Rc::new(RefCell::new(None));
+    let capture = Rc::clone(&received);
+    app.on_page_requested(move |page| *capture.borrow_mut() = Some(page));
+    let opened = Rc::new(RefCell::new(None));
+    let capture = Rc::clone(&opened);
+    app.on_cell_double_clicked(move |id| *capture.borrow_mut() = Some(id));
+    let file_action = Rc::new(RefCell::new(None));
+    let capture = Rc::clone(&file_action);
+    app.on_file_action(move |id, action| *capture.borrow_mut() = Some((id, action)));
+    let find = |name| {
+        ElementHandle::find_by_accessible_label(&window, name)
+            .find(|item| item.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::Button))
+    };
+    assert!(find("设置").is_none());
+    assert!(find("编辑").is_none());
+    assert!(find("打印").is_none());
+    find("功能菜单").unwrap().mock_single_click(Button::Left);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
+    assert!(app.get_toolbar_menu_open());
+    let blank = LogicalPosition::new(450.0, 120.0);
+    pointer(&window, Button::Left, blank, blank);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
+    assert!(!app.get_toolbar_menu_open());
+    find("功能菜单").unwrap().mock_single_click(Button::Left);
+    assert!(find("设置").is_some());
+    find("打印").unwrap().mock_single_click(Button::Left);
+    assert_eq!(*file_action.borrow(), Some((42, "print".into())));
+
+    for video in [false, true] {
+        app.set_preview_video(video);
+        let position = LogicalPosition::new(545.0, if video { 245.0 } else { 215.0 });
+        window.window().dispatch_event(WindowEvent::PointerMoved { position });
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
+        let close = find("关闭预览").unwrap_or_else(|| panic!("close control did not appear for video={video}"));
+        let top_right = close.absolute_position();
+        assert!(top_right.x > 990.0 && top_right.x < 1084.0 && top_right.y > 40.0);
+        let prev = find("上一个素材").unwrap();
+        let next = find("下一个素材").unwrap();
+        let after = find("after.png").unwrap();
+        let center_y = |handle: &ElementHandle| handle.absolute_position().y + handle.size().height / 2.0;
+        assert!((center_y(&prev) - center_y(&after)).abs() < 0.1);
+        assert!((center_y(&next) - center_y(&after)).abs() < 0.1);
+        assert!(next.absolute_position().x > after.absolute_position().x);
+        assert!(after.absolute_position().y > 720.0);
+        if video {
+            app.set_video_duration(100.0);
+            app.set_video_time(25.0);
+            let fill = ElementHandle::find_by_element_id(&window, "VideoPreview::progress-fill").next().unwrap();
+            let left = fill.absolute_position().x;
+            let quarter = fill.size().width;
+            app.set_video_time(75.0);
+            assert_eq!(fill.absolute_position().x, left);
+            assert!((fill.size().width - quarter * 3.0).abs() < 0.1);
+        }
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1900));
+        assert!(find("关闭预览").is_none());
+        assert!(find("after.png").is_none());
+        let position = LogicalPosition::new(555.0, 325.0);
+        window.window().dispatch_event(WindowEvent::PointerMoved { position });
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
+        find("after.png").unwrap().mock_single_click(Button::Left);
+        assert_eq!(opened.borrow_mut().take(), Some(43));
+        find("关闭预览").unwrap().mock_single_click(Button::Left);
+        assert_eq!(received.borrow_mut().take(), Some(0));
+    }
+}
+
+#[test]
+fn media_grid_focus_routes_space_to_preview() {
+    let window = window();
+    let app = window.global::<App>();
+    app.set_folder_path("D:\\Media".into());
+    let cell = ImageCell {
+        id: 42,
+        name: "clip.mp4".into(),
+        video: true,
+        ..Default::default()
+    };
+    let row = GridRow {
+        cells: ModelRc::new(VecModel::from(vec![cell])),
+    };
+    app.set_grid_rows(ModelRc::new(VecModel::from(vec![row])));
+
+    let command = Rc::new(RefCell::new(None));
+    let observed = Rc::clone(&command);
+    app.on_browser_key(move |key, _| *observed.borrow_mut() = Some(key));
+    let at = LogicalPosition::new(306.0, 146.0);
+    pointer(&window, Button::Left, at, at);
+    window.window().dispatch_event(WindowEvent::KeyPressed { text: " ".into() });
+    assert_eq!(command.borrow().as_deref(), Some("preview"));
+}
+
+#[test]
+fn preview_can_be_closed_with_space_without_clicking_it() {
+    let window = window();
+    let app = window.global::<App>();
+    let page = Rc::new(RefCell::new(None));
+    let observed = Rc::clone(&page);
+    app.on_page_requested(move |requested| *observed.borrow_mut() = Some(requested));
+    for video in [false, true] {
+        *page.borrow_mut() = None;
+        app.set_page(0);
+        app.set_preview_video(video);
+        app.set_preview_id(7);
+        app.set_page(1);
+        let w = window.window();
+        w.dispatch_event(WindowEvent::KeyPressed { text: " ".into() });
+        w.dispatch_event(WindowEvent::KeyReleased { text: " ".into() });
+        assert_eq!(*page.borrow(), Some(0));
+    }
+}
+
+#[test]
+fn library_tree_focus_routes_arrows_to_the_folder() {
+    let window = window();
+    let app = window.global::<App>();
+    let folder = LibraryRow {
+        name: "Library".into(),
+        path: "D:\\Media".into(),
+        available: true,
+        ..Default::default()
+    };
+    app.set_libraries(ModelRc::new(VecModel::from(vec![folder.clone()])));
+    app.set_library_tree(ModelRc::new(VecModel::from(vec![folder])));
+    let commands = Rc::new(RefCell::new(Vec::new()));
+    let observed = Rc::clone(&commands);
+    app.on_tree_action(move |path, action| observed.borrow_mut().push((path, action)));
+    ElementHandle::find_by_accessible_label(&window, "Library")
+        .next().unwrap().mock_single_click(Button::Left);
+    let w = window.window();
+    for key in [Key::RightArrow, Key::LeftArrow] {
+        w.dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+        w.dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+    }
+    assert_eq!(*commands.borrow(), vec![
+        ("D:\\Media".into(), "open".into()),
+        ("D:\\Media".into(), "expand".into()),
+        ("D:\\Media".into(), "collapse".into()),
+    ]);
+}
+
+#[test]
+fn library_can_be_entered_directly_from_the_keyboard() {
+    let window = window();
+    let app = window.global::<App>();
+    let folder = LibraryRow {
+        name: "Library".into(), path: "D:\\Media".into(),
+        available: true, ..Default::default()
+    };
+    app.set_libraries(ModelRc::new(VecModel::from(vec![folder.clone()])));
+    app.set_library_tree(ModelRc::new(VecModel::from(vec![folder])));
+    let command = Rc::new(RefCell::new(None));
+    let observed = Rc::clone(&command);
+    app.on_tree_action(move |path, action| *observed.borrow_mut() = Some((path, action)));
+    for key in [Key::F6, Key::RightArrow] {
+        window.window().dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+        window.window().dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+    }
+    assert_eq!(*command.borrow(), Some(("D:\\Media".into(), "expand".into())));
+}
+
+#[test]
+fn library_drop_layout_maps_the_pointer_to_the_visible_folder() {
+    let window = window();
+    let app = window.global::<App>();
+    let root = LibraryRow {
+        name: "Library".into(),
+        path: "D:\\Media".into(),
+        expanded: true,
+        available: true,
+        ..Default::default()
+    };
+    let child = LibraryRow {
+        name: "Destination".into(),
+        path: "D:\\Media\\Destination".into(),
+        depth: 1,
+        available: true,
+        ..Default::default()
+    };
+    app.set_libraries(ModelRc::new(VecModel::from(vec![root.clone()])));
+    app.set_library_tree(ModelRc::new(VecModel::from(vec![root, child])));
+    let item = ElementHandle::find_by_accessible_label(&window, "Destination").next().unwrap();
+    let location = item.absolute_position();
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(32));
+    let x = location.x + 40.0;
+    let y = location.y + 15.0;
+    assert!(x >= 0.0 && x < app.get_tree_width().max(app.get_media_grid_left()), "pointer x {x}, tree width {}, grid left {}", app.get_tree_width(), app.get_media_grid_left());
+    assert!(y >= app.get_tree_top() && y < app.get_tree_bottom(), "pointer y {y}, visible range {}..{}", app.get_tree_top(), app.get_tree_bottom());
+    let index = ((y - app.get_tree_top() - app.get_tree_scroll()) / 30.0).floor() as usize;
+    assert_eq!(index, 1);
+}
+
+#[test]
+fn folder_cards_select_once_and_open_on_double_click() {
+    let window = window();
+    let app = window.global::<App>();
+    app.set_folder_path("D:\\Media".into());
+    let folder = ChildFolder {
+        name: "Destination".into(),
+        path: "D:\\Media\\Destination".into(),
+        media: 3,
+        ..Default::default()
+    };
+    app.set_child_folders(ModelRc::new(VecModel::from(vec![folder.clone()])));
+    let selected = Rc::new(RefCell::new(None));
+    let opened = Rc::new(RefCell::new(None));
+    let selected_copy = Rc::clone(&selected);
+    let opened_copy = Rc::clone(&opened);
+    app.on_select_child_folder(move |path| *selected_copy.borrow_mut() = Some(path));
+    app.on_open_folder_path(move |path| *opened_copy.borrow_mut() = Some(path));
+    let card = ElementHandle::find_by_accessible_label(&window, "Destination").next().unwrap();
+    card.mock_single_click(Button::Left);
+    assert_eq!(selected.borrow().as_ref(), Some(&folder.path));
+    assert!(opened.borrow().is_none());
+    card.mock_single_click(Button::Left);
+    assert_eq!(opened.borrow().as_ref(), Some(&folder.path));
+}
+
+#[test]
+fn right_click_on_folder_dispatches_directory_actions() {
+    let window = window();
+    let app = window.global::<App>();
+    app.set_folder_path("D:\\Media".into());
+    let folder = ChildFolder {
+        name: "Destination".into(), path: "D:\\Media\\Destination".into(),
+        ..Default::default()
+    };
+    app.set_child_folders(ModelRc::new(VecModel::from(vec![folder.clone()])));
+    let command = Rc::new(RefCell::new(None));
+    let observed = Rc::clone(&command);
+    app.on_directory_action(move |path, action| *observed.borrow_mut() = Some((path, action)));
+    ElementHandle::find_by_accessible_label(&window, "Destination").next().unwrap().mock_single_click(Button::Right);
+    ElementHandle::find_by_accessible_label(&window, "新建子文件夹…").next().unwrap().mock_single_click(Button::Left);
+    assert_eq!(*command.borrow(), Some((folder.path, "new-child".into())));
+}
+
+#[test]
+fn browser_shares_a_grid_and_selection_for_folders_and_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("child");
+    std::fs::create_dir(&folder).unwrap();
+    let file = folder.join("one.png");
+    std::fs::write(&file, b"test").unwrap();
+    let (event_tx, event_rx) = crossbeam_channel::unbounded();
+    let (thumb_tx, thumb_rx) = crossbeam_channel::unbounded();
+    let (render_tx, _render_rx) = crossbeam_channel::unbounded();
+    let (probe_tx, _probe_rx) = crossbeam_channel::unbounded();
+    let cache = temp.path().join("cache");
+    let core = Arc::new(AppCore::new(
+        Arc::new(RustImageEngine::new(EngineOptions::default())),
+        Arc::new(ThumbnailCache::new(cache.clone(), 1024 * 1024).unwrap()),
+        Catalog::open_in_memory().unwrap(), Settings::default(),
+        event_tx, event_rx, thumb_tx, render_tx, probe_tx,
+        temp.path().to_path_buf(),
+    ));
+    let window = window();
+    let mut state = ui::UiState::new(Arc::clone(&core), &window);
+    let queue: ui::ActionQueue = Rc::new(RefCell::new(Default::default()));
+    ui::wire(&window, Rc::clone(&queue));
+    let pump = |state: &mut ui::UiState| {
+        loop {
+            let action = queue.borrow_mut().pop_front();
+            let Some(action) = action else { break };
+            action(state);
+        }
+        state.tick();
+    };
+    let app = window.global::<App>();
+    app.set_folder_path(temp.path().to_string_lossy().as_ref().into());
+    core.emit(crate::events::AppEvent::DirectoryContents {
+        generation: 0,
+        children: vec![crate::util::child_folder_info(folder.clone(), &Settings::default(), false)],
+        descendants: false,
+        subtree_available: false,
+        sort: gimage_core::FolderSort::default(),
+    });
+    state.tick();
+    assert!(ElementHandle::find_by_accessible_label(&window, "child").next().is_some());
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(32));
+    pump(&mut state);
+    let request = thumb_rx.try_recv().expect("visible folder must request a thumbnail");
+    assert_eq!(request.path, file);
+    core.emit(crate::events::AppEvent::ThumbReady {
+        generation: request.generation, cache_epoch: request.cache_epoch,
+        target: request.target, px: request.px,
+        image: Arc::new(RgbaImage::new(2, 2, [50, 80, 255, 255].repeat(4))),
+    });
+    state.tick();
+    assert_eq!(app.get_child_folders().row_data(0).unwrap().covers.row_data(0).unwrap().size().width, 2);
+
+    let asset = gimage_core::ImageMeta {
+        id: 42,
+        path: temp.path().join("direct.png"),
+        dir: temp.path().to_path_buf(),
+        file_name: "direct.png".into(),
+        size_bytes: 4,
+        modified_ns: 0,
+        width: Some(2),
+        height: Some(2),
+        format: gimage_core::ImageFormat::Png,
+        orientation: 1,
+        favorite: false,
+        missing: false,
+    };
+    let publish_asset = |asset| core.emit(crate::events::AppEvent::PageReady {
+        generation: 0, offset: 0, total: 1, items: vec![asset],
+    });
+    publish_asset(asset.clone());
+    state.tick();
+    assert_eq!(app.get_file_grid_prefix(), 1);
+    let find = |label| {
+        ElementHandle::find_by_accessible_label(&window, label)
+            .find(|item| item.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::Button))
+            .unwrap()
+    };
+    let child = find("child");
+    let asset_card = find("direct.png");
+    assert_eq!(child.absolute_position().y, asset_card.absolute_position().y);
+    assert!(child.absolute_position().x < asset_card.absolute_position().x);
+    let label = |name| {
+        ElementHandle::find_by_accessible_label(&window, name)
+            .find(|item| item.accessible_role() != Some(i_slint_backend_testing::AccessibleRole::Button))
+            .expect("the card name must be displayed as text")
+    };
+    let child_name = label("child");
+    assert_eq!(child_name.absolute_position().y, label("direct.png").absolute_position().y);
+    let thumbnail = ElementHandle::find_by_element_id(&window, "FolderCard::folder-thumbnail")
+        .next()
+        .expect("the folder card must have a thumbnail area");
+    let thumbnail_top = thumbnail.absolute_position().y;
+    assert_eq!(thumbnail_top, child.absolute_position().y);
+    assert_eq!(thumbnail_top + thumbnail.size().height, child_name.absolute_position().y);
+    let child_path = app.get_child_folders().row_data(0).unwrap().path;
+    app.invoke_select_child_folder(child_path.clone());
+    pump(&mut state);
+    assert_eq!(app.get_selected_child_folder(), child_path);
+    app.invoke_cell_clicked(42, 3);
+    pump(&mut state);
+    assert!(app.get_selected_child_folder().is_empty());
+    assert_eq!(app.get_selected_id(), 42);
+    assert_eq!(app.get_marked_count(), 1);
+    app.invoke_select_child_folder(child_path.clone());
+    pump(&mut state);
+    assert_eq!(app.get_selected_child_folder(), child_path);
+    assert_eq!(app.get_selected_id(), -1);
+    assert_eq!(app.get_marked_count(), 0);
+
+    core.emit(crate::events::AppEvent::DirectoryContents {
+        generation: 0,
+        children: vec![crate::util::child_folder_info(folder.clone(), &Settings::default(), false)],
+        descendants: true,
+        subtree_available: true,
+        sort: gimage_core::FolderSort::default(),
+    });
+    publish_asset(gimage_core::ImageMeta { path: file, dir: folder, file_name: "one.png".into(), ..asset });
+    state.tick();
+    assert_eq!(app.get_file_grid_prefix(), 0);
+    app.invoke_cell_clicked(42, 0);
+    pump(&mut state);
+    assert!(app.get_selected_child_folder().is_empty());
+    assert_eq!(app.get_child_folder_scope(), child_path);
+    assert_eq!(app.get_loaded_images(), 1);
+
+    app.set_db_stats("".into());
+    app.invoke_page_requested(4);
+    pump(&mut state);
+    assert_eq!(app.get_page(), 0, "settings must leave the browser visible");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while app.get_db_stats().is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        state.tick();
+    }
+    assert!(!app.get_db_stats().is_empty(), "opening the settings window must request its statistics");
+}
+
+#[test]
 fn editor_keeps_drafts_until_confirmed_save() {
     let temp = tempfile::tempdir().unwrap();
     let gallery = temp.path().join("gallery");
@@ -109,8 +650,6 @@ fn editor_keeps_drafts_until_confirmed_save() {
         render_tx,
         probe_tx,
         temp.path().to_path_buf(),
-        cache_dir,
-        temp.path().join("catalog.sqlite3"),
     ));
     let last_render = || {
         render_rx
@@ -233,10 +772,11 @@ fn editor_keeps_drafts_until_confirmed_save() {
 
     app.invoke_page_requested(1);
     pump(&mut state);
-    assert_eq!(last_render(), EditParams::default());
-    app.invoke_file_action(image as i32, "edit".into());
+    assert!(app.get_confirm_open());
+    assert_eq!(app.get_page(), 2);
+    app.invoke_confirm_canceled();
     pump(&mut state);
-    assert_eq!(last_render(), draft);
+    assert!(app.get_edit_dirty());
     app.invoke_save_edit();
     pump(&mut state);
     assert!(app.get_confirm_open());
@@ -257,6 +797,10 @@ fn editor_keeps_drafts_until_confirmed_save() {
     assert!(!app.get_edit_dirty());
     assert_ne!(std::fs::read(source).unwrap(), original);
     assert!(actions::load_edit_params(&core, image).is_identity());
+    app.invoke_file_action(image as i32, "preview".into());
+    pump(&mut state);
+    assert_eq!(app.get_page(), 1);
+    assert_eq!(last_render(), EditParams::default());
 }
 
 #[test]
@@ -333,4 +877,183 @@ fn preview_zoom_field_accepts_manual_input_wheel_and_fit_menu() {
         text: Key::Escape.into(),
     });
     assert!(!app.get_fullscreen());
+}
+
+#[test]
+fn filtering_invalidates_old_selection_before_delete() {
+    let temp = tempfile::tempdir().unwrap();
+    let selected = temp.path().join("selected.png");
+    std::fs::write(&selected, b"test").unwrap();
+    let scanned = scan_folder(temp.path(), &ScanOptions::default(), &CancellationToken::new(), |_| {}).unwrap();
+    let mut catalog = Catalog::open_in_memory().unwrap();
+    let folder_id = catalog.upsert_folder(temp.path()).unwrap();
+    catalog.sync_scan(folder_id, &scanned).unwrap();
+    let page = catalog.images_page(folder_id, &Default::default(), &Default::default(), 0, 10).unwrap();
+    let selected = page.items[0].id as i32;
+    let (event_tx, event_rx) = crossbeam_channel::unbounded();
+    let (thumb_tx, _thumb_rx) = crossbeam_channel::unbounded();
+    let (render_tx, _render_rx) = crossbeam_channel::unbounded();
+    let (probe_tx, _probe_rx) = crossbeam_channel::unbounded();
+    let core = Arc::new(AppCore::new(
+        Arc::new(RustImageEngine::new(EngineOptions::default())),
+        Arc::new(ThumbnailCache::new(temp.path().join("thumbs"), 1024 * 1024).unwrap()),
+        catalog, Settings::default(), event_tx, event_rx, thumb_tx, render_tx, probe_tx,
+        temp.path().to_path_buf(),
+    ));
+    core.set_session(Some(crate::core::FolderSession {
+        id: folder_id,
+        path: temp.path().to_path_buf(),
+        generation: 0,
+        sort: Default::default(),
+        filter: Default::default(),
+        total: page.total,
+        temporary_catalog: None,
+    }));
+    let window = window();
+    let mut state = ui::UiState::new(Arc::clone(&core), &window);
+    let queue: ui::ActionQueue = Rc::new(RefCell::new(Default::default()));
+    ui::wire(&window, Rc::clone(&queue));
+    let pump = |state: &mut ui::UiState| {
+        loop {
+            let action = queue.borrow_mut().pop_front();
+            let Some(action) = action else { break };
+            action(state);
+        }
+        state.tick();
+    };
+    core.emit(crate::events::AppEvent::PageReady {
+        generation: 0, offset: 0, total: page.total, items: page.items,
+    });
+    let app = window.global::<App>();
+    pump(&mut state);
+    app.invoke_cell_clicked(selected, 1);
+    pump(&mut state);
+    assert_eq!(app.get_marked_count(), 1);
+
+    app.invoke_favorites_filter_changed(true);
+    app.invoke_browser_key("delete".into(), 0);
+    pump(&mut state);
+    assert_eq!(app.get_marked_count(), 0);
+    assert!(!app.get_confirm_open(), "a previous result must not be recycled");
+    assert!(!app.get_scanning(), "filtering must not rescan the folder");
+}
+
+#[test]
+fn toolbox_does_not_overlap_the_native_video_surface() {
+    let window = window();
+    let app = window.global::<App>();
+    app.set_page(1);
+    app.set_preview_id(42);
+    app.set_preview_video(true);
+    for sidebar in [true, false] {
+        app.set_browser_left_open(sidebar);
+        app.set_toolbox_open(false);
+        let trigger = ElementHandle::find_by_accessible_label(&window, "工具箱").next().unwrap();
+        let at = trigger.absolute_position();
+        window.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(at.x + 12.0, at.y + 12.0),
+        });
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(32));
+        let tile = ElementHandle::find_by_accessible_label(&window, "批量重命名").next().unwrap();
+        let at = tile.absolute_position();
+        let size = tile.size();
+        assert!(app.get_video_height() > 0.0);
+        assert!(at.x + size.width <= app.get_video_x() || at.y + size.height <= app.get_video_y());
+        window.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(700.0, 350.0),
+        });
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(32));
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(200));
+    }
+}
+
+#[test]
+fn folder_menu_applies_color_directly_and_reaches_sibling_sort() {
+    let window = window();
+    let app = window.global::<App>();
+    app.set_folder_path("D:\\Media".into());
+    let folder = ChildFolder {
+        name: "Destination".into(), path: "D:\\Media\\Destination".into(),
+        ..Default::default()
+    };
+    app.set_child_folders(ModelRc::new(VecModel::from(vec![folder.clone()])));
+    let received = Rc::new(RefCell::new(Vec::new()));
+    let capture = Rc::clone(&received);
+    app.on_directory_action(move |path, action| capture.borrow_mut().push((path, action)));
+    let card = ElementHandle::find_by_accessible_label(&window, "Destination").next().unwrap();
+    card.mock_single_click(Button::Right);
+    let color = ElementHandle::find_by_accessible_label(&window, "红色").next().unwrap();
+    assert!(color.size().width >= 16.0 && color.size().height >= 16.0);
+    color.mock_single_click(Button::Left);
+    card.mock_single_click(Button::Right);
+    let sort = ElementHandle::find_by_accessible_label(&window, "同级排序").next().unwrap();
+    sort.mock_single_click(Button::Left);
+    ElementHandle::find_by_accessible_label(&window, "修改时间从新到旧")
+        .next().expect("sort choices").mock_single_click(Button::Left);
+    assert_eq!(*received.borrow(), [
+        (folder.path.clone(), "color-1".into()), (folder.path, "sort-time-desc".into()),
+    ]);
+}
+
+#[test]
+fn pinned_library_row_is_keyboard_accessible_and_is_a_drop_target() {
+    let window = window();
+    let app = window.global::<App>();
+    let pin = LibraryRow {
+        name: "Pinned".into(), path: "D:\\Media\\Nested".into(),
+        shortcut: true, pinned: true, available: true, ..Default::default()
+    };
+    let root = LibraryRow {
+        name: "Root".into(), path: "D:\\Media".into(), available: true, ..Default::default()
+    };
+    app.set_library_tree(ModelRc::new(VecModel::from(vec![pin.clone(), root])));
+    let observed = Rc::new(RefCell::new(None));
+    let capture = Rc::clone(&observed);
+    app.on_tree_action(move |path, action| *capture.borrow_mut() = Some((path, action)));
+    for key in [Key::F6, Key::Return] {
+        window.window().dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+        window.window().dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+    }
+    assert_eq!(*observed.borrow(), Some((pin.path.clone(), "open".into())));
+    let item = ElementHandle::find_by_accessible_label(&window, "已置顶 Pinned").next().unwrap();
+    let y = item.absolute_position().y + 15.0;
+    let index = ((y - app.get_tree_top() - app.get_tree_scroll()) / 30.0).floor() as usize;
+    assert!(y >= app.get_tree_top() && y < app.get_tree_bottom());
+    let target = app.get_library_tree().row_data(index).unwrap();
+    assert!(target.shortcut && target.available);
+    assert_eq!(target.path, pin.path);
+}
+
+#[test]
+fn inbox_can_select_a_row_and_toggle_preview_with_space() {
+    let _main = window();
+    let inbox = crate::InboxWindow::new().unwrap();
+    inbox.window().set_size(PhysicalSize::new(820, 590));
+    inbox.set_items(ModelRc::new(VecModel::from(vec![crate::InboxRow {
+        name: "Incoming.png".into(), source: "Incoming".into(), ..Default::default()
+    }])));
+    let weak = inbox.as_weak();
+    inbox.on_select(move |row, _| {
+        if let Some(inbox) = weak.upgrade() { inbox.set_cursor(row); }
+    });
+    let weak = inbox.as_weak();
+    let commands = Rc::new(RefCell::new(Vec::new()));
+    let observed = Rc::clone(&commands);
+    inbox.on_command(move |command, row| {
+        if let Some(inbox) = weak.upgrade() {
+            if command == "preview" { inbox.set_preview_open(true); }
+            if command == "close-preview" { inbox.set_preview_open(false); }
+        }
+        observed.borrow_mut().push((command, row));
+    });
+    inbox.show().unwrap();
+    let row = ElementHandle::find_by_accessible_label(&inbox, "Incoming.png").next().unwrap();
+    row.mock_single_click(Button::Left);
+    assert_eq!(inbox.get_cursor(), 0);
+    for _ in 0..2 {
+        inbox.window().dispatch_event(WindowEvent::KeyPressed { text: " ".into() });
+        inbox.window().dispatch_event(WindowEvent::KeyReleased { text: " ".into() });
+    }
+    assert_eq!(*commands.borrow(), [("preview".into(), 0), ("close-preview".into(), 0)]);
+    assert!(!inbox.get_preview_open());
 }

@@ -4,12 +4,15 @@ mod actions;
 mod core;
 mod events;
 mod folder_watch;
+mod intake_watch;
 mod marks;
 mod native;
 mod preview_buffer;
 mod task_journal;
 mod thumbnails;
 mod updater;
+mod transfer;
+mod video;
 mod ui;
 mod util;
 
@@ -97,8 +100,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         render_tx,
         probe_tx,
         paths::app_data_dir(),
-        paths::thumbnail_cache_dir(),
-        db_path,
     ));
     core.restore_interrupted_tasks();
 
@@ -117,6 +118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ui) = weak.upgrade() {
                 let fullscreen = !ui.window().is_fullscreen();
                 ui.window().set_fullscreen(fullscreen);
+                native::set_window_shadow(ui.window(), !fullscreen);
                 let app = ui.global::<App>();
                 app.set_fullscreen(fullscreen);
                 app.set_preview_chrome(true);
@@ -181,13 +183,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             slint::TimerMode::Repeated,
             Duration::from_millis(16),
             move || {
+                let mut ran_ui_action = false;
                 loop {
                     let action = queue.borrow_mut().pop_front();
                     let Some(action) = action else { break };
                     action(&mut state.borrow_mut());
+                    ran_ui_action = true;
                 }
-                state.borrow_mut().tick();
+                let drag = {
+                    let mut state = state.borrow_mut();
+                    state.tick();
+                    if ran_ui_action { state.sync_settings_window(); }
+                    state.take_drag_paths()
+                };
                 if let Some(ui) = window.upgrade() {
+                    if !drag.is_empty() {
+                        ui::drop_files::drag_out(&ui, &queue, drag);
+                    }
                     let app = ui.global::<App>();
                     let scale = ui.window().scale_factor();
                     if app.get_dpi_scale() != scale {
@@ -206,6 +218,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         core.toast(format!("设置读取失败，已使用默认值：{warning}"), true);
     }
 
+    #[cfg(windows)]
+    {
+        use slint::winit_030::{WinitWindowAccessor, winit::platform::windows::WindowExtWindows};
+
+        let weak = ui.as_weak();
+        let _ = slint::spawn_local(async move {
+            if let Some(ui) = weak.upgrade()
+                && let Ok(window) = ui.window().winit_window().await
+            {
+                window.set_undecorated_shadow(!ui.window().is_fullscreen());
+            }
+        });
+    }
     ui.run()?;
 
     // Persist window-independent settings on exit.

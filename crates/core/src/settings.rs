@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -39,6 +40,21 @@ fn default_max_decode() -> u64 {
     180_000_000
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FolderSort {
+    #[default]
+    NameAscending,
+    NameDescending,
+    ModifiedDescending,
+    ModifiedAscending,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchDirectory {
+    pub path: PathBuf,
+    pub recursive: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -61,6 +77,14 @@ pub struct Settings {
     pub sort: SortSpec,
     pub last_folder: Option<PathBuf>,
     pub hidden_recent_folders: Vec<PathBuf>,
+    pub library_roots: Vec<PathBuf>,
+    pub folder_colors: BTreeMap<PathBuf, u8>,
+    pub pinned_folders: BTreeSet<PathBuf>,
+    pub library_root_sort: FolderSort,
+    pub folder_sorts: BTreeMap<PathBuf, FolderSort>,
+    pub watch_directories: Vec<WatchDirectory>,
+    pub folder_cover_paths: BTreeMap<PathBuf, PathBuf>,
+    pub hidden_assets: BTreeSet<PathBuf>,
     pub file_menu_positions: [u8; 3],
     pub explorer_menu_enabled: bool,
     pub favorite_formats: Vec<String>,
@@ -82,6 +106,14 @@ impl Default for Settings {
             sort: SortSpec { key: SortKey::Name, direction: SortDirection::Ascending },
             last_folder: None,
             hidden_recent_folders: Vec::new(),
+            library_roots: Vec::new(),
+            folder_colors: BTreeMap::new(),
+            pinned_folders: BTreeSet::new(),
+            library_root_sort: FolderSort::default(),
+            folder_sorts: BTreeMap::new(),
+            watch_directories: Vec::new(),
+            folder_cover_paths: BTreeMap::new(),
+            hidden_assets: BTreeSet::new(),
             file_menu_positions: [0, 0, 1],
             explorer_menu_enabled: false,
             favorite_formats: Vec::new(),
@@ -102,6 +134,7 @@ impl Settings {
         out.concurrency = out.concurrency.clamp(1, 8);
         out.max_decode_pixels = out.max_decode_pixels.clamp(1_000_000, 2_000_000_000);
         out.scan_depth = out.scan_depth.clamp(1, 5);
+        out.folder_colors.retain(|_, color| (1..=8).contains(color));
         out.file_menu_positions = out.file_menu_positions.map(|position| position.min(2));
         out
     }
@@ -170,7 +203,18 @@ mod tests {
         let dir = std::env::temp_dir().join("gimage-settings-test");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
-        let settings = Settings { theme: Theme::Light, thumbnail_px: 160, ..Default::default() };
+        let child = dir.join("subfolder");
+        let mut settings = Settings {
+            theme: Theme::Light,
+            thumbnail_px: 160,
+            library_root_sort: FolderSort::ModifiedDescending,
+            watch_directories: vec![WatchDirectory { path: dir.clone(), recursive: false }],
+            ..Default::default()
+        };
+        settings.save(&path).unwrap();
+        settings.folder_colors.insert(child.clone(), 5);
+        settings.folder_sorts.insert(child.clone(), FolderSort::NameDescending);
+        settings.pinned_folders.insert(child);
         settings.save(&path).unwrap();
         let (loaded, err) = Settings::load_or_default(&path);
         assert!(err.is_none());

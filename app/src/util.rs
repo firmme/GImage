@@ -1,5 +1,5 @@
-use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use gimage_core::{ImageFormat, ImageMeta, RgbaImage, SortDirection, SortKey, SortSpec};
 
@@ -19,13 +19,6 @@ pub fn pixel_buffer(image: &RgbaImage) -> slint::SharedPixelBuffer<slint::Rgba8P
     )
 }
 
-pub fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
 /// Format a UNIX-nanosecond timestamp in local time.
 pub fn format_time_ns(ns: i64) -> String {
     let secs = ns.div_euclid(1_000_000_000);
@@ -43,10 +36,6 @@ pub fn format_time_ns(ns: i64) -> String {
         local.hour(),
         local.minute()
     )
-}
-
-pub fn format_time_ms(ms: i64) -> String {
-    format_time_ns(ms.saturating_mul(1_000_000))
 }
 
 pub fn file_name_of(path: &Path) -> String {
@@ -124,17 +113,6 @@ pub fn size_text(bytes: u64) -> String {
     gimage_core::paths::format_bytes(bytes)
 }
 
-/// Small caption under a thumbnail: "1920×1080 · 2.4 MB".
-pub fn meta_line(meta: &ImageMeta) -> String {
-    let mut parts = Vec::new();
-    match (meta.width, meta.height) {
-        (Some(w), Some(h)) => parts.push(format!("{w}×{h}")),
-        _ => parts.push(meta.format.label().to_string()),
-    }
-    parts.push(size_text(meta.size_bytes));
-    parts.join(" · ")
-}
-
 pub fn sort_key_from_index(index: i32) -> SortKey {
     match index {
         1 => SortKey::Modified,
@@ -160,10 +138,6 @@ pub fn sort_spec(index: i32, descending: bool) -> SortSpec {
             SortDirection::Ascending
         },
     }
-}
-
-pub fn format_label(format: &ImageFormat) -> String {
-    format.label().to_string()
 }
 
 /// Compose the export destination for a source image: same folder, `-export`
@@ -215,5 +189,106 @@ pub fn open_folder_in_shell(path: &Path) {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+fn visible_entries(path: &Path, show_hidden: bool) -> impl Iterator<Item = std::fs::DirEntry> {
+    std::fs::read_dir(path)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(move |entry| show_hidden || !entry.file_name().to_string_lossy().starts_with('.'))
+}
+
+fn is_child_directory(entry: &std::fs::DirEntry, kind: std::fs::FileType) -> bool {
+    if !kind.is_dir() || kind.is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if entry.metadata().is_ok_and(|meta| meta.file_attributes() & 0x400 != 0) {
+            return false;
+        }
+    }
+    let name = entry.file_name();
+    let name = name.to_string_lossy();
+    !["$RECYCLE.BIN", "System Volume Information", "$WinREAgent", "$SysReset", "Config.Msi"]
+        .iter().any(|excluded| name.eq_ignore_ascii_case(excluded))
+}
+
+pub fn has_child_directories(path: &Path, show_hidden: bool) -> bool {
+    visible_entries(path, show_hidden)
+        .any(|entry| entry.file_type().is_ok_and(|kind| is_child_directory(&entry, kind)))
+}
+
+pub fn child_directories(path: &Path, show_hidden: bool) -> Vec<PathBuf> {
+    visible_entries(path, show_hidden)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| is_child_directory(entry, kind)))
+        .map(|entry| entry.path())
+        .collect()
+}
+
+pub fn sort_directories(paths: &mut [PathBuf], sort: gimage_core::FolderSort) {
+    use gimage_core::FolderSort::*;
+    let by_time = matches!(sort, ModifiedDescending | ModifiedAscending);
+    let mut keys: Vec<_> = paths.iter().map(|path| {
+        let modified = if by_time { path.metadata().and_then(|metadata| metadata.modified()).ok() } else { None };
+        (path.clone(), file_name_of(path).to_lowercase(), modified)
+    }).collect();
+    keys.sort_unstable_by(|(a, a_name, a_time), (b, b_name, b_time)| {
+        let time_order = match (a_time, b_time) {
+            (Some(a), Some(b)) if sort == ModifiedDescending => b.cmp(a),
+            (Some(a), Some(b)) => a.cmp(b),
+            _ => b_time.is_some().cmp(&a_time.is_some()),
+        };
+        let name_order = if sort == NameDescending { b_name.cmp(a_name) } else { a_name.cmp(b_name) };
+        time_order.then(name_order).then_with(|| a.cmp(b))
+    });
+    for (path, (sorted, _, _)) in paths.iter_mut().zip(keys) {
+        *path = sorted;
+    }
+}
+
+pub fn child_folder_info(
+    path: PathBuf, settings: &gimage_core::Settings, show_hidden_assets: bool,
+) -> crate::events::ChildFolderInfo {
+    const MAX_COVERS: usize = 4;
+    let mut media = 0i32;
+    let preferred = settings.folder_cover_paths.get(&path);
+    let mut covers: Vec<((bool, String), gimage_catalog::ScannedFile)> = Vec::new();
+    for entry in visible_entries(&path, settings.include_hidden) {
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let source = entry.path();
+        if !show_hidden_assets && settings.hidden_assets.contains(&source) { continue; }
+        let Some(format) = ImageFormat::from_media_path(&source) else { continue };
+        media = media.saturating_add(1);
+        let name = (preferred != Some(&source), entry.file_name().to_string_lossy().to_lowercase());
+        let compare = |other: &((bool, String), gimage_catalog::ScannedFile)| {
+            (&other.0, &other.1.path).cmp(&(&name, &source))
+        };
+        let index = covers.binary_search_by(compare).unwrap_or_else(|index| index);
+        if index >= MAX_COVERS { continue; }
+        let Ok((size_bytes, modified)) = file_version(&source) else { continue };
+        let modified_ns = match modified.duration_since(UNIX_EPOCH) {
+            Ok(duration) => duration.as_nanos().min(i64::MAX as u128) as i64,
+            Err(error) => -(error.duration().as_nanos().min(i64::MAX as u128) as i64),
+        };
+        covers.insert(index, (name, gimage_catalog::ScannedFile {
+            path: source, format, size_bytes, modified_ns,
+        }));
+        covers.truncate(MAX_COVERS);
+    }
+    if covers.first().is_some_and(|(_, file)| preferred == Some(&file.path)) {
+        covers.truncate(1);
+    }
+    crate::events::ChildFolderInfo {
+        color_index: i32::from(settings.folder_colors.get(&path).copied().unwrap_or(0)),
+        pinned: settings.pinned_folders.contains(&path),
+        path,
+        media,
+        covers: covers.into_iter().map(|(_, file)| file).collect(),
     }
 }

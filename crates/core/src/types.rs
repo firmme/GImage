@@ -3,7 +3,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-/// Formats the scanner recognises by extension. Actual decodability is probed by
+/// Image extensions the scanner recognises. Actual decodability is probed by
 /// the image engine at startup (`CodecCapabilities`); this list is only a cheap
 /// pre-filter so that scanning a folder does not touch every file.
 pub const SCANNABLE_EXTENSIONS: &[&str] = &[
@@ -12,6 +12,8 @@ pub const SCANNABLE_EXTENSIONS: &[&str] = &[
     "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "raf", "orf", "rw2",
     "pef", "srw", "raw", "rwl", "erf", "3fr", "fff", "iiq", "mrw", "x3f",
 ];
+
+pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "wmv", "avi", "mkv", "webm", "mpeg", "mpg", "m2ts", "mts", "3gp"];
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ImageFormat {
@@ -57,6 +59,20 @@ impl ImageFormat {
         path.extension()
             .and_then(|ext| ext.to_str())
             .and_then(Self::from_extension)
+    }
+
+    pub fn from_catalog_extension(ext: &str) -> Option<Self> {
+        let ext = ext.to_ascii_lowercase();
+        Self::from_extension(&ext)
+            .or_else(|| VIDEO_EXTENSIONS.contains(&ext.as_str()).then_some(Self::Other(ext)))
+    }
+
+    pub fn from_media_path(path: &Path) -> Option<Self> {
+        Self::from_catalog_extension(path.extension()?.to_str()?)
+    }
+
+    pub fn is_video(&self) -> bool {
+        matches!(self, Self::Other(ext) if VIDEO_EXTENSIONS.contains(&ext.as_str()))
     }
 
     /// Stable identifier used in the SQLite index and in cache keys.
@@ -165,6 +181,8 @@ pub struct ImageFilter {
     pub favorites_only: bool,
     pub include_missing: bool,
     pub max_directory_depth: Option<u8>,
+    pub directory_prefix: Option<std::path::PathBuf>,
+    pub excluded_paths: Vec<std::path::PathBuf>,
 }
 
 impl ImageFilter {
@@ -173,6 +191,8 @@ impl ImageFilter {
             && self.formats.is_empty()
             && !self.favorites_only
             && !self.include_missing
+            && self.directory_prefix.is_none()
+            && self.excluded_paths.is_empty()
     }
 }
 

@@ -1,11 +1,24 @@
-import { ListView } from "std-widgets.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { App, GridRow, ImageCell } from "state.slint";
+import { App, ChildFolder, GridRow, ImageCell } from "state.slint";
+import { LibrarySidebar } from "library.slint";
+import { PreviewPage, VideoPreview, PreviewOverlay } from "preview.slint";
 import { Icon } from "icons.slint";
-import { FileMenu, IconMenu } from "context.slint";
+import { DirectoryMenu, FileMenu, IconMenu } from "context.slint";
 import {
     AppButton, Badge, Chip, Divider, EmptyHint, HProgress, IconButton, MetaRow, SectionTitle, SlimScrollbar,
 } from "widgets.slint";
+
+component CardLabel inherits Text {
+    in property <bool> selected: false;
+    height: 27px;
+    color: root.selected ? Theme.accent : Theme.text;
+    font-size: 13px;
+    horizontal-alignment: center;
+    vertical-alignment: center;
+    overflow: elide;
+    Tooltip { text: @markdown("\{root.text}"); }
+}
 
 component CardView inherits Rectangle {
     in property <ImageCell> cell;
@@ -15,6 +28,15 @@ component CardView inherits Rectangle {
     callback star-clicked();
 
     property <int> click-mode: 0;
+    property <length> press-x: 0px;
+    property <length> press-y: 0px;
+    property <bool> drag-started: false;
+
+    function open-file-menu(x: length, y: length) {
+        file-keys.focus();
+        root.clicked(4);
+        file-menu.show-at-pointer(x, y);
+    }
 
     VerticalLayout {
         // Thumbnail area
@@ -39,7 +61,7 @@ component CardView inherits Rectangle {
                 border-color: root.selected ? Theme.accent : Theme.border-strong;
             }
 
-            if root.cell.state == 0: VerticalLayout {
+            if root.cell.state == 0 && !root.cell.video: VerticalLayout {
                 alignment: center;
                 Text {
                     text: "···";
@@ -49,7 +71,7 @@ component CardView inherits Rectangle {
                 }
             }
 
-            if root.cell.state == 2: VerticalLayout {
+            if root.cell.state == 2 && !root.cell.video: VerticalLayout {
                 alignment: center;
                 spacing: 4px;
                 Rectangle {
@@ -69,83 +91,102 @@ component CardView inherits Rectangle {
                 }
             }
 
-            // Favorite marker / hover action
-            Rectangle {
-                x: parent.width - 28px;
-                y: 6px;
-                width: 22px;
+            if root.cell.video: Rectangle {
+                x: 8px;
+                y: parent.height - self.height - 8px;
+                width: 52px;
                 height: 22px;
-                border-radius: 11px;
-                background: root.cell.favorite ? #00000055 : #00000033;
-                visible: root.cell.favorite || card-ta.has-hover;
-
-                Icon {
-                    name: "star";
-                    size: 13px;
-                    tint: Theme.favorite;
-                    fill: root.cell.favorite ? Theme.favorite : transparent;
-                    x: (parent.width - self.width) / 2;
-                    y: (parent.height - self.height) / 2;
-                }
-
-                star-ta := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { root.star-clicked(); }
+                border-radius: 4px;
+                background: #171717df;
+                Text {
+                    text: "▶ 视频"; color: #ffffff; font-size: 11px;
+                    horizontal-alignment: center; vertical-alignment: center;
                 }
             }
+            if root.cell.video && root.cell.state != 1: Text {
+                text: "▶"; color: Theme.accent; font-size: 24px;
+                horizontal-alignment: center; vertical-alignment: center;
+            }
+
         }
 
-        Text {
-            height: 27px;
+        CardLabel {
             text: root.cell.name;
-            color: root.selected ? Theme.accent : Theme.text;
-            font-size: 13px;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-            overflow: elide;
-            Tooltip { text: @markdown("\{root.cell.name}"); }
+            selected: root.selected;
         }
     }
 
     file-menu := FileMenu {
         file-id: root.cell.id;
-        FocusScope {
+        video: root.cell.video;
+        hidden: root.cell.hidden;
+        file-keys := FocusScope {
             width: parent.width;
             height: parent.height;
-            key-pressed(event) => {
-                if (event.modifiers.shift) {
-                    if (event.text == Key.LeftArrow) { App.extend-marked(-1); return accept; }
-                    if (event.text == Key.RightArrow) { App.extend-marked(1); return accept; }
-                    if (event.text == Key.UpArrow) { App.extend-marked(-App.columns); return accept; }
-                    if (event.text == Key.DownArrow) { App.extend-marked(App.columns); return accept; }
-                }
-                if (event.modifiers.control && event.text == "c") {
-                    App.file-action(root.cell.id, "copy-file");
-                    return accept;
-                }
-                return reject;
-            }
+            accessible-role: button;
+            accessible-label: root.cell.name;
+            accessible-action-default => { root.double-clicked(); }
             card-ta := TouchArea {
                 width: parent.width;
                 height: parent.height;
                 mouse-cursor: pointer;
                 clicked => { parent.focus(); }
-                double-clicked => { if (root.click-mode == 0) { root.double-clicked(); } }
+                double-clicked => { if (root.click-mode == 0 && !root.drag-started) { root.double-clicked(); } }
+                moved => {
+                    if (self.pressed && root.click-mode == 0 && !root.drag-started &&
+                        (abs(self.mouse-x - root.press-x) > 6px || abs(self.mouse-y - root.press-y) > 6px)) {
+                        root.drag-started = true;
+                        App.drag-files(root.cell.id);
+                    }
+                }
                 pointer-event(event) => {
                     if (event.kind == PointerEventKind.down) {
                         if (event.button == PointerEventButton.right) {
-                            parent.focus();
-                            root.clicked(4);
-                            file-menu.show-at(self.mouse-x, self.mouse-y);
+                            root.open-file-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                         } else if (event.button == PointerEventButton.left) {
                             root.click-mode = event.modifiers.shift ? 2 : event.modifiers.control ? 1 : 0;
+                            root.press-x = self.mouse-x;
+                            root.press-y = self.mouse-y;
+                            root.drag-started = false;
                         }
                     } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left
                         && self.mouse-x >= 0px && self.mouse-x < self.width
-                        && self.mouse-y >= 0px && self.mouse-y < self.height)
+                        && self.mouse-y >= 0px && self.mouse-y < self.height && !root.drag-started)
                     {
                         root.clicked(event.modifiers.shift ? 2 : event.modifiers.control ? 1 : root.click-mode);
                     }
+                }
+            }
+        }
+    }
+
+    Rectangle {
+        x: parent.width - self.width - 6px;
+        y: 6px;
+        width: 22px;
+        height: 22px;
+        border-radius: self.width / 2;
+        background: star-ta.has-hover ? #161616dc : #161616b8;
+        visible: root.cell.favorite || card-ta.has-hover || star-ta.has-hover || checkbox.has-hover;
+        accessible-role: button;
+        accessible-label: root.cell.favorite ? "取消收藏" : "收藏文件";
+        accessible-checkable: true;
+        accessible-checked: root.cell.favorite;
+        accessible-action-default => { root.star-clicked(); }
+        Icon {
+            name: "star";
+            size: 13px;
+            tint: root.cell.favorite ? Theme.favorite : #c2c2c2;
+            fill: root.cell.favorite ? Theme.favorite : transparent;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+        }
+        star-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.star-clicked(); }
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
+                    root.open-file-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                 }
             }
         }
@@ -177,110 +218,6 @@ component CardView inherits Rectangle {
     }
 }
 
-component GridRowView inherits Rectangle {
-    in property <GridRow> row-data;
-    in property <length> cell-width;
-    height: self.cell-width * 0.74 + 36px;
-
-    HorizontalLayout {
-        spacing: 8px;
-        alignment: start;
-        for cell in root.row-data.cells: CardView {
-            width: root.cell-width;
-            height: parent.height - 8px;
-            cell: cell;
-            clicked(mode) => { App.cell-clicked(cell.id, mode); }
-            double-clicked => { App.cell-double-clicked(cell.id); }
-            star-clicked => { App.star-clicked(cell.id); }
-        }
-    }
-}
-
-component Sidebar inherits Rectangle {
-    background: Theme.surface;
-    border-width: 1px;
-    border-color: Theme.border;
-    border-radius: 0;
-
-    VerticalLayout {
-        padding: 12px;
-        spacing: 10px;
-
-        if App.recent-folders.length > 0: SectionTitle { text: "最近文件夹"; height: 16px; }
-
-        for folder in App.recent-folders: Rectangle {
-            height: 32px;
-            border-radius: 6px;
-            background: f-ta.has-hover ? Theme.hover : #00000000;
-            HorizontalLayout {
-                padding-left: 6px;
-                padding-right: 6px;
-                spacing: 6px;
-                Rectangle {
-                    width: 16px;
-                    Icon {
-                        name: "folder";
-                        size: 14px;
-                        y: (parent.height - self.height) / 2;
-                    }
-                }
-                Text {
-                    text: folder.name;
-                    color: Theme.text;
-                    font-size: 12px;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                    overflow: elide;
-                }
-                Text {
-                    text: "\{folder.count}";
-                    color: Theme.text-dim;
-                    font-size: 12px;
-                    vertical-alignment: center;
-                }
-            }
-            folder-menu := IconMenu {
-                shown-count: 4;
-                commands: [
-                    { label: "在 GImage 中打开", icon: "folder", action: "browse", shown: true },
-                    { label: "在资源管理器中打开", icon: "external", action: "open", shown: true },
-                    { label: "复制文件夹路径", icon: "link", action: "copy-path", shown: true },
-                    { label: "从最近文件夹移除", icon: "close", action: "remove", shown: true, divider: true },
-                ];
-                chosen(action) => {
-                    if (action == "browse") { App.open-folder-path(folder.path); }
-                    else { App.folder-action(folder.path, action); }
-                }
-                f-ta := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { App.open-folder-path(folder.path); }
-                    pointer-event(event) => {
-                        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
-                            folder-menu.show-at(self.mouse-x, self.mouse-y);
-                        }
-                    }
-                }
-            }
-        }
-
-        if App.format-chips.length > 0: Divider {}
-        if App.format-chips.length > 0: SectionTitle { text: "格式"; height: 16px; }
-        if App.format-chips.length > 0: formats := Rectangle {
-            property <int> cols: max(1, floor((self.width + 6px) / 58px));
-            height: ceil(App.format-chips.length / self.cols) * 32px;
-            for f[index] in App.format-chips: Chip {
-                x: (mod(index, formats.cols)) * 58px;
-                y: floor(index / formats.cols) * 32px;
-                width: 52px;
-                text: f.label;
-                active: f.active;
-                clicked => { App.format-chip-clicked(f.label); }
-            }
-        }
-        Rectangle { vertical-stretch: 1; }
-    }
-}
-
 component Inspector inherits Rectangle {
     background: Theme.surface;
     border-width: 1px;
@@ -291,7 +228,7 @@ component Inspector inherits Rectangle {
         alignment: center;
         EmptyHint {
             icon: "image";
-            title: "未选择图片";
+            title: "未选择素材";
 
         }
     }
@@ -300,7 +237,7 @@ component Inspector inherits Rectangle {
         padding: 16px;
         spacing: 10px;
 
-        Rectangle {
+        if App.page != 1: Rectangle {
             height: 176px;
             background: Theme.thumb-bg;
             border-radius: Theme.radius;
@@ -329,7 +266,7 @@ component Inspector inherits Rectangle {
             }
         }
 
-        Text {
+        if App.page != 1: Text {
             text: App.sel-name;
             color: Theme.text;
             font-size: 14px;
@@ -338,10 +275,10 @@ component Inspector inherits Rectangle {
             max-lines: 2;
         }
 
-        HorizontalLayout {
+        if App.page != 1: HorizontalLayout {
             spacing: 6px;
             Badge { text: App.sel-format; tint: Theme.accent; }
-            Badge { text: App.sel-dims; }
+            if !App.sel-video: Badge { text: App.sel-dims; }
             Badge { text: App.sel-size; }
         }
 
@@ -358,20 +295,20 @@ component Inspector inherits Rectangle {
             enabled: !App.sel-missing;
             clicked => { App.star-clicked(App.selected-id); }
         }
-        AppButton {
+        if App.page != 1: AppButton {
             text: "预览";
             icon: "image";
             primary: true;
             enabled: !App.sel-missing;
             clicked => { App.cell-double-clicked(App.selected-id); }
         }
-        AppButton {
+        if !App.sel-video && App.page != 1: AppButton {
             text: "编辑";
             icon: "edit";
             enabled: !App.sel-missing;
             clicked => { App.edit-param-changed("open-editor", 0); }
         }
-        AppButton {
+        if !App.sel-video: AppButton {
             text: "导出副本…";
             icon: "export";
             enabled: !App.sel-missing;
@@ -390,8 +327,204 @@ component Inspector inherits Rectangle {
     }
 }
 
+component FolderCard inherits Rectangle {
+    in property <ChildFolder> folder;
+    property <bool> drop-targeted: App.drop-highlight == root.folder.path && App.drop-tree-index < 0;
+    property <bool> highlighted: root.drop-targeted || App.selected-child-folder == root.folder.path;
+    accessible-role: button;
+    accessible-label: root.folder.name;
+    accessible-action-default => { App.open-folder-path(root.folder.path); }
+
+    folder-thumbnail := Rectangle {
+        y: 0px;
+        height: parent.height - folder-name.height;
+        border-radius: 6px;
+        clip: true;
+        background: Theme.thumb-bg;
+
+        Icon {
+            name: "folder";
+            size: min(54px, parent.height / 2);
+            tint: Theme.text-dim;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+        }
+
+        for cover[index] in root.folder.covers: Image {
+            property <int> count: root.folder.covers.length;
+            property <bool> right: self.count == 3 ? index > 0 : mod(index, 2) == 1;
+            property <bool> split: self.count == 4 || (self.count == 3 && index > 0);
+            x: self.right ? parent.width / 2 + 1px : 0px;
+            y: ((self.count == 3 && index == 2) || (self.count == 4 && index >= 2)) ? parent.height / 2 + 1px : 0px;
+            width: self.count == 1 ? parent.width : parent.width / 2 - 1px;
+            height: self.split ? parent.height / 2 - 1px : parent.height;
+            source: cover;
+            image-fit: ImageFit.cover;
+            visible: cover.width > 0;
+        }
+
+        Rectangle {
+            border-radius: 6px;
+            border-width: root.drop-targeted ? 3px : root.highlighted ? 2px : open.has-hover || keys.has-focus ? 1px : 0px;
+            border-color: root.highlighted ? Theme.accent : Theme.border-strong;
+            background: root.drop-targeted ? #86b7ff49 : transparent;
+        }
+
+        Rectangle {
+            x: parent.width - self.width - 7px;
+            y: parent.height - self.height - 7px;
+            width: badge-count.preferred-width + 26px;
+            height: 24px;
+            border-radius: 5px;
+            background: root.drop-targeted ? Theme.accent : #141414e6;
+            property <color> ink: root.drop-targeted && Theme.dark ? #101722 : #ffffff;
+            Icon {
+                name: "folder";
+                x: 6px;
+                y: 5px;
+                size: 14px;
+                tint: root.folder.color-index > 0 ? App.folder-colors[root.folder.color-index] : parent.ink;
+            }
+            badge-count := Text {
+                x: 22px;
+                height: parent.height;
+                text: root.folder.media >= 0 ? "\{root.folder.media}" : "";
+                color: parent.ink;
+                font-size: 12px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+        }
+    }
+    folder-name := CardLabel {
+        y: parent.height - self.height;
+        width: parent.width;
+        text: root.folder.name;
+        selected: root.highlighted;
+    }
+    folder-menu := DirectoryMenu {
+        directory: root.folder.path;
+        pinned: root.folder.pinned;
+        color-index: root.folder.color-index;
+    }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.modifiers.control && event.text == Key.Return) { App.directory-action(root.folder.path, "open"); return accept; }
+            if (event.modifiers.control && (event.text == "r" || event.text == "R")) { App.directory-action(root.folder.path, "rename"); return accept; }
+            if (event.modifiers.control && event.modifiers.shift && (event.text == "n" || event.text == "N")) { App.directory-action(root.folder.path, "new-child"); return accept; }
+            if (event.text == Key.Delete) { App.directory-action(root.folder.path, "recycle"); return accept; }
+            if (event.text == Key.Return) { App.open-folder-path(root.folder.path); return accept; }
+            if (event.text == " ") { App.select-child-folder(root.folder.path); return accept; }
+            return reject;
+        }
+        open := TouchArea {
+            mouse-cursor: pointer;
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
+                    keys.focus();
+                    App.select-child-folder(root.folder.path);
+                    folder-menu.show-at-pointer(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                }
+            }
+            clicked => { keys.focus(); App.select-child-folder(root.folder.path); }
+            double-clicked => { App.open-folder-path(root.folder.path); }
+        }
+    }
+}
+
+component GridRowView inherits Rectangle {
+    in property <GridRow> row-data;
+    in property <length> cell-width;
+    in property <int> row-index;
+    property <int> first-column-index: root.row-index * App.columns;
+    property <int> folder-count: clamp(App.file-grid-prefix - root.first-column-index, 0, App.columns);
+    height: self.cell-width * 0.74 + 36px;
+
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        for column in root.folder-count: FolderCard {
+            width: root.cell-width;
+            height: parent.height - 8px;
+            folder: App.child-folders[root.first-column-index + column];
+        }
+        for cell in root.row-data.cells: CardView {
+            width: root.cell-width;
+            height: parent.height - 8px;
+            cell: cell;
+            clicked(mode) => { App.cell-clicked(cell.id, mode); }
+            double-clicked => { App.cell-double-clicked(cell.id); }
+            star-clicked => { App.star-clicked(cell.id); }
+        }
+    }
+}
+
+component FolderPane inherits Rectangle {
+    property <int> columns: max(1, App.columns);
+    property <length> card-width: max(1px, (folders.visible-width - 8px * (root.columns - 1)) / root.columns);
+    property <length> row-height: card-width * 0.74 + 36px;
+    property <int> rows: ceil(App.child-folders.length / root.columns);
+    height: min(rows * row-height, min(row-height * 2, max(App.window-height / 3, row-height)));
+    property <length> top: folders.absolute-position.y;
+    property <length> left: folders.absolute-position.x;
+    property <length> extent: folders.visible-width;
+    property <length> pane-height: folders.visible-height;
+    property <length> scroll: folders.content-y;
+    property <int> first-visible: max(0, floor(-root.scroll / max(1px, root.row-height))) * root.columns;
+    property <int> end-visible: ceil((-root.scroll + root.pane-height) / max(1px, root.row-height)) * root.columns;
+    changed first-visible => { App.folder-viewport(root.first-visible, root.end-visible); }
+    changed end-visible => { App.folder-viewport(root.first-visible, root.end-visible); }
+    function report() {
+        App.child-top = root.top; App.child-left = root.left; App.child-width = root.extent;
+        App.child-height = root.pane-height; App.child-scroll = root.scroll;
+        App.child-columns = root.columns; App.child-card-width = root.card-width;
+        App.child-row-height = root.row-height;
+    }
+    init => { root.report(); App.folder-viewport(root.first-visible, root.end-visible); }
+    changed top => { root.report(); }
+    changed left => { root.report(); }
+    changed extent => { root.report(); }
+    changed pane-height => { root.report(); }
+    changed scroll => { root.report(); }
+    changed card-width => { root.report(); }
+    changed columns => { root.report(); }
+
+    folders := ScrollView {
+        width: parent.width - 8px;
+        content-width: self.visible-width;
+        content-height: root.rows * root.row-height;
+        horizontal-scrollbar-policy: always-off;
+        vertical-scrollbar-policy: always-off;
+
+        for folder[index] in App.child-folders: FolderCard {
+            x: mod(index, root.columns) * (root.card-width + 8px);
+            y: floor(index / root.columns) * root.row-height;
+            width: root.card-width;
+            height: root.row-height - 8px;
+            folder: folder;
+        }
+    }
+    SlimScrollbar {
+        x: parent.width - 8px;
+        height: parent.height;
+        content: folders.content-height;
+        viewport: folders.visible-height;
+        offset: -folders.content-y;
+        moved(offset) => { folders.content-y = -offset; }
+    }
+}
+
 export component BrowserPage inherits Rectangle {
     background: Theme.bg;
+    callback fullscreen-requested();
+    property <length> grid-left: grid-host.absolute-position.x;
+    property <length> grid-right: grid-left + grid-host.width;
+    property <length> grid-top: grid-host.absolute-position.y;
+    property <length> grid-bottom: grid-top + grid-host.height;
+    changed grid-left => { App.media-grid-left = root.grid-left; }
+    changed grid-right => { App.media-grid-right = root.grid-right; }
+    changed grid-top => { App.media-grid-top = root.grid-top; }
+    changed grid-bottom => { App.media-grid-bottom = root.grid-bottom; }
 
     // Column count is derived from the available grid width and reported to
     // Rust, which re-chunks the row model.
@@ -406,13 +539,14 @@ export component BrowserPage inherits Rectangle {
         HorizontalLayout {
             spacing: 0;
 
-            if App.browser-left-open: Sidebar { width: 212px; }
+            if App.browser-left-open && !App.fullscreen: LibrarySidebar { width: 234px; }
 
             grid-host := Rectangle {
                 horizontal-stretch: 1;
                 background: Theme.bg;
 
                 VerticalLayout {
+                    visible: App.page == 0;
                     spacing: 0;
                     padding-left: 16px;
                     padding-right: 16px;
@@ -425,6 +559,18 @@ export component BrowserPage inherits Rectangle {
                             height: parent.height;
                             border-radius: 0;
                         }
+                    }
+
+                    if App.child-folders.length > 0 && App.file-grid-prefix == 0: FolderPane {}
+                    if App.show-descendants && App.child-folders.length > 0: Divider {}
+                    if App.show-descendants: SectionTitle {
+                        height: 30px; text: "子素材";
+                    }
+                    if App.show-descendants && App.grid-rows.length == 0 && !App.scanning: Text {
+                        height: 30px;
+                        text: App.child-folder-scope == "" ? "选择上方的文件夹查看子素材" : "设置的深度内没有素材";
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
                     }
 
                     if App.grid-rows.length == 0 && App.scanning: VerticalLayout {
@@ -451,7 +597,7 @@ export component BrowserPage inherits Rectangle {
                         spacing: 14px;
                         EmptyHint {
                             icon: "folder";
-                            title: "选择图片文件夹";
+                            title: "打开素材目录";
 
                         }
                         HorizontalLayout {
@@ -466,16 +612,17 @@ export component BrowserPage inherits Rectangle {
                         }
                     }
 
-                    if App.grid-rows.length == 0 && !App.scanning && App.has-browser-source: VerticalLayout {
+                    if App.grid-rows.length == 0 && App.child-folders.length == 0 && !App.scanning && App.has-browser-source: VerticalLayout {
                         alignment: center;
                         padding: 32px;
                         EmptyHint {
                             icon: "search";
-                            title: "没有匹配的图片";
+                            title: "没有匹配的素材";
                             body: "尝试更换筛选条件，或重新扫描这个文件夹。";
                         }
                     }
 
+                    if App.grid-rows.length == 0 && App.child-folders.length > 0 && !App.scanning: Rectangle { vertical-stretch: 1; }
                     if App.grid-rows.length > 0: Rectangle {
                       vertical-stretch: 1;
                       grid-area := ListView {
@@ -485,16 +632,54 @@ export component BrowserPage inherits Rectangle {
                         horizontal-scrollbar-policy: always-off;
                         property <length> card-width: max(1px, (self.visible-width - 8px * (App.columns - 1)) / max(App.columns, 1));
                         property <length> row-height: self.card-width * 0.74 + 36px;
+                        property <length> origin-x: self.absolute-position.x;
+                        property <length> origin-y: self.absolute-position.y;
+                        function report-box-grid() {
+                            App.file-grid-x = self.origin-x; App.file-grid-y = self.origin-y;
+                            App.file-grid-width = self.visible-width; App.file-grid-height = self.visible-height;
+                            App.file-grid-scroll = self.content-y; App.file-card-width = self.card-width;
+                            App.file-row-height = self.row-height;
+                        }
+                        changed origin-x => { self.report-box-grid(); }
+                        changed origin-y => { self.report-box-grid(); }
+                        changed visible-width => { self.report-box-grid(); }
+                        changed visible-height => { self.report-box-grid(); }
+                        changed card-width => { self.report-box-grid(); }
                         property <int> first-row: max(0, floor(-self.content-y / self.row-height) - 1);
                         property <int> end-row: ceil((-self.content-y + self.visible-height) / self.row-height) + 1;
-                        init => { App.browser-viewport(self.first-row, self.end-row); }
-                        changed first-row => { App.browser-viewport(self.first-row, self.end-row); }
-                        changed end-row => { App.browser-viewport(self.first-row, self.end-row); }
-                        for row in App.grid-rows: GridRowView {
+                        property <int> folder-prefix: App.file-grid-prefix;
+                        function report-viewport() {
+                            App.browser-viewport(self.first-row, self.end-row);
+                            if (self.folder-prefix > 0) {
+                                App.folder-viewport(min(self.folder-prefix, self.first-row * App.columns),
+                                    min(self.folder-prefix, self.end-row * App.columns));
+                            }
+                        }
+                        changed folder-prefix => { self.report-viewport(); }
+                        property <int> current-page: App.page;
+                        changed current-page => {
+                            if (self.current-page == 0) { self.report-viewport(); }
+                        }
+                        property <int> reveal-index: App.reveal-grid-index;
+                        changed reveal-index => {
+                            if (self.reveal-index >= 0) {
+                                let top = floor((self.reveal-index + self.folder-prefix) / max(App.columns, 1)) * self.row-height;
+                                if (top < -self.content-y) { self.content-y = -top; }
+                                else if (top + self.row-height > -self.content-y + self.visible-height) {
+                                    self.content-y = -max(0px, top + self.row-height - self.visible-height);
+                                }
+                            }
+                        }
+                        init => { self.report-box-grid(); self.report-viewport(); }
+                        changed first-row => { self.report-viewport(); }
+                        changed end-row => { self.report-viewport(); }
+                        for row[index] in App.grid-rows: GridRowView {
                             row-data: row;
                             cell-width: grid-area.card-width;
+                            row-index: index;
                         }
                         changed content-y => {
+                            self.report-box-grid();
                             if (App.can-load-more && !App.loading-more
                                 && -self.content-y + self.visible-height > self.content-height - 900px) {
                                 App.load-more();
@@ -512,12 +697,31 @@ export component BrowserPage inherits Rectangle {
                     }
 
                 }
+                if App.box-visible && App.page == 0: Rectangle {
+                    x: App.box-x - grid-host.absolute-position.x;
+                    y: App.box-y - grid-host.absolute-position.y;
+                    width: App.box-width; height: App.box-height;
+                    border-width: 1px; border-color: Theme.accent;
+                    background: #5296eb36;
+                }
+                if App.page == 1 && !App.preview-video: PreviewPage {
+                    fullscreen-requested => { root.fullscreen-requested(); }
+                }
+                if App.page == 1 && App.preview-video: VideoPreview {
+                    fullscreen-requested => { root.fullscreen-requested(); }
+                }
+                if App.page == 1 && App.preview-id >= 0: PreviewOverlay {
+                    close-requested => {
+                        if (App.fullscreen) { root.fullscreen-requested(); }
+                        App.page-requested(0);
+                    }
+                }
             }
 
-            if App.browser-right-open: Inspector { width: 296px; }
+            if App.browser-right-open && !App.fullscreen: Inspector { width: 276px; }
         }
-        Rectangle { height: 1px; background: Theme.border; }
-        Rectangle {
+        if !App.fullscreen && App.page == 0: Rectangle { height: 1px; background: Theme.border; }
+        if !App.fullscreen && App.page == 0: Rectangle {
             height: 27px;
             background: Theme.surface;
             HorizontalLayout {
@@ -535,7 +739,7 @@ export component BrowserPage inherits Rectangle {
                 Text {
                     text: App.scanning ? App.scan-status
                         : !App.has-browser-source ? "未打开目录"
-                        : "\{App.total-images} 张" + (App.marked-count > 0 ? " · 已选 \{App.marked-count} 张" : "")
+                        : "\{App.total-images} 个素材" + (App.marked-count > 0 ? " · 已选 \{App.marked-count} 个" : "")
                             + (App.loading-more ? " · 正在载入…" : "");
                     color: Theme.text-muted;
                     font-size: 12px;
