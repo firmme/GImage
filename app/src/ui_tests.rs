@@ -139,6 +139,49 @@ fn hovering_truncated_names_displays_the_full_name_in_each_browser_pane() {
 }
 
 #[test]
+fn file_inspector_fits_short_details_and_scrolls_long_exif_from_the_top() {
+    let window = window();
+    let app = window.global::<App>();
+    let native = window.window();
+    native.set_size(PhysicalSize::new(1100, 900));
+    app.set_selected_id(42);
+    app.set_sel_name("photo.jpg".into());
+    app.set_sel_format("JPEG".into());
+    app.set_sel_dims("3840 × 2160".into());
+    app.set_exif_text("相机  Sample".into());
+
+    let panel = ElementHandle::find_by_element_id(&window, "Inspector::file-panel").next().unwrap();
+    let body = ElementHandle::find_by_element_id(&window, "FileInspector::body").next().unwrap();
+    let exif = || ElementHandle::find_by_element_id(&window, "FileInspector::exif-details").next().unwrap();
+    let top = panel.absolute_position();
+    assert_eq!(body.absolute_position(), top);
+    assert_eq!(body.size().width, panel.size().width);
+    assert!(panel.size().width > 250.0 && panel.size().height > 800.0);
+    assert!(body.size().height > 400.0 && body.size().height < panel.size().height);
+    assert!(exif().absolute_position().y + exif().size().height < top.y + panel.size().height);
+
+    let wheel_down = || {
+        native.dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(top.x + 100.0, top.y + 140.0),
+            delta_x: 0.0,
+            delta_y: -240.0,
+        });
+    };
+    wheel_down();
+    assert_eq!(body.absolute_position().y, top.y);
+    app.set_exif_text("镜头  Sample camera lens\n".repeat(45).into());
+    assert!(body.size().height > panel.size().height);
+    wheel_down();
+    assert!(body.absolute_position().y < top.y, "long metadata should remain reachable");
+
+    app.set_selected_id(43);
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(32));
+    assert_eq!(body.absolute_position().y, top.y);
+    app.set_exif_text("未找到 EXIF 信息".into());
+    assert!(body.size().height < panel.size().height);
+}
+
+#[test]
 fn card_size_hover_panel_exposes_nine_distinct_card_widths() {
     use std::time::Duration;
 

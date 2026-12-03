@@ -269,11 +269,21 @@ component DirectoryPie inherits Rectangle {
     }
 }
 
-component DirectoryInspector inherits ScrollView {
-    horizontal-scrollbar-policy: always-off;
-    vertical-scrollbar-policy: as-needed;
-    VerticalLayout {
-        width: root.visible-width;
+component InspectorScroll inherits Flickable {
+    content-width: root.width;
+    mouse-drag-pan-enabled: false;
+}
+
+component DirectoryInspector inherits InspectorScroll {
+    content-height: max(root.height, body.height);
+    property <string> folder: App.folder-path;
+    changed folder => { root.content-y = 0px; }
+
+    body := VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: self.preferred-height;
         padding: 16px;
         spacing: 10px;
         alignment: start;
@@ -322,11 +332,16 @@ component DirectoryInspector inherits ScrollView {
     }
 }
 
-component FileInspector inherits ScrollView {
-    horizontal-scrollbar-policy: always-off;
-    vertical-scrollbar-policy: as-needed;
-    VerticalLayout {
-        width: root.visible-width;
+component FileInspector inherits InspectorScroll {
+    content-height: max(root.height, body.height);
+    property <int> selected-file: App.selected-id;
+    changed selected-file => { root.content-y = 0px; }
+
+    body := VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: self.preferred-height;
         padding: 16px;
         spacing: 10px;
         alignment: start;
@@ -450,7 +465,12 @@ component Inspector inherits Rectangle {
     border-width: 1px;
     border-color: Theme.border;
 
-    if App.page == 0 && App.selected-id < 0 && App.folder-path != "": DirectoryInspector {}
+    if App.page == 0 && App.selected-id < 0 && App.folder-path != "": DirectoryInspector {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+    }
 
     if App.selected-id < 0 && (App.page != 0 || App.folder-path == ""): VerticalLayout {
         padding: 20px;
@@ -462,7 +482,12 @@ component Inspector inherits Rectangle {
         }
     }
 
-    if App.selected-id >= 0: FileInspector {}
+    if App.selected-id >= 0: file-panel := FileInspector {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+    }
 }
 
 component FolderCard inherits Rectangle {
