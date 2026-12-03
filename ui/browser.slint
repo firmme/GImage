@@ -6,18 +6,16 @@ import { PreviewPage, VideoPreview, PreviewOverlay } from "preview.slint";
 import { Icon } from "icons.slint";
 import { DirectoryMenu, FileMenu, IconMenu } from "context.slint";
 import {
-    AppButton, Badge, Chip, Divider, EmptyHint, HProgress, IconButton, MetaRow, SectionTitle, SlimScrollbar,
+    AppButton, Badge, Chip, Divider, EmptyHint, FullName, HProgress, IconButton, MetaRow, SectionTitle, SlimScrollbar,
 } from "widgets.slint";
 
-component CardLabel inherits Text {
+component CardLabel inherits FullName {
     in property <bool> selected: false;
     height: 27px;
     color: root.selected ? Theme.accent : Theme.text;
     font-size: 13px;
     horizontal-alignment: center;
     vertical-alignment: center;
-    overflow: elide;
-    Tooltip { text: @markdown("\{root.text}"); }
 }
 
 component CardView inherits Rectangle {
@@ -110,10 +108,7 @@ component CardView inherits Rectangle {
 
         }
 
-        CardLabel {
-            text: root.cell.name;
-            selected: root.selected;
-        }
+        Rectangle { height: 27px; }
     }
 
     file-menu := FileMenu {
@@ -158,6 +153,13 @@ component CardView inherits Rectangle {
                 }
             }
         }
+    }
+
+    CardLabel {
+        y: parent.height - self.height;
+        width: parent.width;
+        text: root.cell.name;
+        selected: root.selected;
     }
 
     Rectangle {
@@ -223,6 +225,50 @@ component CardView inherits Rectangle {
     }
 }
 
+component DirectoryPie inherits Rectangle {
+    height: 124px;
+
+    plot := Rectangle {
+        width: 124px;
+        height: parent.height;
+        x: (parent.width - self.width) / 2;
+        for slice in App.directory-slices: Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-width: 100;
+            viewbox-height: 100;
+            fill: slice.tint;
+            commands: slice.wedge;
+        }
+        pointer := TouchArea {
+            property <float> dx: self.mouse-x / self.width - 0.5;
+            property <float> dy: self.mouse-y / self.height - 0.5;
+            property <bool> inside-pie: self.has-hover && self.dx * self.dx + self.dy * self.dy <= 0.48 * 0.48;
+            property <float> angle: mod(atan2(self.dx, -self.dy) / 1deg + 360, 360);
+        }
+    }
+    for slice in App.directory-slices: Rectangle {
+        visible: pointer.inside-pie && pointer.angle >= slice.start-angle && pointer.angle < slice.end-angle;
+        accessible-role: text;
+        accessible-label: slice.label + " · " + slice.detail;
+        width: min(190px, parent.width);
+        height: 49px;
+        x: clamp(plot.x + pointer.mouse-x + 10px, 0px, parent.width - self.width);
+        y: pointer.mouse-y < parent.height - self.height - 8px ? pointer.mouse-y + 8px : max(0px, pointer.mouse-y - self.height - 8px);
+        background: Theme.elevated;
+        border-radius: Theme.radius;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        VerticalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            alignment: center;
+            Text { text: slice.label; color: Theme.text; font-weight: 600; overflow: elide; }
+            Text { text: slice.detail; color: Theme.text-muted; font-size: 12px; overflow: elide; }
+        }
+    }
+}
+
 component DirectoryInspector inherits ScrollView {
     horizontal-scrollbar-policy: always-off;
     vertical-scrollbar-policy: as-needed;
@@ -255,18 +301,7 @@ component DirectoryInspector inherits ScrollView {
             spacing: 8px;
             Divider {}
             SectionTitle { text: "文件类型 · 按数量"; }
-            Rectangle {
-                height: 124px;
-                for kind in App.directory-types: Path {
-                    width: 124px;
-                    height: parent.height;
-                    x: (parent.width - self.width) / 2;
-                    viewbox-width: 100;
-                    viewbox-height: 100;
-                    fill: kind.tint;
-                    commands: kind.wedge;
-                }
-            }
+            DirectoryPie {}
             for kind in App.directory-types: HorizontalLayout {
                 spacing: 8px;
                 alignment: start;
@@ -287,26 +322,14 @@ component DirectoryInspector inherits ScrollView {
     }
 }
 
-component Inspector inherits Rectangle {
-    background: Theme.surface;
-    border-width: 1px;
-    border-color: Theme.border;
-
-    if App.page == 0 && App.selected-id < 0 && App.folder-path != "": DirectoryInspector {}
-
-    if App.selected-id < 0 && (App.page != 0 || App.folder-path == ""): VerticalLayout {
-        padding: 20px;
-        alignment: center;
-        EmptyHint {
-            icon: "image";
-            title: "未选择素材";
-
-        }
-    }
-
-    if App.selected-id >= 0: VerticalLayout {
+component FileInspector inherits ScrollView {
+    horizontal-scrollbar-policy: always-off;
+    vertical-scrollbar-policy: as-needed;
+    VerticalLayout {
+        width: root.visible-width;
         padding: 16px;
         spacing: 10px;
+        alignment: start;
 
         if App.page != 1: Rectangle {
             height: 176px;
@@ -341,16 +364,14 @@ component Inspector inherits Rectangle {
             }
         }
 
-        if App.page != 1: Text {
+        FullName {
             text: App.sel-name;
             color: Theme.text;
             font-size: 14px;
             font-weight: 600;
-            wrap: word-wrap;
-            max-lines: 2;
         }
 
-        if App.page != 1: HorizontalLayout {
+        HorizontalLayout {
             spacing: 6px;
             Badge { text: App.sel-format; tint: Theme.accent; }
             if !App.sel-video: Badge { text: App.sel-dims; }
@@ -359,6 +380,10 @@ component Inspector inherits Rectangle {
 
         MetaRow { label: "位置"; value: App.sel-dir; }
         MetaRow { label: "修改时间"; value: App.sel-modified; }
+        MetaRow { label: "创建时间"; value: App.sel-created; }
+        MetaRow { label: "访问时间"; value: App.sel-accessed; }
+        if !App.sel-video: MetaRow { label: "DPI"; value: App.sel-dpi; }
+        if !App.sel-video: MetaRow { label: "位深度"; value: App.sel-depth; }
         if App.sel-status != "": MetaRow { label: "状态"; value: App.sel-status; }
 
         Rectangle { height: 4px; }
@@ -390,8 +415,6 @@ component Inspector inherits Rectangle {
             clicked => { App.open-export(); }
         }
 
-        Rectangle { vertical-stretch: 1; }
-
         AppButton {
             text: "在资源管理器中显示";
             icon: "external";
@@ -399,12 +422,56 @@ component Inspector inherits Rectangle {
             enabled: !App.sel-missing;
             clicked => { App.reveal-in-explorer(App.selected-id); }
         }
+        if !App.sel-video: VerticalLayout {
+            spacing: 8px;
+            Divider {}
+            SectionTitle { text: "EXIF 信息"; }
+            Rectangle {
+                height: exif-details.preferred-height;
+                exif-details := Text {
+                    width: parent.width;
+                    text: App.exif-text;
+                    color: Theme.text-muted;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+                ContextMenuArea {
+                    Menu {
+                        MenuItem { title: "复制 EXIF 信息"; activated => { App.copy-text(App.exif-text); } }
+                    }
+                }
+            }
+        }
     }
+}
+
+component Inspector inherits Rectangle {
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.border;
+
+    if App.page == 0 && App.selected-id < 0 && App.folder-path != "": DirectoryInspector {}
+
+    if App.selected-id < 0 && (App.page != 0 || App.folder-path == ""): VerticalLayout {
+        padding: 20px;
+        alignment: center;
+        EmptyHint {
+            icon: "image";
+            title: "未选择素材";
+
+        }
+    }
+
+    if App.selected-id >= 0: FileInspector {}
 }
 
 component FolderCard inherits Rectangle {
     in property <ChildFolder> folder;
     property <bool> drop-targeted: App.drop-highlight == root.folder.path && App.drop-tree-index < 0;
+    property <bool> has-cover: (root.folder.covers.length > 0 && root.folder.covers[0].width > 0)
+        || (root.folder.covers.length > 1 && root.folder.covers[1].width > 0)
+        || (root.folder.covers.length > 2 && root.folder.covers[2].width > 0)
+        || (root.folder.covers.length > 3 && root.folder.covers[3].width > 0);
     property <bool> highlighted: root.drop-targeted || App.selected-child-folder == root.folder.path;
     accessible-role: button;
     accessible-label: root.folder.name;
@@ -417,7 +484,7 @@ component FolderCard inherits Rectangle {
         clip: true;
         background: Theme.thumb-bg;
 
-        Icon {
+        if !root.has-cover: Icon {
             name: "folder";
             size: min(54px, parent.height / 2);
             tint: Theme.text-dim;
@@ -471,12 +538,6 @@ component FolderCard inherits Rectangle {
             }
         }
     }
-    folder-name := CardLabel {
-        y: parent.height - self.height;
-        width: parent.width;
-        text: root.folder.name;
-        selected: root.highlighted;
-    }
     folder-menu := DirectoryMenu {
         directory: root.folder.path;
         pinned: root.folder.pinned;
@@ -503,6 +564,12 @@ component FolderCard inherits Rectangle {
             clicked => { keys.focus(); App.select-child-folder(root.folder.path); }
             double-clicked => { App.open-folder-path(root.folder.path); }
         }
+    }
+    folder-name := CardLabel {
+        y: parent.height - self.height;
+        width: parent.width;
+        text: root.folder.name;
+        selected: root.highlighted;
     }
 }
 

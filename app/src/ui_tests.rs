@@ -89,6 +89,56 @@ fn right_click_on_the_selection_checkbox_reaches_the_file_submenu() {
 }
 
 #[test]
+fn hovering_truncated_names_displays_the_full_name_in_each_browser_pane() {
+    use slint::private_unstable_api::re_exports::{WindowInner, WindowKind};
+    use std::time::Duration;
+
+    let window = window();
+    let app = window.global::<App>();
+    let image_name = "素材_文件名_".repeat(12) + ".png";
+    let folder_name = "素材_目录名_".repeat(12);
+    app.set_folder_path(r"D:\Media".into());
+    app.set_grid_rows(ModelRc::new(VecModel::from(vec![GridRow {
+        cells: ModelRc::new(VecModel::from(vec![
+            ImageCell { id: 42, name: image_name.as_str().into(), ..Default::default() },
+            ImageCell { id: 43, name: "short.png".into(), ..Default::default() },
+        ])),
+    }])));
+    app.set_library_tree(ModelRc::new(VecModel::from(vec![LibraryRow {
+        name: folder_name.as_str().into(), path: r"D:\Media".into(), available: true, ..Default::default()
+    }])));
+    app.set_selected_id(42);
+    app.set_sel_name(image_name.as_str().into());
+
+    let move_to = |position| {
+        window.window().dispatch_event(WindowEvent::PointerMoved { position });
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(900));
+    };
+    let has_tooltip = || {
+        WindowInner::from_pub(window.window()).active_popups().iter()
+            .any(|popup| matches!(popup.window_kind, WindowKind::ToolTip))
+    };
+    let at_bottom = |label| {
+        let item = ElementHandle::find_by_accessible_label(&window, label).next().unwrap();
+        let at = item.absolute_position();
+        LogicalPosition::new(at.x + 56.0, at.y + item.size().height - 12.0)
+    };
+
+    move_to(at_bottom(&image_name));
+    assert!(has_tooltip(), "long file name on the grid");
+    move_to(at_bottom("short.png"));
+    assert!(!has_tooltip(), "short file name on the grid");
+    move_to(at_bottom(&folder_name));
+    assert!(has_tooltip(), "long folder name in the tree");
+
+    let inspector_name = ElementHandle::find_by_element_type_name(&window, "FullName")
+        .find(|name| name.absolute_position().x > 1084.0).unwrap();
+    let at = inspector_name.absolute_position();
+    move_to(LogicalPosition::new(at.x + 20.0, at.y + inspector_name.size().height / 2.0));
+    assert!(has_tooltip(), "long file name in the inspector");
+}
+
+#[test]
 fn card_size_hover_panel_exposes_nine_distinct_card_widths() {
     use std::time::Duration;
 
@@ -344,6 +394,12 @@ fn preview_shows_close_on_activity_and_moves_image_actions_into_the_menu() {
         }
         i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1900));
         assert!(find("关闭预览").is_none());
+        assert!(find("after.png").is_none());
+        window.window().dispatch_event(WindowEvent::KeyPressed { text: Key::RightArrow.into() });
+        window.window().dispatch_event(WindowEvent::KeyReleased { text: Key::RightArrow.into() });
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
+        assert!(find("after.png").is_some());
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1900));
         assert!(find("after.png").is_none());
         let position = LogicalPosition::new(555.0, 325.0);
         window.window().dispatch_event(WindowEvent::PointerMoved { position });
@@ -631,7 +687,41 @@ fn browser_shares_a_grid_and_selection_for_folders_and_files() {
     let first_type = file_types.row_data(0).unwrap();
     assert_eq!(first_type.name, "txt");
     assert_eq!(first_type.count, "2");
-    assert!(!first_type.wedge.is_empty());
+    let slices = app.get_directory_slices();
+    assert_eq!(slices.row_count(), 2);
+    assert!(!slices.row_data(0).unwrap().wedge.is_empty());
+
+    core.emit(crate::events::AppEvent::DirectoryStats {
+        generation: 0,
+        stats: Ok(crate::events::DirectoryStats {
+            files: 200,
+            types: vec![("jpg".into(), 196, 196), ("hif".into(), 2, 2),
+                        ("heic".into(), 1, 1), ("png".into(), 1, 1)],
+            ..Default::default()
+        }),
+    });
+    state.tick();
+    assert_eq!(app.get_directory_types().row_count(), 4);
+    let slices = app.get_directory_slices();
+    assert_eq!(slices.row_count(), 3);
+    assert_eq!(slices.row_data(1).unwrap().label, "hif");
+    let other = slices.row_data(2).unwrap();
+    assert_eq!(other.label, "其它");
+    assert!(other.detail.contains("2 个") && other.detail.contains("1.00%"));
+
+    let plot = ElementHandle::find_by_element_id(&window, "DirectoryPie::plot").next().unwrap();
+    let origin = plot.absolute_position();
+    let tip = |label| ElementHandle::find_by_accessible_label(&window, label).next().is_some();
+    let move_in_chart = |angle: f32| {
+        let angle = angle.to_radians();
+        window.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(origin.x + 62.0 + 48.0 * angle.sin(), origin.y + 62.0 - 48.0 * angle.cos()),
+        });
+    };
+    move_in_chart(358.2);
+    assert!(tip("其它 · 2 个 · 2 B · 1.00%"));
+    move_in_chart(90.0);
+    assert!(tip("jpg · 196 个 · 196 B · 98.00%"));
     assert_eq!(app.get_child_folders().row_data(0).unwrap().media, 1);
     assert!(ElementHandle::find_by_accessible_label(&window, "child").next().is_some());
     i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(32));

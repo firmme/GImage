@@ -95,7 +95,7 @@ pub(super) struct BrowserState {
     folder_metadata_cancel: Option<gimage_core::CancellationToken>,
     pub(super) visible_folders: Range<usize>,
     pub(super) format_model: Rc<VecModel<FormatChip>>,
-    formats: Vec<ImageFormat>,
+    extensions: Vec<String>,
     pub(super) entries: Vec<Entry>,
     pub(super) requested: HashSet<(i64, u32)>,
     pub(super) total: u64,
@@ -104,6 +104,8 @@ pub(super) struct BrowserState {
     pub(super) columns: usize,
     pub(super) visible_rows: Range<usize>,
     pub(super) selected: Option<i64>,
+    details_request: Option<(u64, ImageMeta)>,
+    details_active: bool,
     pub(super) marked: HashSet<i64>,
     pub(super) mark_request: u64,
     pub(super) selection_anchor: Option<i64>,
@@ -127,7 +129,7 @@ impl BrowserState {
             folder_metadata_cancel: None,
             visible_folders: 0..0,
             format_model: Rc::new(VecModel::from(Vec::<FormatChip>::new())),
-            formats: Vec::new(),
+            extensions: Vec::new(),
             entries: Vec::new(),
             requested: HashSet::new(),
             total: 0,
@@ -136,6 +138,8 @@ impl BrowserState {
             columns: 4,
             visible_rows: 0..0,
             selected: None,
+            details_request: None,
+            details_active: false,
             marked: HashSet::new(),
             mark_request: 0,
             selection_anchor: None,
@@ -163,35 +167,60 @@ impl UiState {
     ) {
         let app = self.ui.global::<App>();
         let mut rows = Vec::new();
+        let mut slices = Vec::new();
         let summary = match stats {
             Ok(stats) => {
-                let mut start = 0;
+                let mut entries = Vec::new();
+                let mut other = (0, 0);
                 for (index, (name, count, bytes)) in stats.types.into_iter().enumerate() {
+                    let tint = slint::Color::from_hsva(
+                        (212.0 + index as f32 * 137.508) % 360.0, 0.54, 0.91, 1.0,
+                    );
+                    rows.push(crate::DirectoryType {
+                        name: name.as_str().into(),
+                        count: count.to_string().into(),
+                        size: size_text(bytes).into(),
+                        tint,
+                    });
+                    if count.saturating_mul(100) < stats.files {
+                        other.0 += count;
+                        other.1 += bytes;
+                    } else {
+                        entries.push((name, count, bytes, tint));
+                    }
+                }
+                if other.0 > 0 {
+                    entries.push(("其它".into(), other.0, other.1, slint::Color::from_rgb_u8(139, 148, 163)));
+                }
+                let mut start = 0;
+                for (name, count, bytes, tint) in entries {
                     let end = start + count;
-                    let point = |offset: u64| {
-                        let angle = std::f64::consts::TAU * (offset as f64 / stats.files as f64)
-                            - std::f64::consts::FRAC_PI_2;
-                        (50.0 + 48.0 * angle.cos(), 50.0 + 48.0 * angle.sin())
+                    let fraction = count as f64 / stats.files as f64;
+                    let direction = |offset: u64| {
+                        let angle = std::f64::consts::TAU * (offset as f64 / stats.files as f64);
+                        (angle.sin(), -angle.cos())
                     };
+                    let (sx, sy) = direction(start);
+                    let (ex, ey) = direction(end);
                     let wedge = if count == stats.files {
                         "M 50 2 A 48 48 0 1 1 50 98 A 48 48 0 1 1 50 2 Z".into()
                     } else {
-                        let (x1, y1) = point(start);
-                        let (x2, y2) = point(end);
-                        let large = i32::from(count > stats.files / 2);
+                        let (x1, y1) = (50.0 + 48.0 * sx, 50.0 + 48.0 * sy);
+                        let (x2, y2) = (50.0 + 48.0 * ex, 50.0 + 48.0 * ey);
+                        let large = i32::from(fraction > 0.5);
                         format!("M 50 50 L {x1} {y1} A 48 48 0 {large} 1 {x2} {y2} Z")
                     };
-                    start = end;
-                    rows.push(crate::DirectoryType {
-                        name: name.into(),
-                        count: count.to_string().into(),
-                        size: size_text(bytes).into(),
+                    let percent = fraction * 100.0;
+                    let percent = if percent < 0.01 { "<0.01%".into() } else { format!("{percent:.2}%") };
+                    slices.push(crate::DirectorySlice {
+                        label: name.into(),
+                        detail: format!("{count} 个 · {} · {percent}", size_text(bytes)).into(),
+                        tint,
                         wedge: wedge.into(),
-                        tint: slint::Color::from_hsva(
-                            (212.0 + index as f32 * 137.508) % 360.0,
-                            0.54, 0.91, 1.0,
-                        ),
+                        start_angle: (360.0 * start as f64 / stats.files as f64) as f32,
+                        end_angle: (360.0 * end as f64 / stats.files as f64) as f32,
                     });
+                    start = end;
                 }
                 crate::DirectoryStats {
                     ready: true,
@@ -205,6 +234,7 @@ impl UiState {
         };
         app.set_directory_stats(summary);
         app.set_directory_types(ModelRc::new(VecModel::from(rows)));
+        app.set_directory_slices(ModelRc::new(VecModel::from(slices)));
     }
 
     fn cell_for(&self, entry: &Entry) -> ImageCell {
@@ -620,6 +650,19 @@ impl UiState {
         app.set_sel_missing(meta.missing);
         app.set_sel_status(actions::missing_text(&meta).into());
         app.set_sel_thumb(thumb.unwrap_or_default());
+        if !self.browser.details_request.as_ref().is_some_and(|(_, previous)| {
+            previous.id == meta.id && previous.path == meta.path && previous.modified_ns == meta.modified_ns
+                && previous.size_bytes == meta.size_bytes && previous.missing == meta.missing
+        }) {
+            app.set_sel_created("—".into());
+            app.set_sel_accessed("—".into());
+            app.set_sel_dpi("—".into());
+            app.set_sel_depth("—".into());
+            app.set_exif_text(if meta.missing { "未找到 EXIF 信息" } else { "正在读取…" }.into());
+            let revision = self.core.next_seq();
+            self.browser.details_request = Some((revision, meta));
+            self.request_asset_details();
+        }
     }
 
     pub(super) fn clear_browser_selection(&mut self) {
@@ -630,6 +673,7 @@ impl UiState {
 
     pub(super) fn clear_selection(&mut self) {
         self.browser.selected = None;
+        self.browser.details_request = None;
         if let Some(app) = self.app() {
             app.set_selected_id(-1);
             app.set_sel_thumb(slint::Image::default());
@@ -859,7 +903,6 @@ impl UiState {
         app.set_preview_w(0);
         app.set_preview_h(0);
         app.set_exif_open(false);
-        app.set_exif_text("正在读取…".into());
         app.set_preview_id(id as i32);
         app.set_preview_loading(!video);
         app.set_preview_video(video);
@@ -978,15 +1021,36 @@ impl UiState {
         }
     }
 
-    pub(super) fn read_exif(&mut self) {
-        let Some(meta) = actions::image_meta_for(&self.core, self.browser.preview.id) else {
+    fn request_asset_details(&mut self) {
+        if self.browser.details_active {
             return;
-        };
+        }
+        let Some((revision, meta)) = &self.browser.details_request else { return };
+        if meta.missing { return; }
+        let (revision, path, video) = (*revision, meta.path.clone(), meta.format.is_video());
+        self.browser.details_active = true;
         let core = Arc::clone(&self.core);
         std::thread::spawn(move || {
-            let text = crate::util::exif_text(&meta.path);
-            core.emit(AppEvent::ExifReady { id: meta.id, text });
+            let details = crate::util::asset_details(&path, video);
+            core.emit(AppEvent::AssetDetailsReady { revision, details });
         });
+    }
+
+    pub(super) fn finish_asset_details(&mut self, revision: u64, details: crate::util::AssetDetails) {
+        self.browser.details_active = false;
+        if let Some((latest, meta)) = &self.browser.details_request
+            && self.browser.selected == Some(meta.id)
+        {
+            if *latest != revision {
+                self.request_asset_details();
+            } else if let Some(app) = self.app() {
+                app.set_sel_created(details.created.into());
+                app.set_sel_accessed(details.accessed.into());
+                app.set_sel_dpi(details.dpi.into());
+                app.set_sel_depth(details.depth.into());
+                app.set_exif_text(details.exif.into());
+            }
+        }
     }
 
     pub(super) fn navigate(&mut self, delta: i32) {
@@ -1186,38 +1250,33 @@ impl UiState {
     }
 
     pub(super) fn toggle_format_filter(&mut self, label: &str) {
-        let Some(format) = self
-            .browser
-            .formats
-            .iter()
-            .find(|format| format.label() == label)
-            .cloned()
-        else {
+        let extension = label.to_ascii_lowercase();
+        if !self.browser.extensions.contains(&extension) {
             return;
-        };
+        }
         if let Some(position) = self
             .browser
             .filter
-            .formats
+            .extensions
             .iter()
-            .position(|f| f == &format)
+            .position(|active| active == &extension)
         {
-            self.browser.filter.formats.remove(position);
+            self.browser.filter.extensions.remove(position);
         } else {
-            self.browser.filter.formats.push(format);
+            self.browser.filter.extensions.push(extension);
         }
         self.update_format_chips();
         self.query_view();
     }
 
     pub(super) fn rebuild_formats(&mut self) {
-        self.browser.formats = self
+        self.browser.extensions = self
             .core
             .current_session()
             .and_then(|session| {
                 self.core
                     .catalog_for(&session)
-                    .folder_formats_at_depth(session.id, session.filter.max_directory_depth)
+                    .folder_extensions_at_depth(session.id, session.filter.max_directory_depth)
                     .ok()
             })
             .unwrap_or_default();
@@ -1227,14 +1286,14 @@ impl UiState {
     fn update_format_chips(&self) {
         self.ui
             .global::<App>()
-            .set_active_format_count(self.browser.filter.formats.len() as i32);
+            .set_active_format_count(self.browser.filter.extensions.len() as i32);
         self.browser.format_model.set_vec(
             self.browser
-                .formats
+                .extensions
                 .iter()
-                .map(|format| FormatChip {
-                    label: format.label().into(),
-                    active: self.browser.filter.formats.contains(format),
+                .map(|extension| FormatChip {
+                    label: extension.to_ascii_uppercase().into(),
+                    active: self.browser.filter.extensions.contains(extension),
                 })
                 .collect::<Vec<_>>(),
         );

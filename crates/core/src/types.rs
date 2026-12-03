@@ -178,6 +178,8 @@ pub struct ImageFilter {
     /// Case-insensitive substring match on the file name.
     pub query: String,
     pub formats: Vec<ImageFormat>,
+    /// Exact filename extensions, in lowercase without the dot.
+    pub extensions: Vec<String>,
     pub favorites_only: bool,
     pub include_missing: bool,
     pub max_directory_depth: Option<u8>,
@@ -189,6 +191,7 @@ impl ImageFilter {
     pub fn is_empty(&self) -> bool {
         self.query.trim().is_empty()
             && self.formats.is_empty()
+            && self.extensions.is_empty()
             && !self.favorites_only
             && !self.include_missing
             && self.directory_prefix.is_none()

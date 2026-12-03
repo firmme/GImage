@@ -574,6 +574,11 @@ export component Divider inherits Rectangle {
     background: Theme.border;
 }
 
+export component FullName inherits Text {
+    overflow: elide;
+    if root.preferred-width > root.width: Tooltip { text: @markdown("\{root.text}"); }
+}
+
 export component MetaRow inherits Rectangle {
     in property <string> label;
     in property <string> value;

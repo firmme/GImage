@@ -57,6 +57,25 @@ fn open_wic(path: &Path) -> windows::core::Result<(IWICImagingFactory, IWICBitma
     Ok((factory, decoder))
 }
 
+/// Read the first frame's resolution and pixel format before pixel conversion.
+pub(crate) fn frame_properties(path: &Path) -> windows::core::Result<(Option<(f64, f64)>, Option<u32>)> {
+    let _apartment = Apartment::new()?;
+    let (factory, decoder) = open_wic(path)?;
+    let frame = unsafe { decoder.GetFrame(0)? };
+    let (mut x, mut y) = (0.0, 0.0);
+    let resolution = unsafe { frame.GetResolution(&mut x, &mut y) }
+        .ok()
+        .filter(|_| x.is_finite() && y.is_finite() && x > 0.0 && y > 0.0)
+        .map(|_| (x, y));
+    let depth = unsafe {
+        frame.GetPixelFormat()
+            .and_then(|format| factory.CreateComponentInfo(&format))
+            .and_then(|component| component.cast::<IWICPixelFormatInfo>())
+            .and_then(|info| info.GetBitsPerPixel())
+    }.ok().filter(|depth| *depth > 0);
+    Ok((resolution, depth))
+}
+
 pub fn has_decoder(class: &GUID) -> bool {
     let Ok(_apartment) = Apartment::new() else {
         return false;

@@ -199,7 +199,6 @@ export component PreviewPage inherits Rectangle {
 
     function toggle-exif() {
         App.exif-open = !App.exif-open;
-        if (App.exif-open && App.exif-text == "正在读取…") { App.exif-requested(); }
     }
 
     function reveal-chrome(keep-open: bool) {
@@ -224,8 +223,8 @@ export component PreviewPage inherits Rectangle {
 
     preview-keys := FocusScope {
         key-pressed(event) => {
-            if (event.text == Key.LeftArrow && App.preview-pos > 1) { App.prev-image(); return accept; }
-            if (event.text == Key.RightArrow && App.preview-pos < App.preview-total) { App.next-image(); return accept; }
+            if (!event.modifiers.alt && event.text == Key.LeftArrow) { App.preview-activity += 1; if (App.preview-pos > 1) { App.prev-image(); } return accept; }
+            if (!event.modifiers.alt && event.text == Key.RightArrow) { App.preview-activity += 1; if (App.preview-pos < App.preview-total) { App.next-image(); } return accept; }
             return reject;
         }
         canvas := Rectangle {
@@ -275,7 +274,7 @@ export component PreviewPage inherits Rectangle {
                             root.dragging = false;
                             root.reveal-chrome(self.mouse-y < 44px || self.mouse-y > self.height - 40px);
                         } else if (pe.kind == PointerEventKind.move) {
-                            App.preview-pointer-motion += 1;
+                            App.preview-activity += 1;
                             root.reveal-chrome(root.dragging || self.mouse-y < 44px || self.mouse-y > self.height - 40px);
                             if (root.dragging) {
                                 root.pan-x = root.drag-pan-x + self.mouse-x - root.drag-x;
@@ -429,7 +428,7 @@ export component VideoPreview inherits Rectangle {
             vertical-stretch: 1;
             TouchArea {
                 pointer-event(event) => {
-                    if (event.kind == PointerEventKind.move) { App.preview-pointer-motion += 1; }
+                    if (event.kind == PointerEventKind.move) { App.preview-activity += 1; }
                 }
             }
             if App.video-error != "": VerticalLayout {
@@ -546,8 +545,8 @@ component FloatingButton inherits Rectangle {
 
 export component PreviewOverlay inherits Rectangle {
     callback close-requested();
-    property <int> pointer-motion: App.preview-pointer-motion;
-    changed pointer-motion => { idle.start(); idle.restart(); }
+    property <int> activity: App.preview-activity;
+    changed activity => { idle.start(); idle.restart(); }
     init => { idle.start(); }
     idle := Timer {
         running: false;

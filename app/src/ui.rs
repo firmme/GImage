@@ -814,6 +814,7 @@ impl UiState {
             app.set_folder_path(display_path(&path).into());
             app.set_directory_stats(Default::default());
             app.set_directory_types(ModelRc::default());
+            app.set_directory_slices(ModelRc::default());
             app.set_child_folders(ModelRc::default());
             app.set_file_grid_prefix(0);
             app.set_selected_child_folder("".into());
@@ -966,10 +967,8 @@ impl UiState {
                 }
             }
             AppEvent::ConversionLoaded { token, items } => self.conversion_loaded(token, items),
-            AppEvent::ExifReady { id, text } => {
-                if self.browser.preview.id == id && let Some(app) = self.app() {
-                    app.set_exif_text(text.into());
-                }
+            AppEvent::AssetDetailsReady { revision, details } => {
+                self.finish_asset_details(revision, details);
             }
             AppEvent::EditSaved { id, result } => {
                 self.saving = None;
@@ -2383,7 +2382,6 @@ pub fn wire(ui: &MainWindow, queue: ActionQueue) {
     simple!(on_open_image, |s| s.open_image_dialog());
     simple!(on_save_edit, |s| s.confirm_save_edit());
     simple!(on_exit_requested, |s| s.request_exit());
-    simple!(on_exif_requested, |s| s.read_exif());
     {
         let queue = Rc::clone(&queue);
         app.on_preview_detail_changed(move |detail| {

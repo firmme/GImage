@@ -100,8 +100,8 @@ export component MainWindow inherits Window {
             }
             if (App.page == 1 && !event.modifiers.alt) {
                 if (App.preview-video && (event.text == "k" || event.text == "K")) { App.video-command("toggle", 0); return accept; }
-                if (event.text == Key.LeftArrow) { App.prev-image(); return accept; }
-                if (event.text == Key.RightArrow) { App.next-image(); return accept; }
+                if (event.text == Key.LeftArrow) { App.preview-activity += 1; App.prev-image(); return accept; }
+                if (event.text == Key.RightArrow) { App.preview-activity += 1; App.next-image(); return accept; }
             }
             if (App.page == 0) {
                 if (event.text == Key.F6) {

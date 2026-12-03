@@ -562,6 +562,18 @@ impl Catalog {
         rows.map(|row| Ok(decode_format(&row?))).collect()
     }
 
+    pub fn folder_extensions_at_depth(&self, folder_id: i64, depth: Option<u8>) -> Result<Vec<String>, CatalogError> {
+        let (predicate, params) = filter_predicate(folder_id, &ImageFilter {
+            max_directory_depth: depth, ..Default::default()
+        });
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT DISTINCT file_extension(file_name) AS extension FROM images
+             WHERE {predicate} AND extension <> '' ORDER BY extension"
+        ))?;
+        let rows = stmt.query_map(params_from_iter(params.iter()), |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn image_position(
         &self,
         folder_id: i64,
@@ -781,6 +793,15 @@ struct ExistingRow {
 }
 
 fn configure(conn: &Connection) -> Result<(), CatalogError> {
+    use rusqlite::functions::FunctionFlags;
+    conn.create_scalar_function(
+        "file_extension", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |context| {
+            let name = context.get::<String>(0)?;
+            Ok(Path::new(&name).extension().and_then(|extension| extension.to_str())
+                .unwrap_or_default().to_ascii_lowercase())
+        },
+    )?;
     // WAL keeps reads cheap while the background scanner writes. In-memory
     // databases answer "memory" here, which is fine.
     conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
@@ -939,6 +960,12 @@ fn filter_predicate(folder_id: i64, filter: &ImageFilter) -> (String, Vec<Value>
         );
     }
 
+    if !filter.extensions.is_empty() {
+        let placeholders = vec!["?"; filter.extensions.len()].join(", ");
+        clauses.push(format!("file_extension(file_name) IN ({placeholders})"));
+        params.extend(filter.extensions.iter().cloned().map(Value::Text));
+    }
+
     if filter.favorites_only {
         clauses.push("favorite = 1".to_string());
     }
@@ -1026,6 +1053,23 @@ mod tests {
             .find(|image| image.file_name == file_name)
             .unwrap_or_else(|| panic!("missing indexed image {file_name}"))
             .id
+    }
+
+    #[test]
+    fn extension_filters_split_aliases_and_match_uppercase_names() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["image.HEIC", "image.hif", "image.heif"] {
+            fs::write(root.path().join(name), b"").unwrap();
+        }
+        let files = crate::scan_folder(
+            root.path(), &crate::ScanOptions::default(), &gimage_core::CancellationToken::new(), |_| {},
+        ).unwrap();
+        let (catalog, folder) = Catalog::from_file_list(files.files, 0).unwrap();
+        assert_eq!(catalog.folder_extensions_at_depth(folder, None).unwrap(), ["heic", "heif", "hif"]);
+        let filter = ImageFilter { extensions: vec!["heic".into()], ..Default::default() };
+        let found = page(&catalog, folder, &name_sort(SortDirection::Ascending), &filter, 0, 10);
+        assert_eq!(page_names(&found), ["image.HEIC"]);
+        assert_eq!(catalog.folder_formats(folder).unwrap(), [ImageFormat::Heic]);
     }
 
     #[test]

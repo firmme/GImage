@@ -24,7 +24,11 @@ pub fn format_time_ns(ns: i64) -> String {
     let Ok(dt) = time::OffsetDateTime::from_unix_timestamp(secs) else {
         return "—".to_string();
     };
-    let local = time::UtcOffset::current_local_offset()
+    format_file_date(dt)
+}
+
+fn format_file_date(dt: time::OffsetDateTime) -> String {
+    let local = time::UtcOffset::local_offset_at(dt)
         .map(|offset| dt.to_offset(offset))
         .unwrap_or(dt);
     format!(
@@ -59,12 +63,59 @@ pub fn file_version(path: &Path) -> std::io::Result<FileVersion> {
     Ok((meta.len(), meta.modified()?))
 }
 
-pub fn exif_text(path: &Path) -> String {
-    use exif::{In, Tag};
-    let parsed = std::fs::File::open(path).ok().and_then(|file| {
+#[derive(Debug)]
+pub struct AssetDetails {
+    pub created: String,
+    pub accessed: String,
+    pub dpi: String,
+    pub depth: String,
+    pub exif: String,
+}
+
+pub fn asset_details(path: &Path, video: bool) -> AssetDetails {
+    let metadata = std::fs::metadata(path).ok();
+    let date = |time: Option<std::time::SystemTime>| {
+        time.map(|time| format_file_date(time.into())).unwrap_or_else(|| "—".into())
+    };
+    let image = if video { Default::default() } else { gimage_engine::image_properties(path) };
+    let exif = (!video).then(|| {
+        let file = std::fs::File::open(path).ok()?;
         exif::Reader::new().read_from_container(&mut std::io::BufReader::new(file)).ok()
-    });
-    let Some(data) = parsed else { return "未找到 EXIF 信息".to_owned(); };
+    }).flatten();
+    let dpi = exif.as_ref().and_then(exif_dpi).or(image.dpi);
+    let axis = |dpi: f64| format!("{dpi:.2}").trim_end_matches('0').trim_end_matches('.').to_owned();
+    let dpi = dpi.map(|(x, y)| {
+        let (x, y) = (axis(x), axis(y));
+        if x == y { x } else { format!("{x} × {y}") }
+    }).unwrap_or_else(|| "—".into());
+    AssetDetails {
+        created: date(metadata.as_ref().and_then(|meta| meta.created().ok())),
+        accessed: date(metadata.as_ref().and_then(|meta| meta.accessed().ok())),
+        dpi,
+        depth: image.bits_per_pixel.map(|bits| format!("{bits} 位/像素")).unwrap_or_else(|| "—".into()),
+        exif: exif.as_ref().map(exif_text).unwrap_or_else(|| "未找到 EXIF 信息".into()),
+    }
+}
+
+fn exif_dpi(data: &exif::Exif) -> Option<(f64, f64)> {
+    use exif::{In, Tag, Value};
+    let unit = data.get_field(Tag::ResolutionUnit, In::PRIMARY)
+        .and_then(|field| field.value.get_uint(0)).unwrap_or(2);
+    let scale = match unit {
+        2 => 1.0,
+        3 => 2.54,
+        _ => return None,
+    };
+    let axis = |tag| {
+        let Value::Rational(values) = &data.get_field(tag, In::PRIMARY)?.value else { return None };
+        let dpi = values.first()?.to_f64() * scale;
+        (dpi.is_finite() && dpi > 0.0).then_some(dpi)
+    };
+    Some((axis(Tag::XResolution)?, axis(Tag::YResolution)?))
+}
+
+fn exif_text(data: &exif::Exif) -> String {
+    use exif::{In, Tag};
     let fields = [
         ("厂商", Tag::Make),
         ("相机", Tag::Model),
@@ -79,10 +130,17 @@ pub fn exif_text(path: &Path) -> String {
         ("软件", Tag::Software),
     ];
     let lines: Vec<_> = fields.iter().filter_map(|(label, tag)| {
-        let value = data.get_field(*tag, In::PRIMARY)?.display_value().with_unit(&data).to_string();
+        let value = data.get_field(*tag, In::PRIMARY)?.display_value().with_unit(data).to_string();
         Some(format!("{label}  {}", value.trim_matches('"')))
     }).collect();
-    if lines.is_empty() { "未找到常用 EXIF 字段".to_owned() } else { lines.join("\n") }
+    if !lines.is_empty() {
+        return lines.join("\n");
+    }
+    let fields: Vec<_> = data.fields()
+        .filter(|field| field.ifd_num == In::PRIMARY)
+        .map(|field| format!("{}  {}", field.tag, field.display_value().with_unit(data)))
+        .collect();
+    if fields.is_empty() { "未找到 EXIF 信息".into() } else { fields.join("\n") }
 }
 
 pub fn display_path(path: &Path) -> String {
@@ -99,6 +157,34 @@ pub fn display_path(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_file_times_and_image_properties() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sample.bmp");
+        let mut bmp = [0u8; 58];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&58u32.to_le_bytes());
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&1i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&1i32.to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        bmp[34..38].copy_from_slice(&4u32.to_le_bytes());
+        bmp[38..42].copy_from_slice(&11811i32.to_le_bytes());
+        bmp[42..46].copy_from_slice(&7874i32.to_le_bytes());
+        std::fs::write(&path, bmp).unwrap();
+
+        let details = asset_details(&path, false);
+        let metadata = std::fs::metadata(&path).unwrap();
+        if metadata.created().is_ok() { assert_ne!(details.created, "—"); }
+        if metadata.accessed().is_ok() { assert_ne!(details.accessed, "—"); }
+        assert_eq!(details.depth, "24 位/像素");
+        #[cfg(windows)]
+        assert_eq!(details.dpi, "300 × 200");
+        assert_eq!(details.exif, "未找到 EXIF 信息");
+    }
 
     #[test]
     fn displays_dos_and_unc_paths_without_changing_device_paths() {

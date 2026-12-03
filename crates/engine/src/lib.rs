@@ -53,6 +53,30 @@ pub use annotations::text_available as annotation_text_available;
 pub use annotations::draw_from as draw_annotations_from;
 pub use codec::replacement_format;
 
+#[derive(Default)]
+pub struct ImageProperties {
+    pub dpi: Option<(f64, f64)>,
+    pub bits_per_pixel: Option<u32>,
+}
+
+/// Read image properties without decoding the pixel buffer.
+pub fn image_properties(path: &Path) -> ImageProperties {
+    #[cfg(windows)]
+    if let Ok((dpi, bits_per_pixel)) = extended::windows::frame_properties(path) {
+        return ImageProperties { dpi, bits_per_pixel };
+    }
+
+    use image::{ImageDecoder, ImageReader};
+    let decoder = ImageReader::open(path).ok()
+        .and_then(|reader| reader.with_guessed_format().ok())
+        .and_then(|reader| reader.into_decoder().ok());
+    ImageProperties {
+        dpi: None,
+        bits_per_pixel: decoder.map(|decoder| u32::from(decoder.original_color_type().bits_per_pixel()))
+            .filter(|depth| *depth > 0),
+    }
+}
+
 /// Pure-Rust implementation of [`gimage_core::ImageEngine`].
 ///
 /// The struct holds only immutable configuration, so it is `Send + Sync` and

@@ -1,6 +1,7 @@
 use super::*;
 use crate::core::FolderSession;
 use gimage_catalog::{Catalog, ScannedFile};
+use slint::private_unstable_api::re_exports::{WindowInner, WindowKind};
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
 
 #[derive(Clone, Copy)]
@@ -106,8 +107,18 @@ impl BoxInput {
     ) -> bool {
         use slint::winit_030::winit::event::{ElementState, MouseButton};
         let app = window.global::<App>();
-        let menu_open = app.get_toolbar_menu_open() || app.get_toolbox_open();
-        if menu_open && self.start.take().is_some() {
+        // Native box selection runs before Slint dispatches clicks. Let popups
+        // and dialogs handle both halves of a click over the grid.
+        let overlay_open = app.get_toolbox_open()
+            || app.get_card_size_open()
+            || app.get_confirm_open()
+            || app.get_export_open()
+            || !app.get_file_rename().is_empty()
+            || WindowInner::from_pub(window.window())
+                .active_popups()
+                .iter()
+                .any(|popup| !matches!(popup.window_kind, WindowKind::ToolTip));
+        if overlay_open && self.start.take().is_some() {
             app.set_box_visible(false);
         }
         match event {
@@ -149,7 +160,7 @@ impl BoxInput {
                 button: MouseButton::Left,
                 ..
             } => {
-                if !menu_open
+                if !overlay_open
                     && let Some(grid) = GridGeometry::from_app(&app)
                     && grid.contains(self.cursor)
                     && !grid.card_at(self.cursor)
@@ -662,7 +673,90 @@ impl UiState {
 
 #[cfg(test)]
 mod tests {
-    use super::GridGeometry;
+    use super::{BoxInput, GridGeometry};
+    use crate::{App, GridRow, ImageCell, MainWindow};
+    use i_slint_backend_testing::ElementHandle;
+    use slint::platform::{PointerEventButton, WindowEvent as UiEvent};
+    use slint::winit_030::winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
+    use slint::{ComponentHandle, LogicalPosition, ModelRc, PhysicalSize, VecModel};
+
+    #[test]
+    fn overlays_over_grid_gaps_receive_the_whole_click() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = MainWindow::new().unwrap();
+        window.window().set_size(PhysicalSize::new(1360, 860));
+        window.show().unwrap();
+        let app = window.global::<App>();
+        app.set_folder_path("D:\\Media".into());
+        app.set_grid_rows(ModelRc::new(VecModel::from(vec![GridRow {
+            cells: ModelRc::new(VecModel::from(vec![ImageCell {
+                id: 42, name: "source.png".into(), ..Default::default()
+            }])),
+        }])));
+        app.set_loaded_images(1);
+        let queue = Default::default();
+        let press = |state| WindowEvent::MouseInput {
+            state, button: MouseButton::Left, device_id: DeviceId::dummy(),
+        };
+        let mut box_input = BoxInput::default();
+        let place_grid_gap = |at: LogicalPosition| {
+            app.set_file_grid_x(at.x - 104.0);
+            app.set_file_grid_y(at.y - 10.0);
+            app.set_file_grid_width(320.0);
+            app.set_file_grid_height(250.0);
+            app.set_file_grid_scroll(0.0);
+            app.set_file_card_width(100.0);
+            app.set_file_row_height(100.0);
+        };
+        let mut click = |at| {
+            window.window().dispatch_event(UiEvent::PointerMoved { position: at });
+            place_grid_gap(at);
+            box_input.cursor = (at.x, at.y);
+            assert!(!box_input.handle(&window, 1.0, &press(ElementState::Pressed), &queue));
+            window.window().dispatch_event(UiEvent::PointerPressed { position: at, button: PointerEventButton::Left });
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
+            assert!(!box_input.handle(&window, 1.0, &press(ElementState::Released), &queue));
+            window.window().dispatch_event(UiEvent::PointerReleased { position: at, button: PointerEventButton::Left });
+        };
+        let center = |item: ElementHandle| {
+            let at = item.absolute_position();
+            let size = item.size();
+            LogicalPosition::new(at.x + size.width / 2.0, at.y + size.height / 2.0)
+        };
+        let button = |name| ElementHandle::find_by_accessible_label(&window, name).next().unwrap();
+
+        let card = center(button("source.png"));
+        window.window().dispatch_event(UiEvent::PointerMoved { position: card });
+        window.window().dispatch_event(UiEvent::PointerPressed { position: card, button: PointerEventButton::Right });
+        window.window().dispatch_event(UiEvent::PointerReleased { position: card, button: PointerEventButton::Right });
+        let chosen = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let capture = chosen.clone();
+        app.on_file_action(move |id, action| *capture.borrow_mut() = Some((id, action)));
+        let rename = button("重命名");
+        // The accessible row reports coordinates within the popup, which
+        // opens at the card pointer in this fixture.
+        let row = rename.absolute_position();
+        let at = LogicalPosition::new(card.x + row.x + 16.0, card.y + row.y + rename.size().height / 2.0);
+        click(at);
+        assert_eq!(*chosen.borrow(), Some((42, "rename".into())), "menu press at {at:?}");
+
+        let weak = window.as_weak();
+        app.on_confirm_canceled(move || weak.unwrap().global::<App>().set_confirm_open(false));
+        app.set_confirm_open(true);
+        click(center(button("取消")));
+        assert!(!app.get_confirm_open());
+
+        app.set_card_size_x(650.0);
+        app.set_card_size_y(50.0);
+        app.set_card_size_open(true);
+        let slider = ElementHandle::find_by_element_id(&window, "CardSizePanel::slider").next().unwrap();
+        let center = center(slider.clone());
+        let x = slider.absolute_position().x;
+        click(LogicalPosition::new(x + slider.size().width * 0.75, center.y));
+        assert_eq!(app.get_card_size_level(), 6);
+        click(LogicalPosition::new(x + slider.size().width * 0.25, center.y));
+        assert_eq!(app.get_card_size_level(), 2);
+    }
 
     #[test]
     fn box_hit_testing_handles_scroll_partial_rows_and_gaps() {

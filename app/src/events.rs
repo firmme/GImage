@@ -91,7 +91,7 @@ pub enum AppEvent {
     },
     CopyImage(Result<RgbaImage, String>),
     EditSaved { id: i64, result: Result<(), String> },
-    ExifReady { id: i64, text: String },
+    AssetDetailsReady { revision: u64, details: crate::util::AssetDetails },
     ScanProgress {
         generation: u64,
         scanned: u64,

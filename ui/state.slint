@@ -103,12 +103,20 @@ export struct DirectoryType {
     name: string,
     count: string,
     size: string,
-    wedge: string,
     tint: color,
 }
 
 export struct FormatOption {
     label: string,
+}
+
+export struct DirectorySlice {
+    label: string,
+    detail: string,
+    tint: color,
+    wedge: string,
+    start-angle: float,
+    end-angle: float,
 }
 
 export global App {
@@ -123,7 +131,7 @@ export global App {
     in-out property <bool> toolbox-panel-hovered: false;
     in-out property <length> toolbox-x: 0px;
     in-out property <length> toolbox-y: 0px;
-    in-out property <int> preview-pointer-motion: 0;
+    in-out property <int> preview-activity: 0;
     in-out property <[ImageCell]> preview-items: [];
     in-out property <float> dpi-scale: 1;
     in-out property <length> window-width: 1360px;
@@ -160,6 +168,7 @@ export global App {
     in-out property <length> card-size-y: 0px;
     in-out property <DirectoryStats> directory-stats;
     in-out property <[DirectoryType]> directory-types: [];
+    in-out property <[DirectorySlice]> directory-slices: [];
     in-out property <bool> favorites-only: false;
     in-out property <int> columns: 4;
     in-out property <[GridRow]> grid-rows: [];
@@ -247,6 +256,10 @@ export global App {
     in-out property <string> sel-dims: "";
     in-out property <string> sel-size: "";
     in-out property <string> sel-modified: "";
+    in-out property <string> sel-created: "";
+    in-out property <string> sel-accessed: "";
+    in-out property <string> sel-dpi: "";
+    in-out property <string> sel-depth: "";
     in-out property <string> sel-status: "";
     in-out property <bool> sel-favorite: false;
     in-out property <bool> sel-missing: false;
@@ -278,7 +291,6 @@ export global App {
     in-out property <int> preview-total: 0;
     in-out property <bool> exif-open: false;
     in-out property <string> exif-text: "";
-    callback exif-requested();
     callback preview-detail-changed(bool);
 
     // ---- editor -----------------------------------------------------------
