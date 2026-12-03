@@ -629,8 +629,7 @@ impl UiState {
         };
         self.browser.folder_covers.clear();
         self.browser.child_folder_model.set_vec(Vec::new());
-        self.browser.folder_metadata_revision = self.browser.folder_metadata_revision.wrapping_add(1);
-        self.browser.descendant_source = false;
+        self.cancel_folder_metadata();
         self.browser.query_pending = false;
         self.browser.visible_folders = 0..0;
         let app = self.ui.global::<App>();

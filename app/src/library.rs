@@ -279,7 +279,7 @@ impl UiState {
         self.library.expanded.insert(path.clone());
         self.rebuild_library();
         if self.page == 0 {
-            self.open_folder(path);
+            self.open_folder_at(path, true);
         }
     }
 
@@ -370,7 +370,8 @@ impl UiState {
                 if self.core.current_session().is_none_or(|session| {
                     session.temporary_catalog.is_some() || session.path != path
                 }) {
-                    self.open_folder(path);
+                    let is_root = self.core.settings.read().library_roots.contains(&path);
+                    self.open_folder_at(path, is_root);
                 } else {
                     if self.page == 1 {
                         self.set_page(0);
@@ -960,7 +961,7 @@ impl UiState {
                     }
                     self.transfer_to(paths, session.path, false);
                 } else if paths.len() == 1 && paths[0].is_dir() {
-                    self.open_folder(paths[0].clone());
+                    self.open_folder_at(paths[0].clone(), true);
                 } else {
                     self.toast("请先打开一个接收文件的目录。".into(), true);
                 }
@@ -1119,7 +1120,7 @@ mod tests {
         assert_eq!(paths, [root.to_owned(), leaf.clone()]);
         assert!(rows[0].has_children && rows[0].expanded);
         assert!(!rows[1].has_children && !rows[1].expanded);
-        let info = crate::util::child_folder_info(leaf, &Settings::default(), false);
+        let info = crate::util::child_folder_info(leaf, &Settings::default(), false, &Default::default());
         assert_eq!(info.media, 1);
         assert_eq!(info.covers.len(), 1);
     }
@@ -1135,12 +1136,12 @@ mod tests {
         settings
             .folder_cover_paths
             .insert(root.to_owned(), root.join("e.png"));
-        let info = crate::util::child_folder_info(root.to_owned(), &settings, false);
+        let info = crate::util::child_folder_info(root.to_owned(), &settings, false, &Default::default());
         assert_eq!(info.media, 4);
         assert_eq!(info.covers[0].path, root.join("e.png"));
         assert_eq!(info.covers.len(), 1);
         settings.folder_cover_paths.clear();
-        let restored = crate::util::child_folder_info(root.to_owned(), &settings, true);
+        let restored = crate::util::child_folder_info(root.to_owned(), &settings, true, &Default::default());
         assert_eq!(restored.media, 5);
         assert_eq!(restored.covers.len(), 4);
         assert_eq!(restored.covers[0].path, root.join("a.png"));

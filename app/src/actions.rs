@@ -29,7 +29,7 @@ fn open_catalog(core: &AppCore) -> parking_lot::MutexGuard<'_, gimage_catalog::C
 
 /// Start a new scan generation. Cancels any in-flight scan and clears the UI
 /// state through the caller (the caller owns the UI thread).
-pub fn begin_scan(core: &Arc<AppCore>, path: PathBuf, sort: SortSpec, mut filter: ImageFilter, show_hidden_assets: bool) -> u64 {
+pub fn begin_scan(core: &Arc<AppCore>, path: PathBuf, sort: SortSpec, mut filter: ImageFilter, show_hidden_assets: bool, record_recent: bool) -> u64 {
     filter.max_directory_depth = Some(core.settings_snapshot().effective_scan_depth());
     let generation = core.next_generation();
     if let Some(token) = core.scan_cancel.lock().take() {
@@ -46,7 +46,7 @@ pub fn begin_scan(core: &Arc<AppCore>, path: PathBuf, sort: SortSpec, mut filter
         total: 0,
         temporary_catalog: None,
     }));
-    spawn_scan(core.clone(), path, generation, cancel, sort, filter, show_hidden_assets);
+    spawn_scan(core.clone(), path, generation, cancel, sort, filter, show_hidden_assets, record_recent);
     generation
 }
 
@@ -58,6 +58,7 @@ fn spawn_scan(
     sort: SortSpec,
     filter: ImageFilter,
     show_hidden_assets: bool,
+    record_recent: bool,
 ) {
     let receiver = Arc::clone(&core);
     let started = std::thread::Builder::new()
@@ -93,7 +94,12 @@ fn spawn_scan(
             let folder_id = {
                 let catalog = open_catalog(&core);
                 match catalog.upsert_folder(&path) {
-                    Ok(id) => id,
+                    Ok(id) => {
+                        if record_recent && let Err(error) = catalog.touch_folder_open(id) {
+                            tracing::warn!(%error, "could not record recently opened folder");
+                        }
+                        id
+                    }
                     Err(error) => {
                         core.emit(AppEvent::ScanFinished {
                             generation,
@@ -103,6 +109,10 @@ fn spawn_scan(
                     }
                 }
             };
+            core.emit(AppEvent::DirectoryStats {
+                generation,
+                stats: crate::util::directory_stats(&path),
+            });
             {
                 let mut session = core.session.lock();
                 if let Some(session) = session.as_mut()
@@ -173,8 +183,7 @@ fn spawn_scan(
             crate::util::sort_directories(&mut children, folder_sort);
             let has_direct_media = output.files.iter().any(|file| file.path.parent() == Some(path.as_path())
                 && (show_hidden_assets || !settings.hidden_assets.contains(&file.path)));
-            let subtree_available = !children.is_empty() && !has_direct_media && scan_depth > 0;
-            let descendants = subtree_available && filter.query.trim().is_empty();
+            let descendants = !children.is_empty() && !has_direct_media;
             let mut filter = filter;
             filter.excluded_paths = if show_hidden_assets { Vec::new() } else {
                 settings.hidden_assets.iter().filter(|asset| asset.starts_with(&path)).cloned().collect()
@@ -195,10 +204,8 @@ fn spawn_scan(
                 path,
             }).collect();
             if !core.is_current(generation) { return; }
-            core.emit(AppEvent::DirectoryContents { generation, children, descendants, subtree_available, sort: folder_sort });
-            let page = if descendants && filter.directory_prefix.is_none() {
-                Ok(gimage_catalog::QueryPage { items: Vec::new(), total: 0 })
-            } else {
+            core.emit(AppEvent::DirectoryContents { generation, children, descendants, sort: folder_sort });
+            let page = {
                 let catalog = open_catalog(&core);
                 catalog.images_page(folder_id, &sort, &filter, 0, PAGE_SIZE)
             };
@@ -294,7 +301,7 @@ pub fn publish_library(core: &AppCore) {
     let hidden = core.settings_snapshot().hidden_recent_folders;
     let (folders, stats) = {
         let catalog = open_catalog(core);
-        let records = catalog.list_folders().unwrap_or_default();
+        let records = catalog.recent_folders().unwrap_or_default();
         let mut folders = Vec::new();
         for record in records.iter().filter(|record| !hidden.contains(&record.path) && record.path.is_dir()).take(5) {
             let count = catalog

@@ -166,7 +166,7 @@ component CardView inherits Rectangle {
         width: 22px;
         height: 22px;
         border-radius: self.width / 2;
-        background: star-ta.has-hover ? #161616dc : #161616b8;
+        background: star-ta.has-hover ? #161616b8 : transparent;
         visible: root.cell.favorite || card-ta.has-hover || star-ta.has-hover || checkbox.has-hover;
         accessible-role: button;
         accessible-label: root.cell.favorite ? "取消收藏" : "收藏文件";
@@ -213,8 +213,77 @@ component CardView inherits Rectangle {
         checkbox := TouchArea {
             mouse-cursor: pointer;
             clicked => { root.clicked(3); }
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
+                    root.open-file-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                }
+            }
         }
         Tooltip { text: @markdown("加入或移出转换选择"); }
+    }
+}
+
+component DirectoryInspector inherits ScrollView {
+    horizontal-scrollbar-policy: always-off;
+    vertical-scrollbar-policy: as-needed;
+    VerticalLayout {
+        width: root.visible-width;
+        padding: 16px;
+        spacing: 10px;
+        alignment: start;
+        SectionTitle { text: "目录信息"; }
+        Text {
+            text: App.folder-name;
+            color: Theme.text;
+            font-size: 15px;
+            font-weight: 600;
+            wrap: word-wrap;
+            max-lines: 2;
+        }
+        if App.directory-stats.ready: VerticalLayout {
+            spacing: 8px;
+            MetaRow { label: "直属子目录"; value: App.directory-stats.directories; }
+            MetaRow { label: "直属文件"; value: App.directory-stats.files; }
+            MetaRow { label: "文件总大小"; value: App.directory-stats.size; }
+        }
+        if !App.directory-stats.ready || App.directory-stats.message != "": Text {
+            text: App.directory-stats.message != "" ? App.directory-stats.message : "正在读取目录信息…";
+            color: Theme.text-muted;
+            wrap: word-wrap;
+        }
+        if App.directory-types.length > 0: VerticalLayout {
+            spacing: 8px;
+            Divider {}
+            SectionTitle { text: "文件类型 · 按数量"; }
+            Rectangle {
+                height: 124px;
+                for kind in App.directory-types: Path {
+                    width: 124px;
+                    height: parent.height;
+                    x: (parent.width - self.width) / 2;
+                    viewbox-width: 100;
+                    viewbox-height: 100;
+                    fill: kind.tint;
+                    commands: kind.wedge;
+                }
+            }
+            for kind in App.directory-types: HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Rectangle {
+                    width: 10px;
+                    Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        width: 9px;
+                        height: 9px;
+                        border-radius: 3px;
+                        background: kind.tint;
+                    }
+                }
+                Text { text: kind.name; color: Theme.text; overflow: elide; horizontal-stretch: 1; }
+                Text { text: kind.count + " 个 · " + kind.size; color: Theme.text-muted; font-size: 12px; }
+            }
+        }
     }
 }
 
@@ -223,7 +292,9 @@ component Inspector inherits Rectangle {
     border-width: 1px;
     border-color: Theme.border;
 
-    if App.selected-id < 0: VerticalLayout {
+    if App.page == 0 && App.selected-id < 0 && App.folder-path != "": DirectoryInspector {}
+
+    if App.selected-id < 0 && (App.page != 0 || App.folder-path == ""): VerticalLayout {
         padding: 20px;
         alignment: center;
         EmptyHint {
@@ -254,7 +325,7 @@ component Inspector inherits Rectangle {
                 width: 22px;
                 height: 22px;
                 border-radius: 11px;
-                background: #00000066;
+                background: inspector-star.has-hover ? #00000066 : transparent;
                 Icon {
                     name: "star";
                     size: 13px;
@@ -262,6 +333,10 @@ component Inspector inherits Rectangle {
                     fill: Theme.favorite;
                     x: (parent.width - self.width) / 2;
                     y: (parent.height - self.height) / 2;
+                }
+                inspector-star := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { App.star-clicked(App.selected-id); }
                 }
             }
         }
@@ -422,7 +497,6 @@ component FolderCard inherits Rectangle {
             pointer-event(event) => {
                 if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
                     keys.focus();
-                    App.select-child-folder(root.folder.path);
                     folder-menu.show-at-pointer(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                 }
             }
@@ -461,7 +535,7 @@ component GridRowView inherits Rectangle {
 
 component FolderPane inherits Rectangle {
     property <int> columns: max(1, App.columns);
-    property <length> card-width: max(1px, (folders.visible-width - 8px * (root.columns - 1)) / root.columns);
+    property <length> card-width: max(1px, min(App.card-size, folders.visible-width));
     property <length> row-height: card-width * 0.74 + 36px;
     property <int> rows: ceil(App.child-folders.length / root.columns);
     height: min(rows * row-height, min(row-height * 2, max(App.window-height / 3, row-height)));
@@ -528,7 +602,7 @@ export component BrowserPage inherits Rectangle {
 
     // Column count is derived from the available grid width and reported to
     // Rust, which re-chunks the row model.
-    property <int> cols: max(1, floor((grid-host.width - 24px + 8px) / (176px + 8px)));
+    property <int> cols: clamp(floor((grid-host.width - 40px + 8px) / (App.card-size + 8px)), 1, 12);
     changed cols => {
         if (App.columns != cols) {
             App.columns = cols;
@@ -563,12 +637,20 @@ export component BrowserPage inherits Rectangle {
 
                     if App.child-folders.length > 0 && App.file-grid-prefix == 0: FolderPane {}
                     if App.show-descendants && App.child-folders.length > 0: Divider {}
-                    if App.show-descendants: SectionTitle {
-                        height: 30px; text: "子素材";
+                    if App.show-descendants: HorizontalLayout {
+                        height: 30px;
+                        SectionTitle { text: "子素材"; }
+                        Rectangle { horizontal-stretch: 1; }
+                        if App.child-folder-scope != "": AppButton {
+                            compact: true;
+                            ghost: true;
+                            text: "显示全部";
+                            clicked => { App.select-child-folder(""); }
+                        }
                     }
                     if App.show-descendants && App.grid-rows.length == 0 && !App.scanning: Text {
                         height: 30px;
-                        text: App.child-folder-scope == "" ? "选择上方的文件夹查看子素材" : "设置的深度内没有素材";
+                        text: "当前深度和筛选条件下没有子素材";
                         color: Theme.text-muted;
                         vertical-alignment: center;
                     }
@@ -630,7 +712,7 @@ export component BrowserPage inherits Rectangle {
                         height: parent.height;
                         vertical-scrollbar-policy: always-off;
                         horizontal-scrollbar-policy: always-off;
-                        property <length> card-width: max(1px, (self.visible-width - 8px * (App.columns - 1)) / max(App.columns, 1));
+                        property <length> card-width: max(1px, min(App.card-size, self.visible-width));
                         property <length> row-height: self.card-width * 0.74 + 36px;
                         property <length> origin-x: self.absolute-position.x;
                         property <length> origin-y: self.absolute-position.y;

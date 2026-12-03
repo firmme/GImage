@@ -25,6 +25,11 @@ component TreeEntry inherits Rectangle {
     accessible-label: item.shortcut ? "已置顶 " + item.name : item.name;
     accessible-action-default => { if (item.available) { root.activate(); } }
 
+    function open-menu(x: length, y: length) {
+        root.focus-node();
+        folder-menu.show-at-pointer(x, y);
+    }
+
     if root.starts-tree: Rectangle {
         height: 1px;
         width: parent.width;
@@ -44,8 +49,7 @@ component TreeEntry inherits Rectangle {
         mouse-cursor: pointer;
         pointer-event(event) => {
             if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
-                root.focus-node();
-                folder-menu.show-at-pointer(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                root.open-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
             }
         }
         clicked => { if (root.item.available) { root.activate(); } }
@@ -63,6 +67,11 @@ component TreeEntry inherits Rectangle {
         width: 18px;
         enabled: (root.item.available || root.item.shortcut) && !root.editing;
         clicked => { root.focus-node(); App.tree-action(root.item.path, "toggle"); }
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
+                root.open-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
     }
     Icon {
         name: root.item.shortcut ? "pin" : "folder";
@@ -89,8 +98,7 @@ component TreeEntry inherits Rectangle {
         mouse-cursor: pointer;
         pointer-event(event) => {
             if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
-                root.focus-node();
-                folder-menu.show-at-pointer(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                root.open-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
             }
         }
         clicked => { if (root.item.available) { root.activate(); } }

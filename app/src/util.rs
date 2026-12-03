@@ -1,7 +1,6 @@
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
-use gimage_core::{ImageFormat, ImageMeta, RgbaImage, SortDirection, SortKey, SortSpec};
+use gimage_core::{ImageMeta, RgbaImage, SortDirection, SortKey, SortSpec};
 
 /// Convert straight-alpha RGBA into a Slint image.
 pub fn to_slint_image(image: &RgbaImage) -> slint::Image {
@@ -252,33 +251,36 @@ pub fn sort_directories(paths: &mut [PathBuf], sort: gimage_core::FolderSort) {
 
 pub fn child_folder_info(
     path: PathBuf, settings: &gimage_core::Settings, show_hidden_assets: bool,
+    cancel: &gimage_core::CancellationToken,
 ) -> crate::events::ChildFolderInfo {
     const MAX_COVERS: usize = 4;
     let mut media = 0i32;
     let preferred = settings.folder_cover_paths.get(&path);
     let mut covers: Vec<((bool, String), gimage_catalog::ScannedFile)> = Vec::new();
-    for entry in visible_entries(&path, settings.include_hidden) {
-        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
-            continue;
+    let canonical = path.canonicalize().ok();
+    let options = gimage_catalog::ScanOptions {
+        include_hidden: settings.include_hidden,
+        max_depth: usize::from(settings.effective_scan_depth().max(1)),
+        ..Default::default()
+    };
+    let scan = gimage_catalog::scan_folder(&path, &options, cancel, |_| {});
+    for mut file in scan.into_iter().flat_map(|output| output.files) {
+        // Preserve the card's path spelling, including on Windows UNC paths.
+        if let Some(canonical) = &canonical
+            && let Ok(relative) = file.path.strip_prefix(canonical)
+        {
+            file.path = path.join(relative);
         }
-        let source = entry.path();
-        if !show_hidden_assets && settings.hidden_assets.contains(&source) { continue; }
-        let Some(format) = ImageFormat::from_media_path(&source) else { continue };
+        let source = &file.path;
+        if !show_hidden_assets && settings.hidden_assets.contains(source) { continue; }
         media = media.saturating_add(1);
-        let name = (preferred != Some(&source), entry.file_name().to_string_lossy().to_lowercase());
+        let name = (preferred != Some(source), file_name_of(source).to_lowercase());
         let compare = |other: &((bool, String), gimage_catalog::ScannedFile)| {
-            (&other.0, &other.1.path).cmp(&(&name, &source))
+            (&other.0, &other.1.path).cmp(&(&name, source))
         };
         let index = covers.binary_search_by(compare).unwrap_or_else(|index| index);
         if index >= MAX_COVERS { continue; }
-        let Ok((size_bytes, modified)) = file_version(&source) else { continue };
-        let modified_ns = match modified.duration_since(UNIX_EPOCH) {
-            Ok(duration) => duration.as_nanos().min(i64::MAX as u128) as i64,
-            Err(error) => -(error.duration().as_nanos().min(i64::MAX as u128) as i64),
-        };
-        covers.insert(index, (name, gimage_catalog::ScannedFile {
-            path: source, format, size_bytes, modified_ns,
-        }));
+        covers.insert(index, (name, file));
         covers.truncate(MAX_COVERS);
     }
     if covers.first().is_some_and(|(_, file)| preferred == Some(&file.path)) {
@@ -291,4 +293,43 @@ pub fn child_folder_info(
         media,
         covers: covers.into_iter().map(|(_, file)| file).collect(),
     }
+}
+
+pub fn directory_stats(path: &Path) -> Result<crate::events::DirectoryStats, String> {
+    let mut result = crate::events::DirectoryStats::default();
+    let mut types = std::collections::BTreeMap::<String, (u64, u64)>::new();
+    let entries = std::fs::read_dir(path).map_err(|error| format!("无法读取目录信息：{error}"))?;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            result.partial = true;
+            continue;
+        };
+        let Ok(kind) = entry.file_type() else {
+            result.partial = true;
+            continue;
+        };
+        if kind.is_dir() {
+            result.directories += 1;
+        } else if kind.is_file() {
+            let extension = entry.path().extension()
+                .map(|ext| ext.to_string_lossy().to_lowercase())
+                .filter(|ext| !ext.is_empty())
+                .unwrap_or_else(|| "无扩展名".into());
+            let bytes = match entry.metadata() {
+                Ok(metadata) => metadata.len(),
+                Err(_) => {
+                    result.partial = true;
+                    0
+                }
+            };
+            result.files += 1;
+            result.bytes = result.bytes.saturating_add(bytes);
+            let (count, size) = types.entry(extension).or_default();
+            *count += 1;
+            *size = size.saturating_add(bytes);
+        }
+    }
+    result.types = types.into_iter().map(|(name, (count, bytes))| (name, count, bytes)).collect();
+    result.types.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(result)
 }

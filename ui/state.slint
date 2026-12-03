@@ -91,6 +91,22 @@ export struct ChildFolder {
     covers: [image],
 }
 
+export struct DirectoryStats {
+    ready: bool,
+    directories: string,
+    files: string,
+    size: string,
+    message: string,
+}
+
+export struct DirectoryType {
+    name: string,
+    count: string,
+    size: string,
+    wedge: string,
+    tint: color,
+}
+
 export struct FormatOption {
     label: string,
 }
@@ -136,6 +152,14 @@ export global App {
     in-out property <string> search-text: "";
     in-out property <int> sort-index: 0;
     in-out property <bool> sort-descending: false;
+    in-out property <int> card-size-level: 4;
+    out property <length> card-size: (108 + clamp(card-size-level, 0, 8) * 17) * 1px;
+    in-out property <bool> card-size-open: false;
+    in-out property <bool> card-size-hovered: false;
+    in-out property <length> card-size-x: 0px;
+    in-out property <length> card-size-y: 0px;
+    in-out property <DirectoryStats> directory-stats;
+    in-out property <[DirectoryType]> directory-types: [];
     in-out property <bool> favorites-only: false;
     in-out property <int> columns: 4;
     in-out property <[GridRow]> grid-rows: [];

@@ -90,9 +90,9 @@ pub(super) struct BrowserState {
     pub(super) rows: Rc<VecModel<GridRow>>,
     pub(super) folder_covers: Vec<FolderCovers>,
     pub(super) child_folder_model: Rc<VecModel<ChildFolder>>,
-    pub(super) folder_metadata_revision: u64,
+    folder_metadata_revision: u64,
     pub(super) folder_order_revision: u64,
-    pub(super) folder_metadata_busy: bool,
+    folder_metadata_cancel: Option<gimage_core::CancellationToken>,
     pub(super) visible_folders: Range<usize>,
     pub(super) format_model: Rc<VecModel<FormatChip>>,
     formats: Vec<ImageFormat>,
@@ -113,7 +113,6 @@ pub(super) struct BrowserState {
     pub(super) preview_items: Rc<VecModel<ImageCell>>,
     pub(super) pending_reload: Option<Instant>,
     pub(super) query_pending: bool,
-    pub(super) descendant_source: bool,
     pub(super) pending_columns: Option<Instant>,
 }
 
@@ -125,7 +124,7 @@ impl BrowserState {
             child_folder_model: Rc::new(VecModel::default()),
             folder_metadata_revision: 0,
             folder_order_revision: 0,
-            folder_metadata_busy: false,
+            folder_metadata_cancel: None,
             visible_folders: 0..0,
             format_model: Rc::new(VecModel::from(Vec::<FormatChip>::new())),
             formats: Vec::new(),
@@ -152,13 +151,62 @@ impl BrowserState {
             preview_items: Rc::new(VecModel::default()),
             pending_reload: None,
             query_pending: false,
-            descendant_source: false,
             pending_columns: None,
         }
     }
 }
 
 impl UiState {
+    pub(super) fn show_directory_stats(
+        &self,
+        stats: Result<crate::events::DirectoryStats, String>,
+    ) {
+        let app = self.ui.global::<App>();
+        let mut rows = Vec::new();
+        let summary = match stats {
+            Ok(stats) => {
+                let mut start = 0;
+                for (index, (name, count, bytes)) in stats.types.into_iter().enumerate() {
+                    let end = start + count;
+                    let point = |offset: u64| {
+                        let angle = std::f64::consts::TAU * (offset as f64 / stats.files as f64)
+                            - std::f64::consts::FRAC_PI_2;
+                        (50.0 + 48.0 * angle.cos(), 50.0 + 48.0 * angle.sin())
+                    };
+                    let wedge = if count == stats.files {
+                        "M 50 2 A 48 48 0 1 1 50 98 A 48 48 0 1 1 50 2 Z".into()
+                    } else {
+                        let (x1, y1) = point(start);
+                        let (x2, y2) = point(end);
+                        let large = i32::from(count > stats.files / 2);
+                        format!("M 50 50 L {x1} {y1} A 48 48 0 {large} 1 {x2} {y2} Z")
+                    };
+                    start = end;
+                    rows.push(crate::DirectoryType {
+                        name: name.into(),
+                        count: count.to_string().into(),
+                        size: size_text(bytes).into(),
+                        wedge: wedge.into(),
+                        tint: slint::Color::from_hsva(
+                            (212.0 + index as f32 * 137.508) % 360.0,
+                            0.54, 0.91, 1.0,
+                        ),
+                    });
+                }
+                crate::DirectoryStats {
+                    ready: true,
+                    directories: stats.directories.to_string().into(),
+                    files: stats.files.to_string().into(),
+                    size: size_text(stats.bytes).into(),
+                    message: if stats.partial { "部分项目无法读取".into() } else { Default::default() },
+                }
+            }
+            Err(message) => crate::DirectoryStats { message: message.into(), ..Default::default() },
+        };
+        app.set_directory_stats(summary);
+        app.set_directory_types(ModelRc::new(VecModel::from(rows)));
+    }
+
     fn cell_for(&self, entry: &Entry) -> ImageCell {
         ImageCell {
             id: entry.meta.id as i32,
@@ -263,7 +311,7 @@ impl UiState {
     }
 
     fn request_folder_metadata(&mut self, visible: Range<usize>) {
-        if self.browser.folder_metadata_busy {
+        if self.browser.folder_metadata_cancel.is_some() {
             return;
         }
         let paths: Vec<_> = self.browser.folder_covers[visible]
@@ -274,7 +322,8 @@ impl UiState {
         if paths.is_empty() {
             return;
         }
-        self.browser.folder_metadata_busy = true;
+        let cancel = gimage_core::CancellationToken::new();
+        self.browser.folder_metadata_cancel = Some(cancel.clone());
         let core = Arc::clone(&self.core);
         let show_hidden = self.ui.global::<App>().get_show_hidden_assets();
         let revision = self.browser.folder_metadata_revision;
@@ -284,40 +333,44 @@ impl UiState {
                 let settings = core.settings_snapshot();
                 let folders = paths
                     .into_iter()
-                    .map(|path| child_folder_info(path, &settings, show_hidden))
+                    .take_while(|_| !cancel.is_cancelled())
+                    .map(|path| child_folder_info(path, &settings, show_hidden, &cancel))
                     .collect();
-                core.emit(AppEvent::FolderMetadataReady { revision, folders });
+                if !cancel.is_cancelled() {
+                    core.emit(AppEvent::FolderMetadataReady { revision, folders });
+                }
             });
         if let Err(error) = started {
-            self.browser.folder_metadata_busy = false;
+            self.browser.folder_metadata_cancel = None;
             self.toast(format!("无法读取文件夹封面：{error}"), true);
         }
     }
 
     pub(super) fn finish_folder_metadata(&mut self, revision: u64, folders: Vec<ChildFolderInfo>) {
-        self.browser.folder_metadata_busy = false;
-        if revision == self.browser.folder_metadata_revision {
-            for child in folders {
-                let Some(index) = self
-                    .browser
-                    .folder_covers
-                    .iter()
-                    .position(|folder| folder.source_path == child.path)
-                else {
-                    continue;
-                };
-                let previous = &mut self.browser.folder_covers[index];
-                if previous.sources != child.covers {
-                    *previous = FolderCovers::new(child.path, child.media, child.covers);
-                } else {
-                    previous.media = child.media;
-                    previous.metadata_ready = true;
-                }
-                if let Some(mut row) = self.browser.child_folder_model.row_data(index) {
-                    row.media = previous.media;
-                    row.covers = ModelRc::new(previous.images.clone());
-                    self.browser.child_folder_model.set_row_data(index, row);
-                }
+        if revision != self.browser.folder_metadata_revision {
+            return;
+        }
+        self.browser.folder_metadata_cancel = None;
+        for child in folders {
+            let Some(index) = self
+                .browser
+                .folder_covers
+                .iter()
+                .position(|folder| folder.source_path == child.path)
+            else {
+                continue;
+            };
+            let previous = &mut self.browser.folder_covers[index];
+            if previous.sources != child.covers {
+                *previous = FolderCovers::new(child.path, child.media, child.covers);
+            } else {
+                previous.media = child.media;
+                previous.metadata_ready = true;
+            }
+            if let Some(mut row) = self.browser.child_folder_model.row_data(index) {
+                row.media = previous.media;
+                row.covers = ModelRc::new(previous.images.clone());
+                self.browser.child_folder_model.set_row_data(index, row);
             }
         }
         self.request_folder_covers();
@@ -385,15 +438,21 @@ impl UiState {
     }
 
     pub(super) fn refresh_after_changes(&mut self, changes: FolderChanges) {
-        self.browser.folder_metadata_revision =
-            self.browser.folder_metadata_revision.wrapping_add(1);
+        self.cancel_folder_metadata();
         for folder in &mut self.browser.folder_covers {
-            if changes.affects(&folder.source_path) {
+            if changes.affects_subtree(&folder.source_path) {
                 folder.metadata_ready = false;
             }
         }
         self.invalidate_library_tree(changes);
         self.reload_view();
+    }
+
+    pub(super) fn cancel_folder_metadata(&mut self) {
+        self.browser.folder_metadata_revision = self.browser.folder_metadata_revision.wrapping_add(1);
+        if let Some(cancel) = self.browser.folder_metadata_cancel.take() {
+            cancel.cancel();
+        }
     }
 
     pub(super) fn set_folder_viewport(&mut self, visible: Range<usize>) {
@@ -950,24 +1009,18 @@ impl UiState {
     }
 
     pub(super) fn select_child_folder(&mut self, display: &str) {
-        let app = self.ui.global::<App>();
-        if self.page != 0
-            || !app
-                .get_child_folders()
-                .iter()
-                .any(|folder| folder.path == display)
-        {
+        if self.page != 0 {
             return;
         }
-        let Some(path) = self
+        let path = self
             .browser
             .folder_covers
             .iter()
             .find(|folder| folder.path == display)
-            .map(|folder| folder.source_path.clone())
-        else {
+            .map(|folder| folder.source_path.clone());
+        if !display.is_empty() && path.is_none() {
             return;
-        };
+        }
         self.set_marked(HashSet::new());
         self.browser.selection_anchor = None;
         self.clear_selection();
@@ -975,7 +1028,7 @@ impl UiState {
         app.set_selected_child_folder(display.into());
         let refresh = app.get_show_descendants() && app.get_child_folder_scope() != display;
         app.set_child_folder_scope(display.into());
-        self.browser.filter.directory_prefix = Some(path);
+        self.browser.filter.directory_prefix = path;
         if !refresh {
             return;
         }
@@ -1003,6 +1056,7 @@ impl UiState {
                 self.browser.sort.clone(),
                 self.browser.filter.clone(),
                 self.ui.global::<App>().get_show_hidden_assets(),
+                false,
             );
             self.clear_browser_results();
             if let Some(app) = self.app() {
@@ -1025,9 +1079,7 @@ impl UiState {
         self.browser.pending_reload = None;
         let generation = self.core.next_generation();
         let temporary = session.temporary_catalog.is_some();
-        let descendants = !temporary
-            && self.browser.descendant_source
-            && self.browser.filter.query.trim().is_empty();
+        let descendants = !temporary && app.get_show_descendants();
         let mut filter = self.browser.filter.clone();
         filter
             .excluded_paths
@@ -1045,7 +1097,6 @@ impl UiState {
         session.generation = generation;
         session.sort = self.browser.sort.clone();
         session.filter = filter;
-        let empty = descendants && session.filter.directory_prefix.is_none();
         self.core.set_session(Some(session));
         if let Some(watch) = self.core.folder_watch.lock().as_mut() {
             watch.rebind_generation(generation);
@@ -1056,16 +1107,7 @@ impl UiState {
         self.browser.requested.clear();
         app.set_loading_more(false);
         app.set_can_load_more(false);
-        if empty {
-            self.handle_event(AppEvent::PageReady {
-                generation,
-                offset: 0,
-                total: 0,
-                items: Vec::new(),
-            });
-        } else {
-            actions::load_page(&self.core, generation, 0);
-        }
+        actions::load_page(&self.core, generation, 0);
     }
 
     pub(super) fn clear_browser_results(&mut self) {
@@ -1132,7 +1174,7 @@ impl UiState {
         let app = self.ui.global::<App>();
         app.set_scan_depth_limit(i32::from(depth));
         app.set_settings_recursive(settings.recursive_scan);
-        self.reload_view();
+        self.refresh();
     }
 
     pub(super) fn set_favorites_filter(&mut self, only: bool) {

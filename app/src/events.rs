@@ -56,6 +56,15 @@ pub struct ChildFolderInfo {
     pub covers: Vec<gimage_catalog::ScannedFile>,
 }
 
+#[derive(Debug, Default)]
+pub struct DirectoryStats {
+    pub directories: u64,
+    pub files: u64,
+    pub bytes: u64,
+    pub types: Vec<(String, u64, u64)>,
+    pub partial: bool,
+}
+
 #[derive(Debug)]
 pub enum AppEvent {
     LibraryTreeReady { serial: u64, rows: Vec<crate::LibraryRow>, paths: Vec<PathBuf>, libraries: Vec<crate::LibraryRow> },
@@ -93,7 +102,8 @@ pub enum AppEvent {
         generation: u64,
         report: Result<ScanReport, String>,
     },
-    DirectoryContents { generation: u64, children: Vec<ChildFolderInfo>, descendants: bool, subtree_available: bool, sort: gimage_core::FolderSort },
+    DirectoryContents { generation: u64, children: Vec<ChildFolderInfo>, descendants: bool, sort: gimage_core::FolderSort },
+    DirectoryStats { generation: u64, stats: Result<DirectoryStats, String> },
     FolderCardOrder { revision: u64, parent: PathBuf, paths: Vec<PathBuf> },
     PageReady {
         generation: u64,

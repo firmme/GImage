@@ -14,7 +14,7 @@ use crate::CatalogError;
 use crate::scan::{ScanOutput, ScannedFile};
 
 /// Bumped whenever `SCHEMA_SQL` changes; stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const IMAGE_COLUMNS: &str = "id, canonical_path, file_name, file_size, mtime_ns, width, height, \
                              format, orientation, favorite, missing";
@@ -180,11 +180,26 @@ impl Catalog {
         Ok(())
     }
 
-    pub fn list_folders(&self) -> Result<Vec<FolderRecord>, CatalogError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, canonical_path, COALESCE(last_scan_at, 0) \
-             FROM folders ORDER BY canonical_path COLLATE NOCASE",
+    pub fn touch_folder_open(&self, folder_id: i64) -> Result<(), CatalogError> {
+        self.conn.execute(
+            "UPDATE folders SET last_opened_at = ?1 WHERE id = ?2",
+            params![now_ms(), folder_id],
         )?;
+        Ok(())
+    }
+
+    pub fn list_folders(&self) -> Result<Vec<FolderRecord>, CatalogError> {
+        self.folder_records("ORDER BY canonical_path COLLATE NOCASE")
+    }
+
+    pub fn recent_folders(&self) -> Result<Vec<FolderRecord>, CatalogError> {
+        self.folder_records("WHERE last_opened_at IS NOT NULL ORDER BY last_opened_at DESC, id DESC")
+    }
+
+    fn folder_records(&self, ordering: &str) -> Result<Vec<FolderRecord>, CatalogError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT id, canonical_path, COALESCE(last_scan_at, 0) FROM folders {ordering}"
+        ))?;
         let rows = stmt.query_map([], |row| {
             let path: String = row.get(1)?;
             Ok(FolderRecord {
@@ -394,6 +409,13 @@ impl Catalog {
                 params![new, id], |row| row.get::<_, i64>(0),
             ).optional()?;
             if let Some(collision) = collision {
+                tx.execute(
+                    "UPDATE folders AS target SET last_opened_at = source.last_opened_at
+                     FROM folders AS source
+                     WHERE target.id = ?1 AND source.id = ?2 AND source.last_opened_at IS NOT NULL
+                       AND (target.last_opened_at IS NULL OR source.last_opened_at > target.last_opened_at)",
+                    params![collision, id],
+                )?;
                 tx.execute(
                     "INSERT OR IGNORE INTO folder_images (folder_id, image_id, missing)
                      SELECT ?1, image_id, missing FROM folder_images WHERE folder_id = ?2",
@@ -783,7 +805,13 @@ fn migrate(conn: &mut Connection) -> Result<(), CatalogError> {
     }
     let tx = conn.transaction()?;
     tx.execute_batch(SCHEMA_SQL)?;
-    tx.execute_batch(FOLDER_MEMBERSHIP_SQL)?;
+    if version < 2 {
+        tx.execute_batch(FOLDER_MEMBERSHIP_SQL)?;
+    }
+    tx.execute_batch(
+        "ALTER TABLE folders ADD COLUMN last_opened_at INTEGER;
+         UPDATE folders SET last_opened_at = last_scan_at;",
+    )?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())

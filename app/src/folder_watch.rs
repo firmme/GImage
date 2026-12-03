@@ -48,6 +48,10 @@ impl FolderChanges {
                 .any(|path| folder.starts_with(path) || path.parent() == Some(folder))
     }
 
+    pub fn affects_subtree(&self, folder: &Path) -> bool {
+        self.unknown || self.paths.iter().any(|path| folder.starts_with(path) || path.starts_with(folder))
+    }
+
     pub fn merge(&mut self, other: Self) {
         self.unknown |= other.unknown;
         self.paths.extend(other.paths);
@@ -157,6 +161,6 @@ fn affects_catalog(event: &Event, root: &Path, depth: u8) -> bool {
             if name.starts_with(".gimage-tmp-") && name.ends_with(".tmp") {
                 return false;
             }
-            structural || ImageFormat::from_media_path(path).is_some()
+            structural || path.parent() == Some(root) || ImageFormat::from_media_path(path).is_some()
         })
 }

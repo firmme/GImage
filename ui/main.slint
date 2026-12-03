@@ -9,7 +9,7 @@ import { ConvertPage } from "convert.slint";
 import { RenamePage } from "rename.slint";
 import { ConfirmDialog, ExportDialog } from "dialogs.slint";
 
-import { TitleBar, ToolboxPanel } from "titlebar.slint";
+import { TitleBar, ToolboxPanel, CardSizePanel } from "titlebar.slint";
 import { AppButton, WindowOutline } from "widgets.slint";
 
 component Toast inherits Rectangle {
@@ -66,6 +66,8 @@ export component MainWindow inherits Window {
         changed grid-focus-request => { self.focus(); }
         changed active-page => {
             App.toolbox-open = false;
+            App.card-size-open = false;
+            App.card-size-hovered = false;
             if (self.active-page <= 1) { self.focus(); }
         }
         key-pressed(event) => {
@@ -76,6 +78,10 @@ export component MainWindow inherits Window {
             if (App.confirm-open || App.export-open) { return reject; }
             if (event.text == Key.Escape && App.toolbox-open) {
                 App.toolbox-open = false;
+                return accept;
+            }
+            if (event.text == Key.Escape && App.card-size-open) {
+                App.card-size-open = false;
                 return accept;
             }
             if (App.page == 0 && App.marked-count > 0 && event.text == Key.Escape) {
@@ -172,6 +178,10 @@ export component MainWindow inherits Window {
         if !App.fullscreen && App.toolbox-open: ToolboxPanel {
             x: App.page == 1 && App.preview-video && App.browser-left-open ? 8px : App.toolbox-x;
             y: App.toolbox-y;
+        }
+        if App.page == 0 && !App.fullscreen && App.card-size-open: CardSizePanel {
+            x: clamp(App.card-size-x - self.width + 32px, 4px, max(4px, app-root.width - self.width - 4px));
+            y: App.card-size-y;
         }
 
         if App.export-open: ExportDialog {

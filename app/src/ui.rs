@@ -769,8 +769,8 @@ impl UiState {
         self.browser.selection_anchor = None;
         let mut settings = self.core.settings_snapshot();
         settings.last_folder = Some(path.clone());
-        if let Ok(canonical) = path.canonicalize() {
-            settings.hidden_recent_folders.retain(|hidden| hidden != &canonical);
+        if new_root {
+            settings.hidden_recent_folders.retain(|hidden| hidden != &path);
         }
         if settings.sort.key != self.browser.sort.key
             || settings.sort.direction != self.browser.sort.direction
@@ -793,14 +793,13 @@ impl UiState {
         self.browser.filter = ImageFilter::default();
         self.browser.pending_reload = None;
         self.browser.query_pending = false;
-        self.browser.descendant_source = false;
         self.browser.sort = settings.sort.clone();
         self.browser.format_model.set_vec(Vec::new());
         self.ui.global::<App>().set_active_format_count(0);
 
         self.browser.folder_covers.clear();
         self.browser.child_folder_model.set_vec(Vec::new());
-        self.browser.folder_metadata_revision = self.browser.folder_metadata_revision.wrapping_add(1);
+        self.cancel_folder_metadata();
         self.browser.visible_folders = 0..0;
         if let Some(app) = self.app() {
             app.set_preview_id(-1);
@@ -813,6 +812,8 @@ impl UiState {
                     .into(),
             );
             app.set_folder_path(display_path(&path).into());
+            app.set_directory_stats(Default::default());
+            app.set_directory_types(ModelRc::default());
             app.set_child_folders(ModelRc::default());
             app.set_file_grid_prefix(0);
             app.set_selected_child_folder("".into());
@@ -829,7 +830,7 @@ impl UiState {
             app.set_can_load_more(false);
             app.set_grid_rows(ModelRc::new(self.browser.rows.clone()));
         }
-        self.generation = actions::begin_scan(&self.core, path, self.browser.sort.clone(), self.browser.filter.clone(), self.ui.global::<App>().get_show_hidden_assets());
+        self.generation = actions::begin_scan(&self.core, path, self.browser.sort.clone(), self.browser.filter.clone(), self.ui.global::<App>().get_show_hidden_assets(), new_root);
         self.page = 0;
         if let Some(app) = self.app() { app.set_page(0); }
     }
@@ -1042,7 +1043,12 @@ impl UiState {
                     self.load_conversion();
                 }
             }
-            AppEvent::DirectoryContents { generation, children, descendants, subtree_available, sort } => {
+            AppEvent::DirectoryStats { generation, stats } => {
+                if generation == self.generation {
+                    self.show_directory_stats(stats);
+                }
+            }
+            AppEvent::DirectoryContents { generation, children, descendants, sort } => {
                 if generation != self.generation { return; }
                 self.browser.folder_order_revision = self.browser.folder_order_revision.wrapping_add(1);
                 let app = self.ui.global::<App>();
@@ -1075,7 +1081,6 @@ impl UiState {
                     app.set_child_folders(ModelRc::new(self.browser.child_folder_model.clone()));
                 }
                 self.update_folder_card_preferences();
-                self.browser.descendant_source = subtree_available;
                 app.set_show_descendants(descendants);
                 self.request_folder_covers();
                 if let Some(session) = self.core.current_session() {
@@ -1090,11 +1095,7 @@ impl UiState {
                 if generation != self.generation {
                     return;
                 }
-                let query_changed = std::mem::take(&mut self.browser.query_pending);
-                if query_changed {
-                    let descendants = self.browser.descendant_source && self.browser.filter.query.trim().is_empty();
-                    self.ui.global::<App>().set_show_descendants(descendants);
-                }
+                self.browser.query_pending = false;
                 self.request_folder_covers();
                 self.browser.loading_more = false;
                 if offset == 0 {
@@ -1344,7 +1345,9 @@ impl UiState {
                         count: folder.count as i32,
                     })
                     .collect();
-                self.folder_model.set_vec(rows);
+                if !self.folder_model.iter().eq(rows.iter().cloned()) {
+                    self.folder_model.set_vec(rows);
+                }
                 self.rebuild_library();
                 if let Some(app) = self.app() {
                     app.set_recent_folders(ModelRc::new(self.folder_model.clone()));
@@ -2653,18 +2656,16 @@ pub fn setup_initial_library(state: &mut UiState, startup_path: Option<PathBuf>,
     }
     if let (Some(path), Some(page)) = (&startup_path, workbench) {
         if path.is_dir() {
-            state.open_folder(path.clone());
+            state.open_folder_at(path.clone(), true);
             state.set_page(page);
         } else {
             state.toast("找不到所选文件或文件夹".into(), true);
         }
         return;
     }
-    let settings = state.core.settings_snapshot();
-    let folder = startup_path
-        .filter(|folder| folder.is_dir())
-        .or_else(|| settings.last_folder.clone().filter(|folder| folder.is_dir()));
-    if let Some(folder) = folder {
+    if let Some(folder) = startup_path.filter(|folder| folder.is_dir()) {
+        state.open_folder_at(folder, true);
+    } else if let Some(folder) = state.core.settings_snapshot().last_folder.filter(|folder| folder.is_dir()) {
         state.open_folder(folder);
     }
 }

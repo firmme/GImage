@@ -1,6 +1,7 @@
 import { App } from "state.slint";
 import { Theme } from "theme.slint";
 import { Icon } from "icons.slint";
+import { ScrollView } from "std-widgets.slint";
 
 export struct MenuCommand {
     label: string,
@@ -26,13 +27,17 @@ export component IconMenu inherits Rectangle {
     property <length> menu-y;
     property <bool> showing-overflow: false;
     property <length> submenu-row-y;
-    property <length> menu-height: root.shown-count * 29px + 10px + (root.heading != "" ? 26px : 0px) + (root.palette-index >= 0 ? 34px : 0px);
+    property <length> content-height: root.shown-count * 29px + 10px + (root.heading != "" ? 26px : 0px) + (root.palette-index >= 0 ? 34px : 0px);
+    property <length> menu-height: min(root.content-height, max(29px, App.window-height - 8px));
     property <length> submenu-height: root.overflow-count * 29px + 10px;
     property <bool> submenu-left: false;
     property <length> menu-offset: root.submenu-left ? root.menu-width : 0px;
     property <length> submenu-limit-y: App.window-height - root.absolute-position.y - root.menu-y - root.submenu-height - 4px;
     property <length> submenu-y: min(root.submenu-row-y, root.submenu-limit-y);
     property <length> popup-offset-y: root.overflow-count > 0 ? min(0px, root.submenu-limit-y) : 0px;
+    property <length> popup-bottom: root.overflow-count > 0
+        ? max(root.menu-height, min(root.menu-height + root.submenu-height, root.submenu-limit-y + root.submenu-height))
+        : root.menu-height;
 
     public function show-at(x: length, y: length) {
         root.open-menu(root.absolute-position.x + x, root.absolute-position.y + y, false);
@@ -61,7 +66,7 @@ export component IconMenu inherits Rectangle {
         x: root.menu-x - root.menu-offset;
         y: root.menu-y + root.popup-offset-y;
         width: root.overflow-count > 0 ? 2 * root.menu-width : root.menu-width;
-        height: max(root.menu-height, root.overflow-count > 0 ? root.submenu-y + root.submenu-height : 0px) - root.popup-offset-y;
+        height: root.popup-bottom - root.popup-offset-y;
         close-policy: close-on-click-outside;
         forward-focus: menu-focus;
         menu-focus := FocusScope {
@@ -85,7 +90,17 @@ export component IconMenu inherits Rectangle {
                 border-radius: Theme.radius;
                 border-width: 1px;
                 border-color: Theme.border-strong;
-                VerticalLayout {
+                menu-scroll := ScrollView {
+                    width: parent.width;
+                    height: parent.height;
+                    content-width: self.visible-width;
+                    content-height: root.content-height;
+                    horizontal-scrollbar-policy: always-off;
+                    vertical-scrollbar-policy: root.menu-height < root.content-height ? always-on : always-off;
+                    changed content-y => { root.showing-overflow = false; }
+                  VerticalLayout {
+                    width: menu-scroll.visible-width;
+                    height: root.content-height;
                     padding: 5px;
                     alignment: start;
                     if root.heading != "": Rectangle {
@@ -154,7 +169,7 @@ export component IconMenu inherits Rectangle {
                         accessible-action-default => { command-row.invoke(); }
                         function invoke() {
                             if (command.action == "__submenu") {
-                                root.submenu-row-y = self.y;
+                                root.submenu-row-y = self.y + menu-scroll.content-y;
                                 root.showing-overflow = true;
                             } else {
                                 root.chosen(command.action);
@@ -217,10 +232,11 @@ export component IconMenu inherits Rectangle {
                                 command-touch := TouchArea {
                                     width: parent.width;
                                     height: parent.height;
+                                    enabled: command.shown;
                                     mouse-cursor: pointer;
                                     changed has-hover => {
                                         if (self.has-hover) {
-                                            root.submenu-row-y = command-row.y;
+                                            root.submenu-row-y = command-row.y + menu-scroll.content-y;
                                             root.showing-overflow = command.action == "__submenu";
                                         }
                                     }
@@ -229,6 +245,7 @@ export component IconMenu inherits Rectangle {
                             }
                         }
                     }
+                  }
                 }
             }
             if root.showing-overflow: Rectangle {
@@ -269,6 +286,7 @@ export component IconMenu inherits Rectangle {
                             }
                             submenu-touch := TouchArea {
                                 width: parent.width; height: parent.height; mouse-cursor: pointer;
+                                enabled: command.shown;
                                 clicked => { root.chosen(command.action); popup.close(); }
                             }
                         }

@@ -143,6 +143,7 @@ export component IconButton inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> close-button: false;
     in property <length> side: 32px;
+    out property <bool> hovered: ta.has-hover;
     callback clicked();
 
     width: side;
@@ -384,6 +385,9 @@ export component AppSlider inherits Rectangle {
     in property <float> min-value: 0;
     in property <float> max-value: 1;
     in property <bool> enabled: true;
+    in property <float> step: 0;
+    out property <bool> hovered: ta.has-hover;
+    out property <bool> dragging: ta.pressed;
     callback changed(float);
     callback reset();
 
@@ -420,9 +424,9 @@ export component AppSlider inherits Rectangle {
     ta := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
-        moved => { root.set-from-x(self.mouse-x); }
+        moved => { if (self.pressed) { root.set-from-x(self.mouse-x); } }
         pointer-event(pe) => {
-            if (pe.kind == PointerEventKind.down) {
+            if (pe.kind == PointerEventKind.down && pe.button == PointerEventButton.left) {
                 root.set-from-x(self.mouse-x);
             }
         }
@@ -431,7 +435,8 @@ export component AppSlider inherits Rectangle {
 
     function set-from-x(x: length) {
         if (root.width <= 0px || root.max-value <= root.min-value) { return; }
-        let v = root.min-value + min(max(x / root.width, 0.0), 1.0) * (root.max-value - root.min-value);
+        let offset = clamp(x / root.width, 0.0, 1.0) * (root.max-value - root.min-value);
+        let v = min(root.max-value, root.min-value + (root.step > 0 ? round(offset / root.step) * root.step : offset));
         if (v != root.value) {
             root.value = v;
             root.changed(v);

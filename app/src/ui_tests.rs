@@ -62,6 +62,67 @@ fn right_click_opens_the_clicked_file_menu() {
 }
 
 #[test]
+fn right_click_on_the_selection_checkbox_reaches_the_file_submenu() {
+    let window = window();
+    let app = window.global::<App>();
+    app.set_folder_path("D:\\Media".into());
+    app.set_grid_rows(ModelRc::new(VecModel::from(vec![GridRow {
+        cells: ModelRc::new(VecModel::from(vec![ImageCell {
+            id: 42, name: "test.png".into(), ..Default::default()
+        }])),
+    }])));
+    let received = Rc::new(RefCell::new(None));
+    let capture = Rc::clone(&received);
+    app.on_file_action(move |id, action| *capture.borrow_mut() = Some((id, action)));
+
+    let card = ElementHandle::find_by_accessible_label(&window, "test.png").next().unwrap();
+    let base = card.absolute_position();
+    let inside_card = LogicalPosition::new(base.x + 50.0, base.y + 50.0);
+    window.window().dispatch_event(WindowEvent::PointerMoved { position: inside_card });
+    let checkbox = LogicalPosition::new(base.x + 15.0, base.y + 15.0);
+    pointer(&window, Button::Right, checkbox, checkbox);
+    ElementHandle::find_by_accessible_label(&window, "GImage 工具")
+        .next().unwrap().mock_single_click(Button::Left);
+    ElementHandle::find_by_accessible_label(&window, "批量重命名")
+        .next().unwrap().mock_single_click(Button::Left);
+    assert_eq!(*received.borrow(), Some((42, "context-rename".into())));
+}
+
+#[test]
+fn card_size_hover_panel_exposes_nine_distinct_card_widths() {
+    use std::time::Duration;
+
+    let window = window();
+    let app = window.global::<App>();
+    app.set_folder_path("D:\\Media".into());
+    let trigger = ElementHandle::find_by_accessible_label(&window, "素材显示大小").next().unwrap();
+    let top = trigger.absolute_position();
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(top.x + 10.0, top.y + 10.0),
+    });
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
+    assert!(app.get_card_size_open());
+    let slider = ElementHandle::find_by_element_id(&window, "CardSizePanel::slider").next().unwrap();
+    let start = slider.absolute_position();
+    let width = slider.size().width;
+    let mut sizes = Vec::new();
+    for level in 0..=8 {
+        let x = (width * level as f32 / 8.0).clamp(1.0, width - 1.0);
+        let at = LogicalPosition::new(start.x + x, start.y + slider.size().height / 2.0);
+        pointer(&window, Button::Left, at, at);
+        assert_eq!(app.get_card_size_level(), level);
+        sizes.push(app.get_card_size());
+    }
+    assert!(sizes.windows(2).all(|pair| pair[0] < pair[1]));
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(400.0, 350.0),
+    });
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
+    assert!(!app.get_card_size_open());
+}
+
+#[test]
 fn file_menu_tracks_clicks_and_opens_inward_at_window_edges() {
     let window = window();
     let app = window.global::<App>();
@@ -464,12 +525,67 @@ fn right_click_on_folder_dispatches_directory_actions() {
 }
 
 #[test]
+fn directory_scan_combines_children_at_configured_depth_without_recording_navigation() {
+    use crate::events::AppEvent;
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("gallery");
+    let first = root.join("first");
+    let second = root.join("second");
+    std::fs::create_dir_all(first.join("nested").join("too-deep")).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    std::fs::write(first.join("nested").join("photo.png"), b"image").unwrap();
+    std::fs::write(first.join("nested").join("too-deep").join("excluded.png"), b"image").unwrap();
+    std::fs::write(second.join("clip.mp4"), b"video").unwrap();
+    let root = root.canonicalize().unwrap();
+    let (event_tx, event_rx) = crossbeam_channel::unbounded();
+    let (thumb_tx, _thumb_rx) = crossbeam_channel::unbounded();
+    let (render_tx, _render_rx) = crossbeam_channel::unbounded();
+    let (probe_tx, _probe_rx) = crossbeam_channel::unbounded();
+    let core = Arc::new(AppCore::new(
+        Arc::new(RustImageEngine::new(EngineOptions::default())),
+        Arc::new(ThumbnailCache::new(temp.path().join("cache"), 1024 * 1024).unwrap()),
+        Catalog::open_in_memory().unwrap(), Settings { scan_depth: 2, ..Default::default() },
+        event_tx, event_rx.clone(), thumb_tx, render_tx, probe_tx,
+        temp.path().to_owned(),
+    ));
+
+    let scan_names = |path, record_recent| {
+        let generation = actions::begin_scan(
+            &core, path, Default::default(), Default::default(), false, record_recent,
+        );
+        loop {
+            match event_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                AppEvent::PageReady { generation: ready, items, .. } if ready == generation => {
+                    let mut names: Vec<_> = items.into_iter().map(|item| item.file_name).collect();
+                    names.sort();
+                    break names;
+                }
+                AppEvent::ScanFinished { report: Err(error), .. } => panic!("{error}"),
+                _ => {}
+            }
+        }
+    };
+    assert_eq!(scan_names(root.clone(), true), ["clip.mp4", "photo.png"]);
+    assert_eq!(scan_names(root.join("second"), false), ["clip.mp4"]);
+    let recent = core.catalog.lock().recent_folders().unwrap();
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].path, root);
+}
+
+#[test]
 fn browser_shares_a_grid_and_selection_for_folders_and_files() {
     let temp = tempfile::tempdir().unwrap();
     let folder = temp.path().join("child");
     std::fs::create_dir(&folder).unwrap();
-    let file = folder.join("one.png");
+    let nested = folder.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let file = nested.join("one.png");
     std::fs::write(&file, b"test").unwrap();
+    std::fs::write(folder.join("notes.TXT"), b"test").unwrap();
+    std::fs::write(folder.join("second.txt"), b"test").unwrap();
+    std::fs::write(folder.join("README"), b"test").unwrap();
     let (event_tx, event_rx) = crossbeam_channel::unbounded();
     let (thumb_tx, thumb_rx) = crossbeam_channel::unbounded();
     let (render_tx, _render_rx) = crossbeam_channel::unbounded();
@@ -495,15 +611,28 @@ fn browser_shares_a_grid_and_selection_for_folders_and_files() {
         state.tick();
     };
     let app = window.global::<App>();
-    app.set_folder_path(temp.path().to_string_lossy().as_ref().into());
+    app.set_folder_path(folder.to_string_lossy().as_ref().into());
+    core.emit(crate::events::AppEvent::DirectoryStats {
+        generation: 0,
+        stats: crate::util::directory_stats(&folder),
+    });
     core.emit(crate::events::AppEvent::DirectoryContents {
         generation: 0,
-        children: vec![crate::util::child_folder_info(folder.clone(), &Settings::default(), false)],
+        children: vec![crate::util::child_folder_info(folder.clone(), &Settings::default(), false, &Default::default())],
         descendants: false,
-        subtree_available: false,
         sort: gimage_core::FolderSort::default(),
     });
     state.tick();
+    assert_eq!(app.get_directory_stats().directories, "1");
+    assert_eq!(app.get_directory_stats().files, "3");
+    assert_eq!(app.get_directory_stats().size, "12 B");
+    let file_types = app.get_directory_types();
+    assert_eq!(file_types.row_count(), 2);
+    let first_type = file_types.row_data(0).unwrap();
+    assert_eq!(first_type.name, "txt");
+    assert_eq!(first_type.count, "2");
+    assert!(!first_type.wedge.is_empty());
+    assert_eq!(app.get_child_folders().row_data(0).unwrap().media, 1);
     assert!(ElementHandle::find_by_accessible_label(&window, "child").next().is_some());
     i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(32));
     pump(&mut state);
@@ -576,9 +705,8 @@ fn browser_shares_a_grid_and_selection_for_folders_and_files() {
 
     core.emit(crate::events::AppEvent::DirectoryContents {
         generation: 0,
-        children: vec![crate::util::child_folder_info(folder.clone(), &Settings::default(), false)],
+        children: vec![crate::util::child_folder_info(folder.clone(), &Settings::default(), false, &Default::default())],
         descendants: true,
-        subtree_available: true,
         sort: gimage_core::FolderSort::default(),
     });
     publish_asset(gimage_core::ImageMeta { path: file, dir: folder, file_name: "one.png".into(), ..asset });

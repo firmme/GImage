@@ -1,6 +1,6 @@
 import { Theme } from "theme.slint";
 import { App } from "state.slint";
-import { AppButton, IconButton, SearchBox, Segmented } from "widgets.slint";
+import { AppButton, AppSlider, IconButton, SearchBox, Segmented } from "widgets.slint";
 import { IconMenu } from "context.slint";
 import { Icon } from "icons.slint";
 
@@ -120,6 +120,73 @@ export component ToolboxPanel inherits Rectangle {
     }
 }
 
+component CardSizeTrigger inherits Rectangle {
+    width: 32px;
+    property <bool> panel-hovered: App.card-size-hovered;
+    property <bool> trigger-hovered: trigger.hovered;
+
+    function open() {
+        if (App.toolbar-menu-open) { return; }
+        App.card-size-x = root.absolute-position.x;
+        App.card-size-y = root.absolute-position.y + root.height;
+        App.card-size-open = true;
+        hide-delay.stop();
+    }
+
+    function update-hover() {
+        if (root.trigger-hovered || root.panel-hovered) { hide-delay.stop(); }
+        else if (App.card-size-open) { hide-delay.start(); hide-delay.restart(); }
+    }
+
+    changed trigger-hovered => {
+        if (root.trigger-hovered) { root.open(); }
+        root.update-hover();
+    }
+    changed panel-hovered => { root.update-hover(); }
+
+    trigger := IconButton {
+        icon: App.card-size-level < 3 ? "tiles-small" : App.card-size-level < 6 ? "tiles-medium" : "tiles-large";
+        accessible-label: "素材显示大小";
+        active: App.card-size-open;
+        clicked => { root.open(); }
+    }
+    hide-delay := Timer {
+        interval: 180ms;
+        running: false;
+        triggered => { self.stop(); App.card-size-open = false; }
+    }
+}
+
+export component CardSizePanel inherits Rectangle {
+    width: 216px;
+    height: 66px;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.border-strong;
+    background: Theme.elevated;
+    property <bool> hovered: surface.has-hover || slider.hovered || slider.dragging;
+    changed hovered => { App.card-size-hovered = self.hovered; }
+
+    surface := TouchArea {}
+    VerticalLayout {
+        padding: 10px;
+        spacing: 2px;
+        HorizontalLayout {
+            Text { text: "素材显示大小"; color: Theme.text; font-size: 13px; }
+            Rectangle { horizontal-stretch: 1; }
+            Text { text: "\{App.card-size-level + 1} / 9"; color: Theme.text-muted; font-size: 12px; }
+        }
+        slider := AppSlider {
+            value: App.card-size-level;
+            min-value: 0;
+            max-value: 8;
+            step: 1;
+            changed(value) => { App.card-size-level = round(value); }
+            reset => { self.value = 4; App.card-size-level = 4; }
+        }
+    }
+}
+
 export component TitleBar inherits Rectangle {
     in property <bool> maximized;
     callback minimize();
@@ -234,6 +301,7 @@ export component TitleBar inherits Rectangle {
             tip: App.sort-descending ? "当前降序 · 切换升序" : "当前升序 · 切换降序";
             clicked => { App.sort-changed(App.sort-index, !App.sort-descending); }
         }
+        if root.browser-actions: CardSizeTrigger {}
         if App.page == 0: IconButton {
             icon: "folder"; tip: "打开目录"; clicked => { App.open-folder(); }
         }
