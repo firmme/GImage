@@ -4,7 +4,6 @@ import { BrowserPage } from "browser.slint";
 import { EditorPage } from "editor.slint";
 import { TasksPage } from "tasks.slint";
 export { SettingsWindow } from "settings.slint";
-export { InboxWindow } from "inbox.slint";
 import { ConvertPage } from "convert.slint";
 import { RenamePage } from "rename.slint";
 import { ConfirmDialog, ExportDialog } from "dialogs.slint";
@@ -98,6 +97,21 @@ export component MainWindow inherits Window {
                 App.page-requested(0);
                 return accept;
             }
+            if (App.page <= 1) {
+                if (event.modifiers.alt) {
+                    if (event.text == Key.LeftArrow) { App.folder-navigation("back"); return accept; }
+                    if (event.text == Key.RightArrow) { App.folder-navigation("forward"); return accept; }
+                    if (event.text == Key.UpArrow) { App.folder-navigation("up"); return accept; }
+                    return reject;
+                }
+                if (event.text == Key.Backspace) { App.folder-navigation("back"); return accept; }
+                if (event.modifiers.control && (event.text == "z" || event.text == "Z")) {
+                    App.file-history-action(event.modifiers.shift ? "redo" : "undo"); return accept;
+                }
+                if (event.modifiers.control && (event.text == "y" || event.text == "Y")) {
+                    App.file-history-action("redo"); return accept;
+                }
+            }
             if (App.page == 1 && !event.modifiers.alt) {
                 if (App.preview-video && (event.text == "k" || event.text == "K")) { App.video-command("toggle", 0); return accept; }
                 if (event.text == Key.LeftArrow) { App.preview-activity += 1; App.prev-image(); return accept; }
@@ -109,12 +123,6 @@ export component MainWindow inherits Window {
                     else { App.browser-left-open = true; App.focus-library += 1; }
                     return accept;
                 }
-                if (event.modifiers.alt) {
-                    if (event.text == Key.LeftArrow) { App.folder-navigation("back"); return accept; }
-                    if (event.text == Key.RightArrow) { App.folder-navigation("forward"); return accept; }
-                    if (event.text == Key.UpArrow) { App.folder-navigation("up"); return accept; }
-                    return reject;
-                }
                 if (event.modifiers.control) {
                     if (event.text == Key.Return) { App.browser-key("reveal", 0); return accept; }
                     if (event.text == "r" || event.text == "R") { App.browser-key("rename", 0); return accept; }
@@ -125,7 +133,6 @@ export component MainWindow inherits Window {
                     if (event.text == "v" || event.text == "V") { App.browser-key("paste", 0); return accept; }
                 } else {
                     if (event.text == " " || event.text == Key.Return) { App.browser-key("preview", 0); return accept; }
-                    if (event.text == Key.Backspace) { App.folder-navigation("back"); return accept; }
                     if (event.text == Key.F2) { App.browser-key("rename", 0); return accept; }
                     if (event.text == Key.F5) { App.refresh(); return accept; }
                     if (event.text == Key.Delete) { App.browser-key("delete", 0); return accept; }

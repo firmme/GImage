@@ -141,6 +141,11 @@ impl Catalog {
     pub fn from_file_list(files: Vec<ScannedFile>, image_id_offset: i64) -> Result<(Self, i64), CatalogError> {
         let root = files.first().and_then(|file| file.path.parent())
             .ok_or_else(|| CatalogError::InvalidPath("没有可浏览的图片".into()))?;
+        let root = root.to_owned();
+        Self::from_file_list_at(&root, files, image_id_offset)
+    }
+
+    pub fn from_file_list_at(root: &Path, files: Vec<ScannedFile>, image_id_offset: i64) -> Result<(Self, i64), CatalogError> {
         let mut catalog = Self::open_in_memory()?;
         let folder = catalog.upsert_folder(root)?;
         catalog.sync_scan(folder, &ScanOutput { files, ..ScanOutput::default() })?;
@@ -190,6 +195,11 @@ impl Catalog {
 
     pub fn list_folders(&self) -> Result<Vec<FolderRecord>, CatalogError> {
         self.folder_records("ORDER BY canonical_path COLLATE NOCASE")
+    }
+
+    pub fn clear_recent_folders(&self) -> Result<(), CatalogError> {
+        self.conn.execute("UPDATE folders SET last_opened_at = NULL WHERE last_opened_at IS NOT NULL", [])?;
+        Ok(())
     }
 
     pub fn recent_folders(&self) -> Result<Vec<FolderRecord>, CatalogError> {

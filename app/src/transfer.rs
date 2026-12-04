@@ -5,7 +5,12 @@ pub struct FileOperationResult {
     pub count: usize,
     pub moves: Vec<(PathBuf, PathBuf)>,
     pub error: Option<String>,
+    pub copies: Vec<PathBuf>,
+    pub recycled: Vec<(PathBuf, RecycleItem)>,
 }
+
+#[derive(Clone, Debug)]
+pub struct RecycleItem(Vec<u16>);
 
 #[cfg(windows)]
 mod win {
@@ -41,7 +46,7 @@ mod win {
             },
         },
     };
-    use super::FileOperationResult;
+    use super::{FileOperationResult, RecycleItem};
     use windows::core::{BOOL, HRESULT, PCWSTR, Ref, Result, implement, w};
 
     pub struct OleApartment;
@@ -266,20 +271,64 @@ mod win {
         unsafe { SHCreateItemFromParsingName(PCWSTR(wide_path(path).as_ptr()), None) }
     }
 
-    #[implement(IFileOperationProgressSink)]
-    struct MoveResult {
-        source: PathBuf,
-        moves: Rc<RefCell<Vec<(PathBuf, PathBuf)>>>,
+    #[derive(Default)]
+    struct TransferLog {
+        moves: Vec<(PathBuf, PathBuf)>,
+        copies: Vec<PathBuf>,
+        recycled: Vec<(PathBuf, RecycleItem)>,
+        deleted: usize,
+        failed: bool,
     }
 
-    impl IFileOperationProgressSink_Impl for MoveResult_Impl {
+    fn item_name(item: &IShellItem, kind: SIGDN) -> Result<Vec<u16>> {
+        let name = unsafe { item.GetDisplayName(kind) }?;
+        let value = unsafe { name.as_wide().to_vec() };
+        unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(name.0.cast())); }
+        Ok(value)
+    }
+
+    fn item_path(item: &IShellItem) -> Result<PathBuf> {
+        let path = PathBuf::from(std::ffi::OsString::from_wide(&item_name(item, SIGDN_FILESYSPATH)?));
+        Ok(path.canonicalize().unwrap_or(path))
+    }
+
+    #[implement(IFileOperationProgressSink)]
+    struct OperationSink {
+        source: PathBuf,
+        log: Rc<RefCell<TransferLog>>,
+    }
+
+    impl IFileOperationProgressSink_Impl for OperationSink_Impl {
         fn PostMoveItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, status: HRESULT, created: Ref<IShellItem>) -> Result<()> {
-            if status.is_ok() && let Some(item) = created.as_ref() {
-                let name = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }?;
-                let path = unsafe { PathBuf::from(std::ffi::OsString::from_wide(name.as_wide())) };
-                unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(name.0.cast())); }
-                let path = path.canonicalize().unwrap_or(path);
-                self.moves.borrow_mut().push((self.source.clone(), path));
+            let mut log = self.log.borrow_mut();
+            if status.is_ok() && let Some(path) = created.as_ref().and_then(|item| item_path(item).ok()) {
+                log.moves.push((self.source.clone(), path));
+            } else {
+                log.failed = true;
+            }
+            Ok(())
+        }
+
+        fn PostCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, status: HRESULT, created: Ref<IShellItem>) -> Result<()> {
+            let mut log = self.log.borrow_mut();
+            if status.is_ok() && let Some(path) = created.as_ref().and_then(|item| item_path(item).ok()) {
+                log.copies.push(path);
+            } else {
+                log.failed = true;
+            }
+            Ok(())
+        }
+
+        fn PostDeleteItem(&self, _: u32, _: Ref<IShellItem>, status: HRESULT, created: Ref<IShellItem>) -> Result<()> {
+            let mut log = self.log.borrow_mut();
+            if status.is_ok() && !self.source.exists() {
+                log.deleted += 1;
+                if let Some(mut token) = created.as_ref().and_then(|item| item_name(item, SIGDN_DESKTOPABSOLUTEPARSING).ok()) {
+                    token.push(0);
+                    log.recycled.push((self.source.clone(), RecycleItem(token)));
+                }
+            } else {
+                log.failed = true;
             }
             Ok(())
         }
@@ -290,9 +339,7 @@ mod win {
         fn PostRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> Result<()> { Ok(()) }
         fn PreMoveItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> { Ok(()) }
         fn PreCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> { Ok(()) }
-        fn PostCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> Result<()> { Ok(()) }
         fn PreDeleteItem(&self, _: u32, _: Ref<IShellItem>) -> Result<()> { Ok(()) }
-        fn PostDeleteItem(&self, _: u32, _: Ref<IShellItem>, _: HRESULT, _: Ref<IShellItem>) -> Result<()> { Ok(()) }
         fn PreNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> { Ok(()) }
         fn PostNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR, _: &PCWSTR, _: u32, _: HRESULT, _: Ref<IShellItem>) -> Result<()> { Ok(()) }
         fn UpdateProgress(&self, _: u32, _: u32) -> Result<()> { Ok(()) }
@@ -306,7 +353,53 @@ mod win {
         target: Option<PathBuf>,
         moving: bool,
     ) -> FileOperationResult {
-        let moves = Rc::new(RefCell::new(Vec::new()));
+        file_operation_impl(paths, target, moving, false)
+    }
+
+    pub fn recycle_for_history(path: PathBuf) -> anyhow::Result<RecycleItem> {
+        let mut result = file_operation_impl(vec![path], None, false, true);
+        result.recycled.pop().map(|(_, item)| item)
+            .ok_or_else(|| anyhow::anyhow!(result.error.unwrap_or_else(|| "无法在回收站中找到项目。".into())))
+    }
+
+    pub fn restore_recycled(item: &RecycleItem, path: &Path) -> anyhow::Result<()> {
+        let _ole = OleApartment::new()?;
+        let source: IShellItem = unsafe { SHCreateItemFromParsingName(PCWSTR(item.0.as_ptr()), None)? };
+        move_shell_item(&source, path)
+    }
+
+    pub fn move_exact(from: &Path, to: &Path) -> anyhow::Result<()> {
+        match crate::native::rename_without_replace(from, to) {
+            Err(error) if error.raw_os_error() == Some(17) => {
+                let _ole = OleApartment::new()?;
+                move_shell_item(&shell_item(from)?, to)
+            }
+            result => Ok(result?),
+        }
+    }
+
+    fn move_shell_item(source: &IShellItem, path: &Path) -> anyhow::Result<()> {
+        anyhow::ensure!(path.symlink_metadata().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound), "目标路径已被占用");
+        let parent = path.parent().ok_or_else(|| anyhow::anyhow!("目标目录不可用"))?;
+        let name: Vec<_> = path.file_name().unwrap().encode_wide().chain(Some(0)).collect();
+        let folder = shell_item(parent)?;
+        let operation: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)? };
+        unsafe {
+            operation.SetOperationFlags(FOFX_EARLYFAILURE | FOF_NOERRORUI)?;
+            operation.MoveItem(source, &folder, PCWSTR(name.as_ptr()), None)?;
+            operation.PerformOperations()?;
+            anyhow::ensure!(!operation.GetAnyOperationsAborted()?.as_bool() && path.exists(), "Windows 未能恢复项目");
+        }
+        Ok(())
+    }
+
+    fn file_operation_impl(
+        paths: Vec<PathBuf>,
+        target: Option<PathBuf>,
+        moving: bool,
+        recycle_only: bool,
+    ) -> FileOperationResult {
+        let log = Rc::new(RefCell::new(TransferLog::default()));
         let run = || -> anyhow::Result<usize> {
             let _ole = OleApartment::new()?;
             let destination = target
@@ -318,6 +411,8 @@ mod win {
                 unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)? };
             let flags = if folder.is_some() {
                 FOF_RENAMEONCOLLISION | FOF_NOCONFIRMATION | FOFX_EARLYFAILURE
+            } else if recycle_only {
+                FOFX_RECYCLEONDELETE | FOFX_EARLYFAILURE | FOF_NOERRORUI | FOF_WANTNUKEWARNING
             } else {
                 FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOFX_EARLYFAILURE
             };
@@ -350,18 +445,18 @@ mod win {
                         }
                     }
                     let item = shell_item(&path)?;
+                    let sink: IFileOperationProgressSink = OperationSink {
+                        source: path.canonicalize().unwrap_or(path.clone()),
+                        log: Rc::clone(&log),
+                    }.into();
                     if let Some(folder) = &folder {
                         if moving {
-                            let sink: IFileOperationProgressSink = MoveResult {
-                                source: path.canonicalize().unwrap_or(path.clone()),
-                                moves: Rc::clone(&moves),
-                            }.into();
                             operation.MoveItem(&item, folder, PCWSTR::null(), &sink)?;
                         } else {
-                            operation.CopyItem(&item, folder, PCWSTR::null(), None)?;
+                            operation.CopyItem(&item, folder, PCWSTR::null(), &sink)?;
                         }
                     } else {
-                        operation.DeleteItem(&item, None)?;
+                        operation.DeleteItem(&item, &sink)?;
                     }
                     count += 1;
                 }
@@ -376,15 +471,14 @@ mod win {
             Ok(count)
         };
         let result = run();
-        let moves = std::mem::take(&mut *moves.borrow_mut());
-        match result {
-            Ok(count) => FileOperationResult { count, moves, error: None },
-            Err(error) => FileOperationResult {
-                count: moves.len(),
-                moves,
-                error: Some(format!("文件操作未全部完成：{error}")),
-            },
-        }
+        let TransferLog { moves, copies, recycled, deleted, failed } = std::mem::take(&mut *log.borrow_mut());
+        let count = moves.len() + copies.len() + deleted;
+        let error = match result {
+            Err(error) => Some(format!("文件操作未全部完成：{error}")),
+            Ok(expected) if failed || expected != count => Some("文件操作未全部完成。".into()),
+            Ok(_) => None,
+        };
+        FileOperationResult { count, moves, copies, recycled, error }
     }
 
     #[cfg(test)]
@@ -408,6 +502,23 @@ mod win {
                 ReleaseStgMedium(&mut medium);
                 assert_eq!(count, 2);
             }
+        }
+
+        #[test]
+        fn shell_recycle_restores_an_exact_item_without_replacing_the_target() {
+            let directory = tempfile::tempdir().unwrap();
+            let original = directory.path().join("同名素材.png");
+            std::fs::write(&original, b"recycled").unwrap();
+            let token = recycle_for_history(original.clone()).unwrap();
+            assert!(!original.exists());
+
+            std::fs::write(&original, b"new").unwrap();
+            assert!(restore_recycled(&token, &original).is_err());
+            assert_eq!(std::fs::read(&original).unwrap(), b"new");
+            std::fs::remove_file(&original).unwrap();
+
+            restore_recycled(&token, &original).unwrap();
+            assert_eq!(std::fs::read(&original).unwrap(), b"recycled");
         }
 
         #[test]
@@ -460,4 +571,20 @@ pub fn get_clipboard() -> Result<(Vec<PathBuf>, bool), String> {
 #[cfg(not(windows))]
 pub fn file_operation(_: Vec<PathBuf>, _: Option<PathBuf>, _: bool) -> FileOperationResult {
     FileOperationResult { error: Some("此平台暂不支持文件操作。".into()), ..Default::default() }
+}
+
+
+#[cfg(not(windows))]
+pub fn recycle_for_history(_: PathBuf) -> anyhow::Result<RecycleItem> {
+    anyhow::bail!("此平台暂不支持回收站操作。")
+}
+
+#[cfg(not(windows))]
+pub fn restore_recycled(_: &RecycleItem, _: &std::path::Path) -> anyhow::Result<()> {
+    anyhow::bail!("此平台暂不支持回收站操作。")
+}
+
+#[cfg(not(windows))]
+pub fn move_exact(from: &std::path::Path, to: &std::path::Path) -> anyhow::Result<()> {
+    Ok(crate::native::rename_without_replace(from, to)?)
 }

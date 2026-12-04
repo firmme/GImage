@@ -609,23 +609,34 @@ impl UiState {
             self.toast("读取文件期间编辑有变更，请保存后重新拖入。".into(), false);
             return;
         }
-        let (mut session, items) = match result {
+        let (session, items) = match result {
             Ok(result) => result,
             Err(error) => {
                 self.toast(error, true);
                 return;
             }
         };
+        let first = items.first().map(|entry| entry.id);
+        self.record_temporary_folder(&session);
+        self.show_temporary_browser(session, items, false);
+        if preview && let Some(id) = first {
+            self.open_preview(id);
+        }
+    }
+
+    pub(super) fn show_temporary_browser(&mut self, mut session: FolderSession, items: Vec<ImageMeta>, inbox: bool) {
         if let Some(cancel) = self.core.scan_cancel.lock().take() {
             cancel.cancel();
         }
         self.generation = self.core.next_generation();
         session.generation = self.generation;
         let total = session.total;
+        let path = session.path.clone();
+        let filter = session.filter.clone();
         self.core.set_session(Some(session));
         *self.core.folder_watch.lock() = None;
         self.browser.pending_reload = None;
-        self.browser.filter = ImageFilter::default();
+        self.browser.filter = filter;
         self.set_marked(HashSet::new());
         self.browser.selection_anchor = None;
         self.clear_selection();
@@ -651,24 +662,26 @@ impl UiState {
         app.set_selected_child_folder("".into());
         app.set_child_folder_scope("".into());
         app.set_show_descendants(false);
-        app.set_folder_name("临时文件列表".into());
+        app.set_folder_name(if inbox { file_name_of(&path).into() } else { "临时文件列表".into() });
         app.set_folder_path("".into());
-        app.set_can_go_up(false);
+        app.set_inbox_path(if inbox { display_path(&path).into() } else { "".into() });
+        app.set_directory_stats(Default::default());
+        app.set_directory_types(ModelRc::default());
+        app.set_directory_slices(ModelRc::default());
+        app.set_scan_depth_found(-1);
         app.set_scanning(false);
-        app.set_search_text("".into());
-        app.set_favorites_only(false);
+        app.set_search_text(self.browser.filter.query.clone().into());
+        app.set_favorites_only(self.browser.filter.favorites_only);
         self.rebuild_formats();
-        let first = items.first().map(|entry| entry.id);
         self.handle_event(AppEvent::PageReady {
             generation: self.generation,
             offset: 0,
             total,
             items,
         });
-        if preview && let Some(id) = first {
-            self.open_preview(id);
-        }
+        self.sync_navigation();
     }
+
 }
 
 #[cfg(test)]

@@ -791,8 +791,9 @@ export component BrowserPage inherits Rectangle {
                         padding: 32px;
                         EmptyHint {
                             icon: "search";
-                            title: "没有匹配的素材";
-                            body: "尝试更换筛选条件，或重新扫描这个文件夹。";
+                            title: App.inbox-path != "" && App.search-text == "" && App.active-format-count == 0 && !App.favorites-only
+                                ? "此目录暂无待收录素材" : "没有匹配的素材";
+                            body: App.inbox-path != "" ? "" : "尝试更换筛选条件，或重新扫描这个文件夹。";
                         }
                     }
 

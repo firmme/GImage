@@ -237,17 +237,29 @@ export component TitleBar inherits Rectangle {
             clicked => { App.page-requested(0); }
         }
         if !App.fullscreen: ToolboxTrigger {}
-        if App.page == 0: IconButton {
+        if App.page <= 1 && !App.fullscreen: IconButton {
             icon: "previous"; tip: "后退 · Alt+←"; enabled: App.can-go-back;
             clicked => { App.folder-navigation("back"); }
         }
-        if App.page == 0: IconButton {
+        if App.page <= 1 && !App.fullscreen: IconButton {
             icon: "next"; tip: "前进 · Alt+→"; enabled: App.can-go-forward;
             clicked => { App.folder-navigation("forward"); }
         }
-        if App.page == 0: IconButton {
+        if App.page <= 1 && !App.fullscreen: IconButton {
             icon: "arrow-up"; tip: "上一级 · Alt+↑"; enabled: App.can-go-up;
             clicked => { App.folder-navigation("up"); }
+        }
+        if App.page <= 1 && !App.fullscreen: IconButton {
+            icon: "undo";
+            tip: App.file-undo-label == "" ? "撤销 (Ctrl+Z)" : "撤销" + "：" + App.file-undo-label + " (Ctrl+Z)";
+            enabled: !App.file-history-busy && App.file-undo-label != "";
+            clicked => { App.file-history-action("undo"); }
+        }
+        if App.page <= 1 && !App.fullscreen: IconButton {
+            icon: "redo";
+            tip: App.file-redo-label == "" ? "重做 (Ctrl+Y)" : "重做" + "：" + App.file-redo-label + " (Ctrl+Y)";
+            enabled: !App.file-history-busy && App.file-redo-label != "";
+            clicked => { App.file-history-action("redo"); }
         }
         if App.page == 2: IconButton {
             icon: "undo"; tip: "撤销 · Ctrl+Z"; enabled: App.can-undo && !App.edit-saving;
@@ -267,7 +279,7 @@ export component TitleBar inherits Rectangle {
         }
 
         scope-title := Text {
-            property <string> path-tip: App.page == 0 ? App.folder-path : App.page < 3 ? App.sel-path : "";
+            property <string> path-tip: App.page == 0 ? (App.inbox-path != "" ? App.inbox-path : App.folder-path) : App.page < 3 ? App.sel-path : "";
             min-width: 65px;
             horizontal-stretch: 1;
             text: App.page == 0 ? (App.has-browser-source ? App.folder-name : "素材库")

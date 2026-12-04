@@ -1,31 +1,22 @@
 use super::*;
+use crate::WatchDirectoryRow;
+use crate::core::FolderSession;
 use crate::intake_watch::{self, Asset, Configure, WatchSnapshot, WatchStatus};
 use crate::transfer::FileOperationResult;
-use crate::{InboxRow, InboxWindow, WatchDirectoryRow};
+use gimage_catalog::{Catalog, ScannedFile};
 use gimage_core::WatchDirectory;
-use slint::winit_030::WinitWindowAccessor;
 use std::path::Path;
 
 #[derive(Default)]
 pub(super) struct InboxState {
-    window: Option<InboxWindow>,
     watch: Option<crossbeam_channel::Sender<Configure>>,
     revision: u64,
     assets: Vec<Asset>,
-    indexes: HashMap<PathBuf, usize>,
     removed: HashMap<PathBuf, FileVersion>,
-    selected: HashSet<PathBuf>,
-    cursor: Option<PathBuf>,
-    anchor: Option<PathBuf>,
-    model: Rc<VecModel<InboxRow>>,
-    visible: Range<usize>,
-    thumbnails: HashMap<PathBuf, (FileVersion, Option<slint::Image>)>,
-    loading_thumbnails: bool,
-    pending_move: Option<(Vec<Asset>, PathBuf)>,
     in_flight: HashMap<PathBuf, FileVersion>,
-    preview_revision: u64,
-    preview: Option<Asset>,
-    video: Option<crate::video::Player>,
+    contents_revision: u64,
+    displayed_revision: u64,
+    loading: Option<u64>,
 }
 
 impl InboxState {
@@ -37,9 +28,11 @@ impl InboxState {
 impl UiState {
     pub(super) fn configure_inbox(&mut self) {
         let directories = self.core.settings_snapshot().watch_directories;
+        self.publish_inbox_folders();
         if self.inbox.watch.is_none() && directories.is_empty() {
             return;
         }
+        self.inbox.contents_revision = self.inbox.contents_revision.wrapping_add(1);
         self.inbox.revision = self.inbox.revision.wrapping_add(1);
         let revision = self.inbox.revision;
         let previous = self.ui.global::<App>().get_watch_directories();
@@ -90,14 +83,11 @@ impl UiState {
             })
             .collect();
         self.publish_watch_directories(rows);
-        self.inbox_status(message, true);
+        self.toast(message, true);
     }
 
     fn publish_watch_directories(&self, rows: Vec<WatchDirectoryRow>) {
         let app = self.ui.global::<App>();
-        if let Some(window) = &self.inbox.window {
-            window.set_has_watch(!rows.is_empty());
-        }
         if !app.get_watch_directories().iter().eq(rows.iter().cloned()) {
             app.set_watch_directories(ModelRc::new(VecModel::from(rows)));
             self.sync_settings_window();
@@ -114,7 +104,7 @@ impl UiState {
         let path = match path.canonicalize() {
             Ok(path) if path.is_dir() => path,
             _ => {
-                self.inbox_status("无法访问所选目录。".into(), true);
+                self.toast("无法访问所选目录。".into(), true);
                 return;
             }
         };
@@ -124,7 +114,7 @@ impl UiState {
             .iter()
             .any(|config| config.path == path)
         {
-            self.inbox_status("此目录已在监控列表中。".into(), false);
+            self.toast("此目录已在监控列表中。".into(), false);
             return;
         }
         settings.watch_directories.push(WatchDirectory {
@@ -153,11 +143,10 @@ impl UiState {
 
     fn save_watch_directories(&mut self, settings: Settings) {
         if let Err(error) = settings.save(&gimage_core::paths::settings_path()) {
-            self.inbox_status(format!("无法保存监控目录：{error}"), true);
+            self.toast(format!("无法保存监控目录：{error}"), true);
             return;
         }
         self.core.update_settings(settings);
-        self.inbox_status(String::new(), false);
         self.configure_inbox();
     }
 
@@ -186,533 +175,297 @@ impl UiState {
             })
             .collect();
         self.inbox.removed = still_present;
-        if self.inbox.assets != assets {
-            self.replace_inbox_assets(assets);
-        }
+        self.replace_inbox_assets(assets);
     }
 
     fn replace_inbox_assets(&mut self, assets: Vec<Asset>) {
-        self.inbox.indexes = assets
+        if self.inbox.assets != assets {
+            self.inbox.assets = assets;
+            self.inbox.contents_revision = self.inbox.contents_revision.wrapping_add(1);
+        }
+        self.publish_inbox_folders();
+    }
+
+    fn publish_inbox_folders(&self) {
+        let rows: Vec<_> = self
+            .core
+            .settings
+            .read()
+            .watch_directories
             .iter()
-            .enumerate()
-            .map(|(index, asset)| (asset.path.clone(), index))
-            .collect();
-        self.inbox
-            .selected
-            .retain(|path| self.inbox.indexes.contains_key(path));
-        self.inbox.assets = assets;
-        self.ui
-            .global::<App>()
-            .set_inbox_count(self.inbox.assets.len().min(i32::MAX as usize) as i32);
-        if self
-            .inbox
-            .window
-            .as_ref()
-            .is_some_and(|window| window.window().is_visible())
-        {
-            self.rebuild_inbox_model();
-            self.request_inbox_thumbnails();
-        }
-    }
-
-    fn rebuild_inbox_model(&self) {
-        self.inbox.model.set_vec(
-            self.inbox
-                .assets
-                .iter()
-                .map(|asset| {
-                    let thumbnail = self
-                        .inbox
-                        .thumbnails
-                        .get(&asset.path)
-                        .filter(|(version, _)| *version == asset.version)
-                        .and_then(|(_, image)| image.clone())
-                        .unwrap_or_default();
-                    InboxRow {
-                        name: file_name_of(&asset.path).into(),
-                        source: display_path(asset.path.parent().unwrap_or(&asset.source)).into(),
-                        thumb: thumbnail,
-                        video: ImageFormat::from_media_path(&asset.path)
-                            .is_some_and(|format| format.is_video()),
-                        marked: self.inbox.selected.contains(&asset.path),
-                    }
-                })
-                .collect::<Vec<_>>(),
-        );
-        self.publish_inbox_selection();
-    }
-
-    fn show_inbox(&mut self, queue: ActionQueue) {
-        if self.inbox.window.is_none() {
-            let window = match InboxWindow::new() {
-                Ok(window) => window,
-                Err(error) => {
-                    self.toast(format!("无法打开待收录窗口：{error}"), true);
-                    return;
-                }
-            };
-            window.set_items(ModelRc::new(Rc::clone(&self.inbox.model)));
-            let app = window.global::<App>();
-            let q = Rc::clone(&queue);
-            window.on_command(move |cmd, id| push(&q, move |state| state.inbox_command(&cmd, id)));
-            let q = Rc::clone(&queue);
-            window.on_select(move |row, mode| push(&q, move |state| state.inbox_select(row, mode)));
-            let q = Rc::clone(&queue);
-            window.on_viewport(move |first, end| {
-                push(&q, move |state| {
-                    state.inbox.visible = first.max(0) as usize
-                        ..(end.max(first).max(0) as usize).min(first.max(0) as usize + 64);
-                    state.request_inbox_thumbnails();
-                })
-            });
-            let q = Rc::clone(&queue);
-            window.on_dismiss(move || push(&q, UiState::hide_inbox));
-            let q = Rc::clone(&queue);
-            window.window().on_close_requested(move || {
-                push(&q, UiState::hide_inbox);
-                slint::CloseRequestResponse::KeepWindowShown
-            });
-            let q = Rc::clone(&queue);
-            app.on_confirm_accepted(move || push(&q, UiState::confirm_inbox_move));
-            let q = Rc::clone(&queue);
-            app.on_confirm_canceled(move || push(&q, UiState::cancel_inbox_move));
-            let q = Rc::clone(&queue);
-            app.on_video_command(move |cmd, value| {
-                push(&q, move |state| {
-                    if let Some(video) = &state.inbox.video
-                        && let Err(error) = video.command(&cmd, value)
-                    {
-                        state.inbox_status(error, true);
-                    }
-                })
-            });
-            app.on_file_action(move |_, _| {
-                push(&queue, |state| {
-                    if let Some(asset) = &state.inbox.preview
-                        && let Err(error) = crate::native::open_with(&asset.path)
-                        && let Some(window) = &state.inbox.window
-                    {
-                        window.global::<App>().set_video_error(error.into());
-                    }
-                })
-            });
-            self.inbox.window = Some(window);
-        }
-        let window = self.inbox.window.as_ref().unwrap();
-        let app = self.ui.global::<App>();
-        let theme = self.ui.global::<Theme>();
-        let inbox_theme = window.global::<Theme>();
-        inbox_theme.set_dark(theme.get_dark());
-        inbox_theme.set_low_power(theme.get_low_power());
-        inbox_theme.set_font(theme.get_font());
-        window.set_has_watch(app.get_watch_directories().row_count() > 0);
-        self.rebuild_inbox_model();
-        if let Err(error) = window.show() {
-            self.toast(format!("无法显示待收录窗口：{error}"), true);
-            return;
-        }
-        crate::native::set_window_shadow(window.window(), true);
-        window.window().set_minimized(false);
-        let _ = window
-            .window()
-            .with_winit_window(|native| native.focus_window());
-        if self.inbox.visible.is_empty() {
-            self.inbox.visible = 0..16;
-        }
-        self.request_inbox_thumbnails();
-    }
-
-    pub(super) fn hide_inbox(&mut self) {
-        self.close_inbox_preview();
-        self.cancel_inbox_move();
-        if let Some(window) = &self.inbox.window {
-            let _ = window.hide();
-        }
-        self.inbox.visible = 0..0;
-        self.inbox.thumbnails.clear();
-        self.inbox.model.set_vec(Vec::new());
-    }
-
-    fn inbox_status(&mut self, message: String, error: bool) {
-        if let Some(window) = &self.inbox.window {
-            window.set_status(message.clone().into());
-            window.set_status_error(error);
-            if window.window().is_visible() {
-                return;
-            }
-        }
-        if !message.is_empty() {
-            self.toast(message, error);
-        }
-    }
-
-    fn inbox_command(&mut self, command: &str, index: i32) {
-        match command {
-            "add" => self.add_watch_directory(),
-            "escape" if self.inbox.preview.is_some() => self.close_inbox_preview(),
-            "escape" if !self.inbox.selected.is_empty() => {
-                self.set_inbox_selection(HashSet::new());
-            }
-            "escape" => self.hide_inbox(),
-            "close-preview" => self.close_inbox_preview(),
-            "preview" => self.preview_inbox_asset(index),
-            "select-all" => {
-                self.set_inbox_selection(self.inbox.indexes.keys().cloned().collect());
-            }
-            "pick-target" => self.pick_inbox_target(),
-            _ => {}
-        }
-    }
-
-    fn inbox_select(&mut self, index: i32, mode: i32) {
-        let Ok(index) = usize::try_from(index) else {
-            return;
-        };
-        let Some(asset) = self.inbox.assets.get(index) else {
-            return;
-        };
-        let path = asset.path.clone();
-        self.inbox.cursor = Some(path.clone());
-        if mode == 3 {
-            self.publish_inbox_selection();
-            return;
-        }
-        let selected = if mode == 2 {
-            let anchor = self
-                .inbox
-                .anchor
-                .as_ref()
-                .and_then(|path| self.inbox.indexes.get(path))
-                .copied()
-                .unwrap_or(index);
-            self.inbox.assets[anchor.min(index)..=anchor.max(index)]
-                .iter()
-                .map(|asset| asset.path.clone())
-                .collect()
-        } else {
-            self.inbox.anchor = Some(path.clone());
-            if mode == 1 {
-                let mut selected = self.inbox.selected.clone();
-                if !selected.remove(&path) {
-                    selected.insert(path);
-                }
-                selected
-            } else {
-                HashSet::from([path])
-            }
-        };
-        self.set_inbox_selection(selected);
-    }
-
-    fn set_inbox_selection(&mut self, selected: HashSet<PathBuf>) {
-        for path in selected.symmetric_difference(&self.inbox.selected) {
-            if let Some(&index) = self.inbox.indexes.get(path)
-                && let Some(mut row) = self.inbox.model.row_data(index)
-            {
-                row.marked = selected.contains(path);
-                self.inbox.model.set_row_data(index, row);
-            }
-        }
-        self.inbox.selected = selected;
-        self.publish_inbox_selection();
-    }
-
-    fn publish_inbox_selection(&self) {
-        if let Some(window) = &self.inbox.window {
-            let cursor = self
-                .inbox
-                .cursor
-                .as_ref()
-                .and_then(|path| self.inbox.indexes.get(path))
-                .copied();
-            window.set_cursor(cursor.map_or(-1, |index| index as i32));
-            window.set_selected_count(self.inbox.selected.len().min(i32::MAX as usize) as i32);
-        }
-    }
-
-    fn request_inbox_thumbnails(&mut self) {
-        if self
-            .inbox
-            .window
-            .as_ref()
-            .is_none_or(|window| !window.window().is_visible() || window.get_preview_open())
-        {
-            return;
-        }
-        let visible = self.inbox.visible.start.min(self.inbox.assets.len())
-            ..self.inbox.visible.end.min(self.inbox.assets.len());
-        for (path, _) in self.inbox.thumbnails.extract_if(|path, _| {
-            self.inbox
-                .indexes
-                .get(path)
-                .is_none_or(|index| !visible.contains(index))
-        }) {
-            if let Some(&index) = self.inbox.indexes.get(&path)
-                && let Some(mut row) = self.inbox.model.row_data(index)
-            {
-                row.thumb = slint::Image::default();
-                self.inbox.model.set_row_data(index, row);
-            }
-        }
-        if self.inbox.loading_thumbnails {
-            return;
-        }
-        let pending: Vec<_> = self.inbox.assets[visible]
-            .iter()
-            .filter(|asset| {
-                self.inbox
-                    .thumbnails
-                    .get(&asset.path)
-                    .is_none_or(|(version, _)| *version != asset.version)
-            })
-            .take(16)
-            .cloned()
-            .collect();
-        if pending.is_empty() {
-            return;
-        }
-        let core = Arc::clone(&self.core);
-        let started = std::thread::Builder::new()
-            .name("gimage-intake-thumbnails".into())
-            .spawn(move || {
-                let images = pending
-                    .into_iter()
-                    .map(|asset| {
-                        let thumbnail = inbox_thumbnail(&core, &asset);
-                        (asset, thumbnail)
-                    })
-                    .collect();
-                core.emit(AppEvent::InboxThumbnails(images));
-            });
-        self.inbox.loading_thumbnails = started.is_ok();
-    }
-
-    pub(super) fn inbox_thumbnails(
-        &mut self,
-        images: Vec<(Asset, Option<Arc<gimage_core::RgbaImage>>)>,
-    ) {
-        self.inbox.loading_thumbnails = false;
-        if self
-            .inbox
-            .window
-            .as_ref()
-            .is_none_or(|window| !window.window().is_visible())
-        {
-            return;
-        }
-        for (asset, image) in images {
-            let Some(&index) = self.inbox.indexes.get(&asset.path) else {
-                continue;
-            };
-            if self.inbox.assets[index].version != asset.version
-                || !self.inbox.visible.contains(&index)
-            {
-                continue;
-            }
-            let image = image.as_deref().map(to_slint_image);
-            if let Some(mut row) = self.inbox.model.row_data(index) {
-                row.thumb = image.clone().unwrap_or_default();
-                self.inbox.model.set_row_data(index, row);
-            }
-            self.inbox
-                .thumbnails
-                .insert(asset.path, (asset.version, image));
-        }
-        self.request_inbox_thumbnails();
-    }
-
-    fn preview_inbox_asset(&mut self, index: i32) {
-        let Some(asset) = usize::try_from(index)
-            .ok()
-            .and_then(|index| self.inbox.assets.get(index))
-            .cloned()
-        else {
-            return;
-        };
-        if self.inbox.in_flight.contains_key(&asset.path) {
-            return;
-        }
-        let Some(window) = &self.inbox.window else {
-            return;
-        };
-        self.inbox.preview_revision = self.inbox.preview_revision.wrapping_add(1);
-        let revision = self.inbox.preview_revision;
-        let video =
-            ImageFormat::from_media_path(&asset.path).is_some_and(|format| format.is_video());
-        window.set_preview_name(file_name_of(&asset.path).into());
-        window.set_preview_status("正在加载…".into());
-        window.set_preview_open(true);
-        window.set_preview_video(video);
-        self.inbox.cursor = Some(asset.path.clone());
-        self.inbox.preview = Some(asset.clone());
-        if video {
-            let app = window.global::<App>();
-            app.set_video_error("".into());
-            app.set_video_playing(false);
-            app.set_video_time(0.0);
-            app.set_video_duration(0.0);
-            match crate::video::Player::open(window.window(), &asset.path) {
-                Ok(player) => self.inbox.video = Some(player),
-                Err(error) => app.set_video_error(format!("无法播放视频：{error}").into()),
-            }
-        } else {
-            let core = Arc::clone(&self.core);
-            if let Err(error) = std::thread::Builder::new()
-                .name("gimage-intake-preview".into())
-                .spawn(move || {
-                    let result = core
-                        .engine
-                        .render(&asset.path, &EditParams::default(), Some(PREVIEW_EDGE))
-                        .map(|image| pixel_buffer(&image))
-                        .map_err(|error| error.user_message());
-                    core.emit(AppEvent::InboxPreview { revision, result });
-                })
-            {
-                window.set_preview_status(format!("无法加载预览：{error}").into());
-            }
-        }
-        self.publish_inbox_selection();
-    }
-
-    pub(super) fn inbox_preview(
-        &mut self,
-        revision: u64,
-        result: Result<slint::SharedPixelBuffer<slint::Rgba8Pixel>, String>,
-    ) {
-        if revision != self.inbox.preview_revision || self.inbox.preview.is_none() {
-            return;
-        }
-        if let Some(window) = &self.inbox.window {
-            match result {
-                Ok(image) => {
-                    window.set_preview_image(slint::Image::from_rgba8(image));
-                    window.set_preview_status("".into());
-                }
-                Err(error) => window.set_preview_status(error.into()),
-            }
-        }
-    }
-
-    fn close_inbox_preview(&mut self) {
-        self.inbox.preview = None;
-        self.inbox.video = None;
-        if let Some(window) = &self.inbox.window {
-            window.set_preview_open(false);
-            window.set_preview_image(slint::Image::default());
-        }
-    }
-
-    pub(super) fn update_inbox_video(&mut self) {
-        let Some(window) = &self.inbox.window else {
-            return;
-        };
-        if let Some(player) = &mut self.inbox.video
-            && let Err(error) =
-                player.update(&window.global::<App>(), window.window().scale_factor())
-        {
-            self.inbox.video = None;
-            window
-                .global::<App>()
-                .set_video_error(format!("无法播放视频：{error}").into());
-        }
-    }
-
-    fn pick_inbox_target(&mut self) {
-        if self.inbox.selected.is_empty()
-            || !self.inbox.in_flight.is_empty()
-            || self.inbox.pending_move.is_some()
-        {
-            return;
-        }
-        let settings = self.core.settings_snapshot();
-        let Some(root) = settings.library_roots.iter().find(|path| path.is_dir()) else {
-            self.inbox_status("请先添加可访问的资源库。".into(), true);
-            return;
-        };
-        let current = self.core.current_session().filter(|session| {
-            session.temporary_catalog.is_none()
-                && settings
-                    .library_roots
+            .map(|config| {
+                let count = self
+                    .inbox
+                    .assets
                     .iter()
-                    .any(|root| session.path.starts_with(root))
-        });
-        let Some(destination) = rfd::FileDialog::new()
-            .set_title("选择资源库内的目标文件夹")
-            .set_directory(
-                current
-                    .as_ref()
-                    .map_or(root.as_path(), |session| &session.path),
-            )
-            .pick_folder()
-        else {
+                    .filter(|asset| intake_watch::in_scope(config, &asset.path))
+                    .count();
+                FolderRow {
+                    id: 0,
+                    name: file_name_of(&config.path).into(),
+                    path: display_path(&config.path).into(),
+                    count: count.min(i32::MAX as usize) as i32,
+                }
+            })
+            .collect();
+        let app = self.ui.global::<App>();
+        if !app.get_inbox_folders().iter().eq(rows.iter().cloned()) {
+            app.set_inbox_folders(ModelRc::new(VecModel::from(rows)));
+        }
+    }
+
+    pub(super) fn refresh_inbox_browser(&mut self) {
+        if self.page != 0
+            || self.inbox.loading.is_some()
+            || self.inbox.is_moving()
+            || self.inbox.contents_revision == self.inbox.displayed_revision
+        {
             return;
+        }
+        if let Some(path) = self.current_inbox_path() {
+            self.open_inbox_folder(path, None, true);
+        }
+    }
+
+    pub(super) fn browsing_inbox(&self) -> bool {
+        !self.ui.global::<App>().get_inbox_path().is_empty()
+    }
+
+    pub(super) fn current_inbox_path(&self) -> Option<PathBuf> {
+        let display = self.ui.global::<App>().get_inbox_path();
+        self.core
+            .settings
+            .read()
+            .watch_directories
+            .iter()
+            .find(|config| display_path(&config.path) == display.as_str())
+            .map(|config| config.path.clone())
+    }
+
+    pub(super) fn filter_inbox_hidden(&self, root: &Path, filter: &mut ImageFilter) {
+        filter.excluded_paths = if self.ui.global::<App>().get_show_hidden_assets() {
+            Vec::new()
+        } else {
+            self.core
+                .settings
+                .read()
+                .hidden_assets
+                .iter()
+                .filter(|path| path.starts_with(root))
+                .cloned()
+                .collect()
         };
-        let destination = match valid_target(&settings, &destination) {
-            Ok(path) => path,
-            Err(error) => {
-                self.inbox_status(error, true);
-                return;
-            }
+    }
+
+    pub(super) fn open_inbox_folder(
+        &mut self,
+        path: PathBuf,
+        position: Option<usize>,
+        refresh: bool,
+    ) {
+        if self.saving.is_some()
+            || self.pending_confirm.is_some()
+            || self.confirm_editor_leave(EditorDestination::Inbox(path.clone()))
+        {
+            return;
+        }
+        if !refresh && position.is_none() && self.current_inbox_path().as_ref() == Some(&path) {
+            self.close_browser_preview();
+            self.set_page(0);
+            return;
+        }
+        let Some(config) = self
+            .core
+            .settings
+            .read()
+            .watch_directories
+            .iter()
+            .find(|config| config.path == path)
+            .cloned()
+        else {
+            self.toast("此待收录目录已从监控列表移除。".into(), true);
+            return;
         };
         let assets: Vec<_> = self
             .inbox
             .assets
             .iter()
-            .filter(|asset| self.inbox.selected.contains(&asset.path))
+            .filter(|asset| intake_watch::in_scope(&config, &asset.path))
+            .cloned()
+            .collect();
+        self.drop_request = self.drop_request.wrapping_add(1);
+        let request = self.drop_request;
+        let revision = self.inbox.contents_revision;
+        let generation = self.generation;
+        let page = self.page;
+        let core = Arc::clone(&self.core);
+        let sort = self.browser.sort.clone();
+        let mut filter = if refresh {
+            self.browser.filter.clone()
+        } else {
+            ImageFilter::default()
+        };
+        self.filter_inbox_hidden(&path, &mut filter);
+        let started = std::thread::Builder::new()
+            .name("gimage-inbox-browser".into())
+            .spawn(move || {
+                let result = build_inbox_session(&core, path, assets, sort, filter);
+                core.emit(AppEvent::InboxBrowserReady(InboxBrowserReady {
+                    request,
+                    revision,
+                    generation,
+                    page,
+                    position,
+                    refresh,
+                    result,
+                }));
+            });
+        match started {
+            Ok(_) => self.inbox.loading = Some(request),
+            Err(error) => {
+                self.inbox.displayed_revision = revision;
+                self.toast(format!("无法读取待收录目录：{error}"), true);
+            }
+        }
+    }
+
+    pub(super) fn inbox_browser_ready(&mut self, ready: InboxBrowserReady) {
+        let InboxBrowserReady {
+            request,
+            revision,
+            generation,
+            page,
+            position,
+            refresh,
+            result,
+        } = ready;
+        if self.inbox.loading == Some(request) {
+            self.inbox.loading = None;
+        }
+        if request != self.drop_request
+            || generation != self.generation
+            || page != self.page
+            || self.saving.is_some()
+            || self.pending_confirm.is_some()
+        {
+            return;
+        }
+        self.inbox.displayed_revision = revision;
+        let (session, items) = match result {
+            Ok(result) => result,
+            Err(error) => {
+                self.toast(error, true);
+                return;
+            }
+        };
+        if !self
+            .core
+            .settings
+            .read()
+            .watch_directories
+            .iter()
+            .any(|config| config.path == session.path)
+        {
+            return;
+        }
+        let selected = refresh
+            .then(|| self.browser.selected)
+            .flatten()
+            .and_then(|id| actions::image_meta_for(&self.core, id))
+            .map(|meta| meta.path);
+        let marked = if refresh && !self.browser.marked.is_empty() {
+            self.selection_paths(None)
+        } else {
+            Vec::new()
+        };
+        let catalog = self.core.catalog_for(&session);
+        let find = |path: &Path| {
+            catalog
+                .image_at_path(path)
+                .ok()
+                .flatten()
+                .map(|meta| meta.id)
+        };
+        let selected = selected.as_deref().and_then(find);
+        let marked = marked.iter().filter_map(|path| find(path)).collect();
+        drop(catalog);
+        if !refresh {
+            self.record_inbox_folder(&session.path, position);
+        }
+        self.show_temporary_browser(session, items, true);
+        self.set_marked(marked);
+        if let Some(id) = selected {
+            self.select(id);
+        }
+        if position.is_some() {
+            self.show_current_history_preview();
+        }
+    }
+
+    pub(super) fn move_inbox_selection(&mut self, paths: Vec<PathBuf>, destination: PathBuf) {
+        if self.inbox.is_moving() {
+            return;
+        }
+        let selected: HashSet<_> = paths.iter().collect();
+        let assets: Vec<_> = self
+            .inbox
+            .assets
+            .iter()
+            .filter(|asset| selected.contains(&asset.path))
             .cloned()
             .collect();
         if assets.is_empty() {
+            self.toast("所选素材已不在待收录列表中。".into(), true);
             return;
         }
-        if let Some(window) = &self.inbox.window {
-            let app = window.global::<App>();
-            app.set_confirm_title("移动素材".into());
-            app.set_confirm_body(
-                format!(
-                    "将 {} 个素材移动到\n{}",
-                    assets.len(),
-                    display_path(&destination)
-                )
-                .into(),
-            );
-            app.set_confirm_label("移动".into());
-            app.set_confirm_open(true);
-        }
-        self.inbox.pending_move = Some((assets, destination));
-    }
-
-    fn cancel_inbox_move(&mut self) {
-        self.inbox.pending_move = None;
-        if let Some(window) = &self.inbox.window {
-            window.global::<App>().set_confirm_open(false);
-        }
-    }
-
-    fn confirm_inbox_move(&mut self) {
-        let pending = self.inbox.pending_move.take();
-        self.cancel_inbox_move();
-        let Some((assets, destination)) = pending else {
-            return;
-        };
         let in_flight = assets
             .iter()
             .map(|asset| (asset.path.clone(), asset.version))
             .collect();
         if self.queue_intake_move(assets, destination) {
             self.inbox.in_flight = in_flight;
-            self.inbox_status(String::new(), false);
-            if let Some(window) = &self.inbox.window {
-                window.set_busy(true);
-            }
-        } else {
-            self.inbox_status("无法安排移动，请重试。".into(), true);
         }
     }
 
-    pub(super) fn inbox_move_finished(&mut self, result: &FileOperationResult) {
-        if let Some(window) = &self.inbox.window {
-            window.set_busy(false);
+    pub(super) fn replay_inbox_paths(&mut self, moves: &[(PathBuf, PathBuf)]) {
+        if moves.is_empty() {
+            return;
         }
+        let mut assets = self.inbox.assets.clone();
+        for (old, path) in moves {
+            if let Some(index) = assets.iter().position(|asset| asset.path == *old) {
+                let moved = assets.remove(index);
+                self.inbox.removed.insert(moved.path, moved.version);
+            }
+            self.inbox.removed.remove(path);
+            if let Some(config) = self
+                .core
+                .settings
+                .read()
+                .watch_directories
+                .iter()
+                .filter(|config| intake_watch::in_scope(config, path))
+                .max_by_key(|config| config.path.components().count())
+                && let Some(version) = intake_watch::ready_version(path)
+                && !assets.iter().any(|asset| asset.path == *path)
+            {
+                assets.push(Asset {
+                    path: path.clone(),
+                    source: config.path.clone(),
+                    version,
+                });
+            }
+        }
+        assets.sort_unstable_by(|a, b| {
+            b.version
+                .1
+                .cmp(&a.version.1)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        self.replace_inbox_assets(assets);
+    }
+
+    pub(super) fn inbox_move_finished(&mut self, result: &FileOperationResult) {
         for (old, _) in &result.moves {
             if let Some(version) = self.inbox.in_flight.remove(old) {
                 self.inbox.removed.insert(old.clone(), version);
@@ -720,17 +473,76 @@ impl UiState {
         }
         self.inbox.in_flight.clear();
         if !result.moves.is_empty() {
-            let mut current = std::mem::take(&mut self.inbox.assets);
-            current.retain(|asset| self.inbox.removed.get(&asset.path) != Some(&asset.version));
-            self.replace_inbox_assets(current);
+            let previous = self.inbox.assets.len();
+            self.inbox
+                .assets
+                .retain(|asset| self.inbox.removed.get(&asset.path) != Some(&asset.version));
+            if self.inbox.assets.len() != previous {
+                self.inbox.contents_revision = self.inbox.contents_revision.wrapping_add(1);
+                self.publish_inbox_folders();
+            }
         }
-        let (message, error) = match &result.error {
-            Some(error) if result.moves.is_empty() => (error.clone(), true),
-            Some(error) => (format!("已移动 {} 个。{error}", result.moves.len()), true),
-            None => (format!("已移动 {} 个素材", result.moves.len()), false),
-        };
-        self.inbox_status(message, error);
+        if let Some(error) = &result.error {
+            self.toast(error.clone(), true);
+        } else {
+            self.toast(format!("已移动 {} 个待收录素材", result.moves.len()), false);
+        }
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct InboxBrowserReady {
+    request: u64,
+    revision: u64,
+    generation: u64,
+    page: i32,
+    position: Option<usize>,
+    refresh: bool,
+    result: Result<(FolderSession, Vec<ImageMeta>), String>,
+}
+
+fn build_inbox_session(
+    core: &AppCore,
+    path: PathBuf,
+    assets: Vec<Asset>,
+    sort: SortSpec,
+    filter: ImageFilter,
+) -> Result<(FolderSession, Vec<ImageMeta>), String> {
+    let files: Vec<_> = assets
+        .into_iter()
+        .filter_map(|asset| {
+            Some(ScannedFile {
+                format: ImageFormat::from_media_path(&asset.path)?,
+                size_bytes: asset.version.0,
+                modified_ns: asset
+                    .version
+                    .1
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |time| time.as_nanos().min(i64::MAX as u128) as i64),
+                path: asset.path,
+            })
+        })
+        .collect();
+    let offset = core
+        .reserve_temp_image_ids(files.len())
+        .ok_or("临时列表编号已用完，请重新启动应用")?;
+    let (catalog, id) =
+        Catalog::from_file_list_at(&path, files, offset).map_err(|error| error.to_string())?;
+    let first = catalog
+        .images_page(id, &sort, &filter, 0, actions::PAGE_SIZE)
+        .map_err(|error| error.to_string())?;
+    Ok((
+        FolderSession {
+            id,
+            path,
+            generation: 0,
+            sort,
+            filter,
+            total: first.total,
+            temporary_catalog: Some(Arc::new(parking_lot::Mutex::new(catalog))),
+        },
+        first.items,
+    ))
 }
 
 fn watch_row(config: &WatchDirectory, status: WatchStatus) -> WatchDirectoryRow {
@@ -746,31 +558,6 @@ fn watch_row(config: &WatchDirectory, status: WatchStatus) -> WatchDirectoryRow 
         }
         .into(),
     }
-}
-
-fn inbox_thumbnail(core: &AppCore, asset: &Asset) -> Option<Arc<gimage_core::RgbaImage>> {
-    let px = core.settings.read().thumbnail_px;
-    let ns = asset
-        .version
-        .1
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |time| time.as_nanos().min(i64::MAX as u128) as i64);
-    let key = gimage_cache::ThumbKey::for_path(&asset.path, asset.version.0, ns, px);
-    if let Some(image) = core.cache.get(&key) {
-        return Some(image);
-    }
-    let epoch = core.cache.epoch();
-    let video = ImageFormat::from_media_path(&asset.path).is_some_and(|format| format.is_video());
-    let image = Arc::new(if video {
-        crate::video::thumbnail(&asset.path, px)?
-    } else {
-        core.engine.thumbnail(&asset.path, px).ok()?
-    });
-    if intake_watch::asset_version(&asset.path) != Some(asset.version) {
-        return None;
-    }
-    core.cache.put_memory(&key, Arc::clone(&image), epoch);
-    Some(image)
 }
 
 fn valid_target(settings: &Settings, destination: &Path) -> Result<PathBuf, String> {
@@ -852,9 +639,20 @@ pub(super) fn move_assets(
 pub(super) fn wire(window: &MainWindow, queue: &ActionQueue) {
     let app = window.global::<App>();
     let q = Rc::clone(queue);
-    app.on_open_inbox(move || {
-        let actions = Rc::clone(&q);
-        push(&q, move |state| state.show_inbox(actions));
+    app.on_browse_inbox(move |path| {
+        push(&q, move |state| {
+            let config = state
+                .core
+                .settings
+                .read()
+                .watch_directories
+                .iter()
+                .find(|config| display_path(&config.path) == path.as_str())
+                .cloned();
+            if let Some(config) = config {
+                state.open_inbox_folder(config.path, None, false);
+            }
+        })
     });
     let q = Rc::clone(queue);
     app.on_add_watch_directory(move || push(&q, UiState::add_watch_directory));
@@ -873,6 +671,140 @@ pub(super) fn wire(window: &MainWindow, queue: &ActionQueue) {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn main_browser_switches_inbox_sources_and_replays_preview_and_move() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = MainWindow::new().unwrap();
+        ui.show().unwrap();
+        let app = ui.global::<App>();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let incoming = base.join("incoming");
+        let empty = base.join("empty");
+        let library = base.join("library");
+        for path in [&incoming, &empty, &library] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let asset = incoming.join("photo.png");
+        std::fs::write(&asset, b"test image").unwrap();
+        let (events, event_rx) = crossbeam_channel::unbounded();
+        let (thumbs, _thumb_rx) = crossbeam_channel::unbounded();
+        let (renders, _render_rx) = crossbeam_channel::unbounded();
+        let (probes, _probe_rx) = crossbeam_channel::unbounded();
+        let settings = Settings {
+            library_roots: vec![library.clone()],
+            ..Default::default()
+        };
+        let core = Arc::new(AppCore::new(
+            Arc::new(gimage_engine::RustImageEngine::new(Default::default())),
+            Arc::new(gimage_cache::ThumbnailCache::new(base.join("cache"), 1024 * 1024).unwrap()),
+            Catalog::open_in_memory().unwrap(),
+            settings,
+            events,
+            event_rx,
+            thumbs,
+            renders,
+            probes,
+            base,
+        ));
+        let mut state = UiState::new(Arc::clone(&core), &ui);
+        let queue: ActionQueue = Rc::new(RefCell::new(Default::default()));
+        super::super::wire(&ui, Rc::clone(&queue));
+        let mut settings = core.settings_snapshot();
+        settings.watch_directories = [&incoming, &empty]
+            .into_iter()
+            .map(|path| WatchDirectory {
+                path: path.clone(),
+                recursive: true,
+            })
+            .collect();
+        core.update_settings(settings.clone());
+        state.inbox_changed(
+            0,
+            WatchSnapshot {
+                directories: settings
+                    .watch_directories
+                    .into_iter()
+                    .map(|config| (config, WatchStatus::Watching))
+                    .collect(),
+                assets: vec![Asset {
+                    path: asset.clone(),
+                    source: incoming.clone(),
+                    version: file_version(&asset).unwrap(),
+                }],
+            },
+        );
+        let pump_until = |state: &mut UiState, ready: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                loop {
+                    let action = queue.borrow_mut().pop_front();
+                    let Some(action) = action else {
+                        break;
+                    };
+                    action(state);
+                }
+                state.tick();
+                if ready() {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "browser update timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        app.invoke_browse_inbox(display_path(&incoming).into());
+        pump_until(&mut state, &|| {
+            app.get_total_images() == 1 && app.get_library_tree().row_count() > 0
+        });
+        let original_id = app
+            .get_grid_rows()
+            .row_data(0)
+            .unwrap()
+            .cells
+            .row_data(0)
+            .unwrap()
+            .id;
+        app.invoke_cell_clicked(original_id, 0);
+        app.invoke_browser_key("preview".into(), 0);
+        pump_until(&mut state, &|| app.get_page() == 1);
+        app.invoke_folder_navigation("back".into());
+        pump_until(&mut state, &|| app.get_page() == 0);
+        assert!(app.get_can_go_forward());
+        app.invoke_folder_navigation("forward".into());
+        pump_until(&mut state, &|| app.get_page() == 1);
+        assert_eq!(app.get_preview_title(), "photo.png");
+
+        app.invoke_browse_inbox(display_path(&empty).into());
+        pump_until(&mut state, &|| app.get_inbox_path() == display_path(&empty));
+        assert_eq!(app.get_total_images(), 0);
+        app.invoke_folder_navigation("back".into());
+        pump_until(&mut state, &|| {
+            app.get_page() == 1 && app.get_inbox_path() == display_path(&incoming)
+        });
+        app.invoke_folder_navigation("back".into());
+        pump_until(&mut state, &|| app.get_page() == 0);
+
+        state.drop_on_library(vec![asset.clone()], &display_path(&library), true);
+        pump_until(&mut state, &|| {
+            app.get_total_images() == 0 && !app.get_file_history_busy()
+        });
+        let destination = library.join("photo.png");
+        assert!(destination.exists());
+        assert!(app.get_file_undo_label().contains("photo.png"));
+        app.invoke_file_history_action("undo".into());
+        pump_until(&mut state, &|| {
+            app.get_total_images() == 1 && !app.get_file_history_busy()
+        });
+        assert!(asset.exists());
+        assert!(!destination.exists());
+        app.invoke_file_history_action("redo".into());
+        pump_until(&mut state, &|| {
+            app.get_total_images() == 0 && !app.get_file_history_busy()
+        });
+        assert!(destination.exists());
+    }
 
     #[test]
     fn intake_move_keeps_the_existing_asset_and_reports_changed_sources() {

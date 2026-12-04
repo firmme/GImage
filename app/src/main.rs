@@ -5,6 +5,7 @@ mod core;
 mod events;
 mod folder_watch;
 mod intake_watch;
+mod file_history;
 mod marks;
 mod native;
 mod preview_buffer;

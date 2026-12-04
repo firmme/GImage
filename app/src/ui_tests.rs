@@ -1286,35 +1286,64 @@ fn pinned_library_row_is_keyboard_accessible_and_is_a_drop_target() {
 }
 
 #[test]
-fn inbox_can_select_a_row_and_toggle_preview_with_space() {
-    let _main = window();
-    let inbox = crate::InboxWindow::new().unwrap();
-    inbox.window().set_size(PhysicalSize::new(820, 590));
-    inbox.set_items(ModelRc::new(VecModel::from(vec![crate::InboxRow {
-        name: "Incoming.png".into(), source: "Incoming".into(), ..Default::default()
+fn inbox_rows_show_counts_and_select_the_watched_directory() {
+    let window = window();
+    let app = window.global::<App>();
+    app.set_inbox_folders(ModelRc::new(VecModel::from(vec![crate::FolderRow {
+        name: "Incoming".into(), path: "D:/Incoming".into(), count: 7, ..Default::default()
     }])));
-    let weak = inbox.as_weak();
-    inbox.on_select(move |row, _| {
-        if let Some(inbox) = weak.upgrade() { inbox.set_cursor(row); }
-    });
-    let weak = inbox.as_weak();
-    let commands = Rc::new(RefCell::new(Vec::new()));
-    let observed = Rc::clone(&commands);
-    inbox.on_command(move |command, row| {
-        if let Some(inbox) = weak.upgrade() {
-            if command == "preview" { inbox.set_preview_open(true); }
-            if command == "close-preview" { inbox.set_preview_open(false); }
-        }
-        observed.borrow_mut().push((command, row));
-    });
-    inbox.show().unwrap();
-    let row = ElementHandle::find_by_accessible_label(&inbox, "Incoming.png").next().unwrap();
+    let observed = Rc::new(RefCell::new(None));
+    let capture = Rc::clone(&observed);
+    app.on_browse_inbox(move |path| *capture.borrow_mut() = Some(path));
+    let row = ElementHandle::find_by_accessible_label(&window, "Incoming · 7 个文件").next().unwrap();
     row.mock_single_click(Button::Left);
-    assert_eq!(inbox.get_cursor(), 0);
-    for _ in 0..2 {
-        inbox.window().dispatch_event(WindowEvent::KeyPressed { text: " ".into() });
-        inbox.window().dispatch_event(WindowEvent::KeyReleased { text: " ".into() });
-    }
-    assert_eq!(*commands.borrow(), [("preview".into(), 0), ("close-preview".into(), 0)]);
-    assert!(!inbox.get_preview_open());
+    assert_eq!(*observed.borrow(), Some("D:/Incoming".into()));
+}
+
+
+#[test]
+fn inline_directory_rename_selects_the_name_and_only_commits_once_on_blur() {
+    let window = window();
+    let app = window.global::<App>();
+    let path = "D:/Artwork";
+    app.set_library_tree(ModelRc::new(VecModel::from(vec![LibraryRow {
+        name: "Artwork".into(), path: path.into(), available: true, ..Default::default()
+    }])));
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let observed = Rc::clone(&calls);
+    app.on_tree_rename_accepted(move |path, name| observed.borrow_mut().push((path, name)));
+
+    app.set_tree_rename(path.into());
+    window.window().dispatch_event(WindowEvent::KeyPressed { text: "X".into() });
+    window.window().dispatch_event(WindowEvent::KeyReleased { text: "X".into() });
+    ElementHandle::find_by_accessible_label(&window, "添加待收录目录").next().unwrap().mock_single_click(Button::Left);
+    assert_eq!(*calls.borrow(), [(path.into(), "X".into())]);
+    assert!(app.get_tree_rename().is_empty());
+
+    app.set_tree_rename(path.into());
+    window.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+    assert!(app.get_tree_rename().is_empty());
+    assert_eq!(calls.borrow().len(), 1);
+}
+
+#[test]
+fn sidebar_section_divider_resizes_and_heading_collapses() {
+    let window = window();
+    let app = window.global::<App>();
+    app.set_recent_folders(ModelRc::new(VecModel::from((0..5).map(|index| crate::FolderRow {
+        name: format!("Recent {index}").into(),
+        path: format!("D:/Recent {index}").into(),
+        ..Default::default()
+    }).collect::<Vec<_>>())));
+    let inbox = ElementHandle::find_by_accessible_label(&window, "待收录").next().unwrap();
+    let at = inbox.absolute_position();
+    let start = LogicalPosition::new(at.x + 50.0, at.y - 3.0);
+    let original_tree_top = app.get_tree_top();
+    pointer(&window, Button::Left, start, LogicalPosition::new(start.x, start.y + 36.0));
+    assert!(app.get_recent_section_height() > 90.0);
+    assert!(app.get_tree_top() > original_tree_top);
+
+    ElementHandle::find_by_accessible_label(&window, "最近打开").next().unwrap().mock_single_click(Button::Left);
+    assert!(app.get_recent_collapsed());
+    assert!(app.get_tree_top() < original_tree_top);
 }

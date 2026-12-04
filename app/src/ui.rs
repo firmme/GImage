@@ -33,7 +33,7 @@ use rename_page::RenameState;
 #[path = "library.rs"]
 mod library;
 #[path = "inbox.rs"]
-mod inbox;
+pub(crate) mod inbox;
 #[path = "browser.rs"]
 mod browser;
 use browser::{BrowserState, Entry, FolderCovers, PreviewState, SelectionMode};
@@ -91,6 +91,7 @@ enum EditorDestination {
     Folder(PathBuf, bool),
     Image(PathBuf),
     Drop(Vec<PathBuf>),
+    Inbox(PathBuf),
     Exit,
 }
 
@@ -748,6 +749,10 @@ impl UiState {
     }
 
     fn open_folder_at(&mut self, path: PathBuf, new_root: bool) {
+        self.open_folder_visit(path, new_root, true);
+    }
+
+    fn open_folder_visit(&mut self, path: PathBuf, new_root: bool, record: bool) {
         if self.saving.is_some() || self.confirm_editor_leave(EditorDestination::Folder(path.clone(), new_root)) {
             return;
         }
@@ -762,7 +767,9 @@ impl UiState {
             return;
         }
         let path = path.canonicalize().unwrap_or(path);
-        self.record_folder(&path, new_root);
+        self.drop_request = self.drop_request.wrapping_add(1);
+        if record { self.record_folder(&path, new_root); }
+        else { self.locate_library(&path); self.sync_navigation(); }
         self.leave_conversion_if_open();
         self.leave_rename_if_open();
         self.set_marked(HashSet::new());
@@ -821,6 +828,7 @@ impl UiState {
             app.set_child_folder_scope("".into());
             app.set_show_descendants(false);
             app.set_temporary_browser(false);
+            app.set_inbox_path("".into());
             app.set_scanning(true);
             app.set_scan_status("正在扫描文件夹…".into());
             app.set_search_text("".into());
@@ -838,7 +846,7 @@ impl UiState {
 
     pub fn tick(&mut self) {
         self.update_video();
-        self.update_inbox_video();
+        self.refresh_inbox_browser();
         self.drain_events();
         let now = Instant::now();
         self.tick_conversion(now);
@@ -909,14 +917,21 @@ impl UiState {
             AppEvent::FolderMetadataReady { revision, folders } => self.finish_folder_metadata(revision, folders),
             AppEvent::TreeBranchesReady { serial, branches } => self.finish_tree_group(serial, branches),
             AppEvent::InboxChanged { revision, snapshot } => self.inbox_changed(revision, snapshot),
-            AppEvent::InboxThumbnails(images) => self.inbox_thumbnails(images),
-            AppEvent::InboxPreview { revision, result } => self.inbox_preview(revision, result),
-            AppEvent::FileOperationFinished { generation, result, changes, intake } => {
+            AppEvent::InboxBrowserReady(ready) => self.inbox_browser_ready(ready),
+            AppEvent::FileOperationFinished { generation, result, changes, intake, entry, replay } => {
+                let replay_label = replay.as_ref().map(|replay| replay.direction.label());
+                self.complete_file_history(entry, replay, result.count > 0);
                 if intake { self.inbox_move_finished(&result); }
+                else if replay_label.is_some() { self.replay_inbox_paths(&result.moves); }
                 let refresh = result.count > 0 || result.error.is_some();
-                let active = self.core.current_session().map(|session| session.path);
-                let relocated = active.as_ref().and_then(|path| result.moves.iter()
-                    .find_map(|(old, new)| library::remap_under(path, old, new)));
+                let session = self.core.current_session();
+                let active = session.as_ref().map(|session| session.path.clone());
+                let relocated = session.as_ref().filter(|session| session.temporary_catalog.is_none())
+                    .and_then(|session| result.moves.iter().find_map(|(old, new)| library::remap_under(&session.path, old, new)));
+                let preview_moved = self.page == 1 && result.moves.iter().any(|(old, _)| {
+                    let preview = PathBuf::from(self.ui.global::<App>().get_sel_path().as_str());
+                    preview.starts_with(PathBuf::from(display_path(old)))
+                });
                 for (old, new) in result.moves {
                     self.remap_library_paths(&old, &new);
                 }
@@ -924,12 +939,14 @@ impl UiState {
                     if let Some(error) = result.error {
                         self.toast(error, true);
                     } else if result.count > 0 {
-                        self.toast(format!("已处理 {} 个项目", result.count), false);
+                        self.toast(format!("已{} {} 个项目", replay_label.unwrap_or("处理"), result.count), false);
                     }
                 }
-                if self.page == 0 && let Some(path) = relocated {
+                if self.page <= 1 && let Some(path) = relocated {
+                    let previewing = self.page == 1;
                     self.invalidate_library_tree(changes);
-                    self.open_folder(path);
+                    self.open_folder_visit(path, false, false);
+                    if previewing { self.restore_preview_after_scan(); }
                 } else if refresh && self.page == 0 && generation == self.generation {
                     if let Some(path) = active.filter(|path| !path.is_dir())
                         && let Some(parent) = path.ancestors().skip(1).find(|path| path.is_dir())
@@ -941,6 +958,7 @@ impl UiState {
                     }
                 } else {
                     self.invalidate_library_tree(changes);
+                    if preview_moved { self.show_current_history_preview(); }
                 }
             }
             AppEvent::UpdateChecked(result) => self.update_checked(result),
@@ -1143,6 +1161,7 @@ impl UiState {
                     app.set_can_load_more((self.browser.loaded as u64) < total);
                     app.set_loading_more(false);
                 }
+                if offset == 0 { self.restore_navigation_preview(generation); }
             }
             AppEvent::PageFailed { generation, error } => {
                 if generation != self.generation {
@@ -1543,6 +1562,7 @@ impl UiState {
             EditorDestination::Folder(path, new_root) => self.open_folder_at(path, new_root),
             EditorDestination::Image(path) => self.open_image_path(path),
             EditorDestination::Drop(paths) => self.drop_paths(paths),
+            EditorDestination::Inbox(path) => self.open_inbox_folder(path, None, false),
             EditorDestination::Exit => self.request_exit(),
         }
     }
@@ -1636,7 +1656,6 @@ impl UiState {
         let pending = usize::from(!self.edit.params.is_identity())
             + self.drafts.values().filter(|draft| !draft.params.is_identity()).count();
         if pending == 0 {
-            self.hide_inbox();
             if let Some(window) = &self.settings_window {
                 let _ = window.hide();
             }
@@ -1661,7 +1680,6 @@ impl UiState {
         if let Some(window) = &self.settings_window {
             let _ = window.hide();
         }
-        self.hide_inbox();
         let _ = self.ui.hide();
     }
 
@@ -2466,7 +2484,10 @@ pub fn wire(ui: &MainWindow, queue: ActionQueue) {
         let queue = Rc::clone(&queue);
         app.on_page_requested(move |page| {
             let queue = Rc::clone(&queue);
-            push(&queue, move |s| s.set_page(page));
+            push(&queue, move |s| {
+                if page == 0 && s.page == 1 { s.close_browser_preview(); }
+                else { s.set_page(page); }
+            });
         });
     }
     {

@@ -881,6 +881,7 @@ impl UiState {
             height: 0,
             detail_requested: false,
         };
+        self.record_preview(meta.path.clone());
         self.page = 1;
         self.update_thumbnail_viewport(0..0);
         self.select(id);
@@ -1110,6 +1111,7 @@ impl UiState {
                 session.generation = self.generation;
                 session.sort = self.browser.sort.clone();
                 session.filter = self.browser.filter.clone();
+                if self.browsing_inbox() { self.filter_inbox_hidden(&session.path, &mut session.filter); }
                 self.core.set_session(Some(session));
                 actions::load_page(&self.core, self.generation, 0);
                 return;

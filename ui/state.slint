@@ -74,14 +74,6 @@ export struct WatchDirectoryRow {
     recursive: bool,
 }
 
-export struct InboxRow {
-    name: string,
-    source: string,
-    thumb: image,
-    video: bool,
-    marked: bool,
-}
-
 export struct ChildFolder {
     name: string,
     path: string,
@@ -138,9 +130,10 @@ export global App {
     in-out property <length> window-height: 860px;
     callback exit-requested();
 
-    in-out property <int> inbox-count: 0;
+    in-out property <[FolderRow]> inbox-folders: [];
+    in-out property <string> inbox-path: "";
+    callback browse-inbox(string);
     in-out property <[WatchDirectoryRow]> watch-directories: [];
-    callback open-inbox();
     callback add-watch-directory();
     callback remove-watch-directory(string);
     callback set-watch-recursive(string, bool);
@@ -208,6 +201,15 @@ export global App {
     in-out property <length> box-y: 0px;
     in-out property <length> box-width: 0px;
     in-out property <length> box-height: 0px;
+    in-out property <bool> recent-collapsed: false;
+    in-out property <bool> inbox-collapsed: false;
+    in-out property <bool> library-collapsed: false;
+    in-out property <bool> formats-collapsed: false;
+    in-out property <length> recent-section-height: 0px;
+    in-out property <length> inbox-section-height: 0px;
+    in-out property <length> library-section-height: 0px;
+    in-out property <length> format-section-height: 58px;
+    callback library-header-action(string);
     in-out property <[FolderRow]> recent-folders: [];
     in-out property <[LibraryRow]> libraries: [];
     in-out property <[LibraryRow]> library-tree: [];
@@ -231,6 +233,10 @@ export global App {
     callback tree-action(string, string);
     callback tree-rename-accepted(string, string);
     callback folder-navigation(string);
+    in-out property <string> file-undo-label: "";
+    in-out property <string> file-redo-label: "";
+    in-out property <bool> file-history-busy: false;
+    callback file-history-action(string);
     callback browser-key(string, int);
     callback drag-files(int);
     in-out property <string> file-rename: "";

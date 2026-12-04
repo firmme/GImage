@@ -1,44 +1,98 @@
 use super::*;
 use crate::LibraryRow;
 use crate::folder_watch::FolderChanges;
+use crate::file_history::{Direction, Entry as FileHistoryEntry, History, Replay};
 use std::path::Path;
 
 #[derive(Default)]
 pub(super) struct LibraryState {
     history: Vec<FolderVisit>,
     position: usize,
+    preview_to_restore: Option<(u64, PathBuf)>,
     expanded: HashSet<PathBuf>,
     tree: Vec<PathBuf>,
     tree_rows: Vec<LibraryRow>,
     tree_serial: u64,
     group_serial: u64,
+    expand_all: bool,
     tree_jobs: Option<crossbeam_channel::Sender<TreeRequest>>,
     tree_changes: FolderChanges,
     pub(super) drag: Vec<PathBuf>,
     name_operation: Option<NameOperation>,
     file_operations: Option<crossbeam_channel::Sender<FileJob>>,
+    file_history: History,
+    files_in_flight: usize,
 }
 
+#[derive(Clone)]
 struct FolderVisit {
     path: PathBuf,
     root: PathBuf,
+    source: BrowserSource,
+    preview: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+enum BrowserSource {
+    Library,
+    Inbox,
+    Temporary(crate::core::FolderSession),
+}
+
+impl FolderVisit {
+    fn same_source(&self, other: &Self) -> bool {
+        self.path == other.path && match (&self.source, &other.source) {
+            (BrowserSource::Library, BrowserSource::Library) | (BrowserSource::Inbox, BrowserSource::Inbox) => true,
+            (BrowserSource::Temporary(a), BrowserSource::Temporary(b)) => {
+                match (&a.temporary_catalog, &b.temporary_catalog) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
 }
 
 impl LibraryState {
+    fn current(&self) -> Option<&FolderVisit> {
+        self.history.get(self.position)
+    }
+
+    fn push_visit(&mut self, visit: FolderVisit) {
+        self.history.truncate(self.position + 1);
+        self.history.push(visit);
+        self.position = self.history.len() - 1;
+    }
+
     fn visit(&mut self, path: &Path, new_root: bool) {
-        let previous = self.history.get(self.position);
-        let root = previous.filter(|visit| !new_root && path.starts_with(&visit.root))
+        let root = self.current()
+            .filter(|visit| matches!(visit.source, BrowserSource::Library) && !new_root && path.starts_with(&visit.root))
             .map_or(path, |visit| visit.root.as_path()).to_owned();
-        if previous.is_none_or(|visit| visit.path != path || visit.root != root) {
-            self.history.truncate(self.position + 1);
-            self.history.push(FolderVisit { path: path.to_owned(), root });
-            self.position = self.history.len() - 1;
+        self.visit_source(path, root, BrowserSource::Library);
+    }
+
+    fn visit_source(&mut self, path: &Path, root: PathBuf, source: BrowserSource) {
+        let next = FolderVisit { path: path.to_owned(), root, source, preview: None };
+        if self.current().is_none_or(|visit| !visit.same_source(&next) || visit.root != next.root || visit.preview.is_some()) {
+            self.push_visit(next);
+        }
+    }
+
+    fn visit_preview(&mut self, path: PathBuf) {
+        let Some(mut visit) = self.current().cloned() else { return; };
+        if visit.preview.is_some() {
+            self.history[self.position].preview = Some(path);
+        } else {
+            visit.preview = Some(path);
+            self.push_visit(visit);
         }
     }
 
     fn parent_within_root<'a>(&self, path: &'a Path) -> Option<&'a Path> {
-        let root = &self.history.get(self.position)?.root;
-        path.parent().filter(|parent| parent.starts_with(root))
+        let visit = self.current()?;
+        if !matches!(visit.source, BrowserSource::Library) { return None; }
+        path.parent().filter(|parent| parent.starts_with(&visit.root))
     }
 }
 
@@ -57,6 +111,8 @@ struct FileJob {
 enum FileOperation {
     Transfer { paths: Vec<PathBuf>, destination: Option<PathBuf>, moving: bool },
     Rename { path: PathBuf, name: String },
+    CreateDirectory(PathBuf),
+    Replay { entry: FileHistoryEntry, direction: Direction },
     Intake { assets: Vec<crate::intake_watch::Asset>, destination: PathBuf },
 }
 
@@ -285,6 +341,11 @@ impl UiState {
 
     pub(super) fn record_folder(&mut self, path: &Path, new_root: bool) {
         self.library.visit(path, new_root);
+        self.locate_library(path);
+        self.sync_navigation();
+    }
+
+    pub(super) fn locate_library(&mut self, path: &Path) {
         let mut reveal = false;
         for root in self.core.settings_snapshot().library_roots {
             if path.starts_with(&root) {
@@ -301,9 +362,6 @@ impl UiState {
             self.rebuild_library();
         }
         if let Some(app) = self.app() {
-            app.set_can_go_up(self.library.parent_within_root(path).is_some());
-            app.set_can_go_back(self.library.position > 0);
-            app.set_can_go_forward(self.library.position + 1 < self.library.history.len());
             if self.core.settings.read().library_roots.iter().any(|root| path.starts_with(root)) {
                 app.set_tree_focus(display_path(path).into());
             }
@@ -314,40 +372,165 @@ impl UiState {
         }
     }
 
+    pub(super) fn sync_navigation(&self) {
+        let app = self.ui.global::<App>();
+        app.set_can_go_back(self.library.position > 0);
+        app.set_can_go_forward(self.library.position + 1 < self.library.history.len());
+        app.set_can_go_up(self.library.current().is_some_and(|visit| {
+            self.library.parent_within_root(&visit.path).is_some()
+        }));
+    }
+
+    pub(super) fn record_temporary_folder(&mut self, session: &crate::core::FolderSession) {
+        self.library.visit_source(&session.path, session.path.clone(), BrowserSource::Temporary(session.clone()));
+    }
+
+    pub(super) fn record_inbox_folder(&mut self, path: &Path, position: Option<usize>) {
+        if let Some(position) = position {
+            self.library.position = position;
+        } else {
+            self.library.visit_source(path, path.to_owned(), BrowserSource::Inbox);
+        }
+    }
+
+    pub(super) fn record_preview(&mut self, path: PathBuf) {
+        self.library.visit_preview(path);
+        self.sync_navigation();
+    }
+
+    pub(super) fn close_browser_preview(&mut self) {
+        if self.page != 1 { return; }
+        if let Some(previous) = self.library.position.checked_sub(1)
+            && self.library.current().is_some_and(|visit| {
+                visit.preview.is_some() && visit.same_source(&self.library.history[previous])
+            })
+        {
+            self.library.position = previous;
+        }
+        self.set_page(0);
+        self.sync_navigation();
+    }
+
+    pub(super) fn restore_preview_after_scan(&mut self) {
+        self.library.preview_to_restore = self.library.current()
+            .and_then(|visit| visit.preview.clone()).map(|path| (self.generation, path));
+    }
+
+    pub(super) fn restore_navigation_preview(&mut self, generation: u64) {
+        if self.library.preview_to_restore.as_ref().is_some_and(|(pending, _)| *pending == generation) {
+            let (_, path) = self.library.preview_to_restore.take().unwrap();
+            self.show_history_preview(&path);
+        }
+    }
+
+    pub(super) fn show_current_history_preview(&mut self) {
+        if let Some(path) = self.library.current().and_then(|visit| visit.preview.clone()) {
+            self.show_history_preview(&path);
+        }
+    }
+
+    fn show_history_preview(&mut self, path: &Path) {
+        let id = self.core.current_session().and_then(|session| {
+            self.core.catalog_for(&session).image_at_path(path).ok().flatten()
+        }).filter(|meta| !meta.missing && path.is_file()).map(|meta| meta.id);
+        if let Some(id) = id {
+            self.open_preview(id);
+        } else {
+            if let Some(visit) = self.library.history.get_mut(self.library.position) {
+                visit.preview = None;
+            }
+            self.toast(format!("文件已不可访问：{}", display_path(path)), true);
+        }
+    }
+
     fn folder_navigation(&mut self, command: &str) {
-        if self.page != 0 || self.pending_confirm.is_some() {
+        if self.page > 1 || self.pending_confirm.is_some() || self.saving.is_some() {
             return;
         }
         if command == "up" {
-            if let Some(parent) = self
-                .core
-                .current_session()
-                .filter(|session| session.temporary_catalog.is_none())
-                .and_then(|session| self.library.parent_within_root(&session.path).map(Path::to_owned))
+            if let Some(parent) = self.library.current()
+                .and_then(|visit| self.library.parent_within_root(&visit.path).map(Path::to_owned))
             {
                 self.open_folder(parent);
             }
             return;
         }
-        let next = if command == "back" {
-            self.library.position.checked_sub(1)
-        } else {
-            self.library.position.checked_add(1)
+        let next = match command {
+            "back" => self.library.position.checked_sub(1),
+            "forward" => self.library.position.checked_add(1),
+            _ => return,
         };
-        let Some((position, path)) = next.and_then(|index| {
-            self.library
-                .history
-                .get(index)
-                .map(|visit| (index, visit.path.clone()))
-        }) else {
-            return;
-        };
-        if !path.is_dir() {
-            self.toast(format!("目录已不可访问：{}", display_path(&path)), true);
+        let Some((position, visit)) = next.and_then(|index| {
+            self.library.history.get(index).cloned().map(|visit| (index, visit))
+        }) else { return; };
+        if self.library.current().is_some_and(|current| current.same_source(&visit)) {
+            self.drop_request = self.drop_request.wrapping_add(1);
+            self.library.position = position;
+            self.library.preview_to_restore = None;
+            if let Some(path) = visit.preview {
+                self.show_history_preview(&path);
+            } else {
+                self.set_page(0);
+            }
+            self.sync_navigation();
             return;
         }
-        self.library.position = position;
-        self.open_folder(path);
+        match visit.source {
+            BrowserSource::Library => {
+                if !visit.path.is_dir() {
+                    self.toast(format!("目录已不可访问：{}", display_path(&visit.path)), true);
+                    return;
+                }
+                self.library.position = position;
+                self.open_folder_visit(visit.path, false, false);
+                self.library.preview_to_restore = visit.preview.map(|path| (self.generation, path));
+            }
+            BrowserSource::Inbox => self.open_inbox_folder(visit.path, Some(position), false),
+            BrowserSource::Temporary(session) => {
+                self.drop_request = self.drop_request.wrapping_add(1);
+                self.library.position = position;
+                self.show_temporary_browser(session, Vec::new(), false);
+                self.reload_view();
+                self.show_current_history_preview();
+            }
+        }
+    }
+
+    fn library_header_action(&mut self, action: &str) {
+        match action {
+            "clear-recent" => {
+                let result = self.core.catalog.lock().clear_recent_folders();
+                if let Err(error) = result {
+                    self.toast(format!("无法清除最近打开记录：{error}"), true);
+                } else {
+                    self.folder_model.set_vec(Vec::new());
+                    let core = Arc::clone(&self.core);
+                    std::thread::spawn(move || actions::publish_library(&core));
+                }
+            }
+            "locate" => {
+                if let Some(session) = self.core.current_session().filter(|session| session.temporary_catalog.is_none()) {
+                    if self.core.settings.read().library_roots.iter().any(|root| session.path.starts_with(root)) {
+                        self.locate_library(&session.path);
+                    } else {
+                        self.toast("当前目录尚未加入资源库。".into(), false);
+                    }
+                }
+            }
+            "expand" => {
+                if let Some(path) = self.library.tree.first().cloned() {
+                    self.library.expand_all = true;
+                    self.toggle_directory_group(&path, true);
+                }
+            }
+            "collapse" => {
+                self.library.group_serial = self.library.group_serial.wrapping_add(1);
+                self.library.expand_all = false;
+                self.library.expanded.clear();
+                self.rebuild_library();
+            }
+            _ => {}
+        }
     }
 
     fn tree_path(&self, display: &str) -> Option<PathBuf> {
@@ -373,10 +556,8 @@ impl UiState {
                     let is_root = self.core.settings.read().library_roots.contains(&path);
                     self.open_folder_at(path, is_root);
                 } else {
-                    if self.page == 1 {
-                        self.set_page(0);
-                    }
-                    self.record_folder(&path, false);
+                    self.close_browser_preview();
+                    self.locate_library(&path);
                 }
             }
             "rename" => {
@@ -457,6 +638,11 @@ impl UiState {
             }
             if let Some(new) = remap(&item.root) {
                 item.root = new;
+            }
+            if let Some(preview) = &mut item.preview
+                && let Some(new) = remap(preview)
+            {
+                *preview = new;
             }
         }
         self.library.expanded = self
@@ -571,7 +757,10 @@ impl UiState {
                     }
                 }
             }
-            "siblings" | "expand-all" => self.toggle_directory_group(&path, action == "expand-all"),
+            "siblings" | "expand-all" => {
+                self.library.expand_all = false;
+                self.toggle_directory_group(&path, action == "expand-all");
+            }
             action if action.starts_with("color-") => {
                 if let Ok(index) = action[6..].parse::<u8>()
                     && index < 9
@@ -634,7 +823,7 @@ impl UiState {
         let roots = self.core.settings_snapshot().library_roots;
         let branches = branches.into_iter().filter(|path| roots.iter().any(|root| path.starts_with(root)));
         let branches: Vec<_> = branches.collect();
-        if branches.iter().all(|path| self.library.expanded.contains(path)) {
+        if !std::mem::take(&mut self.library.expand_all) && branches.iter().all(|path| self.library.expanded.contains(path)) {
             for branch in branches { self.library.expanded.remove(&branch); }
         } else {
             self.library.expanded.extend(branches);
@@ -661,15 +850,10 @@ impl UiState {
         match operation {
             NameOperation::Directory(path) => self.rename_directory(path, name),
             NameOperation::Child(parent) => {
-                let result = valid_leaf_name(name).and_then(|name| {
-                    std::fs::create_dir(parent.join(name))
-                        .map_err(|error| format!("无法新建文件夹：{error}"))
-                });
-                match result {
-                    Ok(()) => {
+                match valid_leaf_name(name) {
+                    Ok(name) => {
                         self.library.expanded.insert(parent.clone());
-                        self.invalidate_library_tree(FolderChanges::path(parent));
-                        self.refresh();
+                        self.queue_file_operation(FileOperation::CreateDirectory(parent.join(name)));
                     }
                     Err(error) => self.toast(error, true),
                 }
@@ -703,9 +887,7 @@ impl UiState {
             settings.hidden_assets.insert(path);
         }
         if self.save_libraries(settings) {
-            if self.page == 1 {
-                self.set_page(0);
-            }
+            self.close_browser_preview();
             self.set_marked(HashSet::new());
             self.refresh();
         }
@@ -719,9 +901,7 @@ impl UiState {
         settings.folder_cover_paths.insert(parent, path);
         if self.save_libraries(settings) {
             self.toast("已设为文件夹封面".into(), false);
-            if self.page == 1 {
-                self.set_page(0);
-            }
+            self.close_browser_preview();
             self.refresh();
         }
     }
@@ -860,6 +1040,36 @@ impl UiState {
         self.queue_file_operation(FileOperation::Intake { assets, destination })
     }
 
+    fn publish_file_history(&self) {
+        let app = self.ui.global::<App>();
+        app.set_file_undo_label(self.library.file_history.description(Direction::Undo).into());
+        app.set_file_redo_label(self.library.file_history.description(Direction::Redo).into());
+        app.set_file_history_busy(self.library.files_in_flight > 0);
+    }
+
+    fn file_history_action(&mut self, command: &str) {
+        if self.page > 1 || self.pending_confirm.is_some() || self.saving.is_some() || self.library.files_in_flight > 0 {
+            return;
+        }
+        let direction = if command == "redo" { Direction::Redo } else { Direction::Undo };
+        if let Some(entry) = self.library.file_history.take(direction)
+            && !self.queue_file_operation(FileOperation::Replay { entry: entry.clone(), direction })
+        {
+            self.library.file_history.restore(direction, entry);
+            self.publish_file_history();
+        }
+    }
+
+    pub(super) fn complete_file_history(&mut self, entry: FileHistoryEntry, replay: Option<Replay>, changed: bool) {
+        self.library.files_in_flight = self.library.files_in_flight.saturating_sub(1);
+        if let Some(replay) = replay {
+            self.library.file_history.finish(replay);
+        } else {
+            self.library.file_history.record(entry, changed);
+        }
+        self.publish_file_history();
+    }
+
     fn queue_file_operation(&mut self, operation: FileOperation) -> bool {
         if self.library.file_operations.is_none() {
             let (send, receive) = crossbeam_channel::unbounded::<FileJob>();
@@ -870,8 +1080,12 @@ impl UiState {
                     while let Ok(job) = receive.recv() {
                         let mut changes = FolderChanges::default();
                         let intake = matches!(&job.operation, FileOperation::Intake { .. });
+                        let mut replay = None;
+                        let mut created = None;
+                        let action;
                         let mut result = match job.operation {
                             FileOperation::Transfer { paths, destination, moving } => {
+                                action = if destination.is_none() { "移到回收站" } else if moving { "移动" } else { "复制" };
                                 for path in &paths {
                                     changes.merge(FolderChanges::path(path.clone()));
                                 }
@@ -881,16 +1095,39 @@ impl UiState {
                                 crate::transfer::file_operation(paths, destination, moving)
                             }
                             FileOperation::Intake { assets, destination } => {
+                                action = "收录";
                                 changes.merge(FolderChanges::path(destination.clone()));
                                 super::inbox::move_assets(&core.settings_snapshot(), assets, destination)
                             }
-                            FileOperation::Rename { path, name } => match renamed_path(&path, &name) {
-                                Ok(destination) if destination != path => crate::transfer::FileOperationResult {
-                                    count: 1, moves: vec![(path, destination)], error: None,
-                                },
-                                Ok(_) => Default::default(),
-                                Err(error) => crate::transfer::FileOperationResult { error: Some(error), ..Default::default() },
-                            },
+                            FileOperation::Rename { path, name } => {
+                                action = "重命名";
+                                match renamed_path(&path, &name) {
+                                    Ok(destination) if destination != path => crate::transfer::FileOperationResult {
+                                        count: 1, moves: vec![(path, destination)], ..Default::default()
+                                    },
+                                    Ok(_) => Default::default(),
+                                    Err(error) => crate::transfer::FileOperationResult { error: Some(error), ..Default::default() },
+                                }
+                            }
+                            FileOperation::CreateDirectory(path) => {
+                                action = "新建文件夹";
+                                changes.merge(FolderChanges::path(path.clone()));
+                                match std::fs::create_dir(&path) {
+                                    Ok(()) => {
+                                        created = Some(path);
+                                        crate::transfer::FileOperationResult { count: 1, ..Default::default() }
+                                    }
+                                    Err(error) => crate::transfer::FileOperationResult {
+                                        error: Some(format!("无法新建文件夹：{error}")), ..Default::default()
+                                    },
+                                }
+                            }
+                            FileOperation::Replay { entry, direction } => {
+                                action = direction.label();
+                                let (result, outcome) = entry.replay(direction, &mut changes);
+                                replay = Some(outcome);
+                                result
+                            }
                         };
                         for (old, new) in &result.moves {
                             changes.merge(FolderChanges::path(old.clone()));
@@ -902,8 +1139,10 @@ impl UiState {
                                 result.error = Some(format!("文件位置已变更，但索引更新失败：{error}"));
                             }
                         }
+                        let entry = created.map(FileHistoryEntry::created)
+                            .unwrap_or_else(|| FileHistoryEntry::transfer(action, &result));
                         core.emit(AppEvent::FileOperationFinished {
-                            generation: job.generation, result, changes, intake,
+                            generation: job.generation, result, changes, intake, entry, replay,
                         });
                     }
                 });
@@ -928,6 +1167,8 @@ impl UiState {
             self.toast("文件操作未能排入队列。".into(), true);
             return false;
         }
+        self.library.files_in_flight += 1;
+        self.publish_file_history();
         true
     }
 
@@ -947,7 +1188,11 @@ impl UiState {
                     .find(|folder| folder.path == target)
                     .map(|folder| PathBuf::from(folder.path.as_str()))
             }) {
-                self.transfer_to(paths, destination, internal);
+                if internal && self.browsing_inbox() {
+                    self.move_inbox_selection(paths, destination);
+                } else {
+                    self.transfer_to(paths, destination, internal);
+                }
                 return;
             }
             if !internal {
@@ -956,9 +1201,7 @@ impl UiState {
                     .current_session()
                     .filter(|session| session.temporary_catalog.is_none())
                 {
-                    if self.page == 1 {
-                        self.set_page(0);
-                    }
+                    self.close_browser_preview();
                     self.transfer_to(paths, session.path, false);
                 } else if paths.len() == 1 && paths[0].is_dir() {
                     self.open_folder_at(paths[0].clone(), true);
@@ -1018,6 +1261,8 @@ pub(super) fn wire(ui: &MainWindow, queue: ActionQueue) {
             .retain(|root| display_path(root) != path.as_str());
         s.save_libraries(settings);
     });
+    action!(on_file_history_action, |command| |s: &mut UiState| s.file_history_action(command.as_str()));
+    action!(on_library_header_action, |command| |s: &mut UiState| s.library_header_action(command.as_str()));
     action!(on_tree_action, |path, command| |s: &mut UiState| s
         .tree_action(path.as_str(), command.as_str()));
     action!(on_tree_rename_accepted, |path, name| |s: &mut UiState| s
@@ -1147,7 +1392,7 @@ mod tests {
         assert_eq!(restored.covers[0].path, root.join("a.png"));
         assert!(restored.covers[1].format.is_video());
     }
-}
+
     #[test]
     fn navigation_stops_at_the_root_for_each_history_entry() {
         let root = Path::new("workspace").join("assets");
@@ -1165,3 +1410,4 @@ mod tests {
         history.visit(&leaf, false);
         assert_eq!(history.parent_within_root(&leaf), Some(child.as_path()));
     }
+}
