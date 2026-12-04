@@ -20,6 +20,7 @@ struct GridGeometry {
 
 impl GridGeometry {
     fn from_app(app: &App<'_>) -> Option<Self> {
+        if app.get_show_descendants() && app.get_child_assets_collapsed() { return None; }
         let geometry = Self {
             x: app.get_file_grid_x(),
             y: app.get_file_grid_y(),
@@ -216,15 +217,17 @@ pub fn wire(window: &MainWindow, queue: ActionQueue) {
                         Duration::from_millis(45),
                         move || {
                             if let Some(window) = weak.upgrade() {
-                                update_drop_target(&window, true);
+                                update_drop_target(&window, None);
                             }
                         },
                     );
-                    update_drop_target(&window, true);
+                    update_drop_target(&window, None);
                 }
                 WindowEvent::HoveredFileCancelled => {
                     hover.stop();
-                    window.global::<App>().set_drop_highlight("".into());
+                    let app = window.global::<App>();
+                    app.set_drop_highlight("".into());
+                    app.set_drop_browser_area(false);
                 }
                 WindowEvent::MouseInput {
                     state: slint::winit_030::winit::event::ElementState::Pressed,
@@ -254,13 +257,14 @@ pub fn wire(window: &MainWindow, queue: ActionQueue) {
                 hover.stop();
                 let app = window.global::<App>();
                 let last_target = app.get_drop_highlight();
-                let target = update_drop_target(&window, true);
+                let target = update_drop_target(&window, None);
                 let target = if target.is_empty() || target == app.get_folder_path() {
                     last_target
                 } else {
                     target
                 };
                 app.set_drop_highlight("".into());
+                app.set_drop_browser_area(false);
                 app.set_drop_target(target);
             }
         }
@@ -292,7 +296,7 @@ pub fn wire(window: &MainWindow, queue: ActionQueue) {
 }
 
 #[cfg(windows)]
-fn update_drop_target(window: &MainWindow, external: bool) -> slint::SharedString {
+fn update_drop_target(window: &MainWindow, dragged: Option<&[PathBuf]>) -> slint::SharedString {
     let app = window.global::<App>();
     let point = crate::transfer::hwnd(window)
         .and_then(|hwnd| crate::transfer::cursor_in_client(hwnd, window.window().scale_factor()))
@@ -313,6 +317,7 @@ fn update_drop_target(window: &MainWindow, external: bool) -> slint::SharedStrin
     let tree_index = tree_target.as_ref().map_or(-1, |(index, _)| *index);
     let target = tree_target.map(|(_, path)| path).or_else(|| {
             point.and_then(|(x, y)| {
+                if !app.get_inbox_path().is_empty() { return None; }
                 if app.get_file_grid_prefix() > 0 {
                     let grid = GridGeometry::from_app(&app).filter(|grid| grid.contains((x, y)))?;
                     let index = grid.slot_at((x, y)).filter(|index| *index < grid.folder_count)?;
@@ -347,54 +352,59 @@ fn update_drop_target(window: &MainWindow, external: bool) -> slint::SharedStrin
             })
         })
         .unwrap_or_default();
-    tracing::trace!(
-        ?point,
-        tree_width = app.get_tree_width(),
-        grid_left = app.get_media_grid_left(),
-        tree_top = app.get_tree_top(),
-        tree_bottom = app.get_tree_bottom(),
-        tree_scroll = app.get_tree_scroll(),
-        matched = !target.is_empty(),
-        "hit-tested file drop"
-    );
-    if app.get_drop_highlight() != target || app.get_drop_tree_index() != tree_index {
+    let over_grid = point.is_some_and(|(x, y)| {
+        x >= app.get_media_grid_left() && x < app.get_media_grid_right()
+            && y >= app.get_media_grid_top() && y < app.get_media_grid_bottom()
+    });
+    let browser_target = target.is_empty() && over_grid && !app.get_folder_path().is_empty();
+    let target = if browser_target { app.get_folder_path() } else { target };
+    let valid = !target.is_empty() && dragged.is_none_or(|paths| valid_internal_target(paths, target.as_str()));
+    let target = if valid { target } else { "".into() };
+    let tree_index = if valid { tree_index } else { -1 };
+    let browser_target = valid && browser_target;
+    let highlight = if browser_target { "".into() } else { target.clone() };
+    if app.get_drop_highlight() != highlight || app.get_drop_tree_index() != tree_index || app.get_drop_browser_area() != browser_target {
         app.set_drop_tree_index(tree_index);
-        app.set_drop_highlight(target.clone());
+        app.set_drop_highlight(highlight);
+        app.set_drop_browser_area(browser_target);
         window.window().request_redraw();
-    }
-    if target.is_empty()
-        && external
-        && point.is_some_and(|(x, y)| {
-            x >= app.get_media_grid_left()
-                && x < app.get_media_grid_right()
-                && y >= app.get_media_grid_top()
-                && y < app.get_media_grid_bottom()
-        })
-    {
-        return app.get_folder_path();
     }
     target
 }
 
+fn valid_internal_target(paths: &[PathBuf], target: &str) -> bool {
+    let target = std::path::Path::new(target);
+    let mut will_move = false;
+    for path in paths {
+        let display = display_path(path);
+        let source = std::path::Path::new(&display);
+        if target.starts_with(source) { return false; }
+        will_move |= source.parent() != Some(target);
+    }
+    will_move
+}
+
 #[cfg(windows)]
-pub fn drag_out(window: &MainWindow, queue: &ActionQueue, paths: Vec<PathBuf>) {
+pub fn drag_out(window: &MainWindow, queue: &ActionQueue, paths: Vec<PathBuf>, from_inbox: bool) {
     let Some(hwnd) = crate::transfer::hwnd(window) else {
         return;
     };
     let app = window.global::<App>();
     app.set_drop_moving(true);
     let weak = window.as_weak();
+    let sources = paths.clone();
     let result = crate::transfer::drag(hwnd, &paths, move || {
         weak.upgrade()
-            .map(|window| update_drop_target(&window, false))
+            .map(|window| update_drop_target(&window, Some(&sources)))
             .unwrap_or_default()
     });
     app.set_drop_highlight("".into());
     app.set_drop_moving(false);
+    app.set_drop_browser_area(false);
     match result {
         Ok(target) if !target.is_empty() => {
             push(queue, move |state| {
-                state.drop_on_library(paths, target.as_str(), true)
+                state.drop_on_library_from(paths, target.as_str(), true, from_inbox)
             });
         }
         Ok(_) => {}
@@ -405,7 +415,7 @@ pub fn drag_out(window: &MainWindow, queue: &ActionQueue, paths: Vec<PathBuf>) {
 }
 
 #[cfg(not(windows))]
-pub fn drag_out(_: &MainWindow, _: &ActionQueue, _: Vec<PathBuf>) {}
+pub fn drag_out(_: &MainWindow, _: &ActionQueue, _: Vec<PathBuf>, _: bool) {}
 
 #[derive(Clone, Copy)]
 pub(crate) enum PathFilter {
@@ -662,6 +672,7 @@ impl UiState {
         app.set_selected_child_folder("".into());
         app.set_child_folder_scope("".into());
         app.set_show_descendants(false);
+        app.set_child_assets_collapsed(false);
         app.set_folder_name(if inbox { file_name_of(&path).into() } else { "临时文件列表".into() });
         app.set_folder_path("".into());
         app.set_inbox_path(if inbox { display_path(&path).into() } else { "".into() });

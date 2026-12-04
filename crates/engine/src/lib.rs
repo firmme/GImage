@@ -53,6 +53,17 @@ pub use annotations::text_available as annotation_text_available;
 pub use annotations::draw_from as draw_annotations_from;
 pub use codec::replacement_format;
 
+/// Identify the encoded image format from its signature when supported.
+pub fn image_encoding(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut header = [0; 64];
+    let size = std::fs::File::open(path).ok()?.read(&mut header).ok()?;
+    image::guess_format(&header[..size]).ok().and_then(|format| {
+        gimage_core::ImageFormat::from_extension(format.extensions_str().first().copied()?)
+    }).map(|format| format.label().into())
+        .or_else(|| gimage_core::ImageFormat::from_path(path).map(|format| format.label().into()))
+}
+
 #[derive(Default)]
 pub struct ImageProperties {
     pub dpi: Option<(f64, f64)>,

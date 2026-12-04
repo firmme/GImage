@@ -39,6 +39,7 @@ pub enum WatchStatus {
 pub struct WatchSnapshot {
     pub directories: Vec<(WatchDirectory, WatchStatus)>,
     pub assets: Vec<Asset>,
+    pub folders: BTreeSet<PathBuf>,
 }
 
 #[derive(Default)]
@@ -54,6 +55,7 @@ struct Root {
     watcher: Option<RecommendedWatcher>,
     dirty: Arc<Mutex<Dirty>>,
     files: BTreeMap<PathBuf, FileVersion>,
+    folders: BTreeSet<PathBuf>,
     status: WatchStatus,
 }
 
@@ -64,6 +66,7 @@ impl Root {
             watcher: None,
             dirty: Arc::default(),
             files: BTreeMap::new(),
+            folders: BTreeSet::new(),
             status: WatchStatus::Scanning,
         }
     }
@@ -116,6 +119,7 @@ impl Root {
         if !self.config.path.is_dir() {
             self.watcher = None;
             self.files.clear();
+            self.folders.clear();
             self.status = WatchStatus::Unavailable;
             return true;
         }
@@ -133,10 +137,12 @@ impl Root {
             if !fs::symlink_metadata(&self.config.path).is_ok_and(|metadata| regular(&metadata)) {
                 self.watcher = None;
                 self.files.clear();
+            self.folders.clear();
                 self.status = WatchStatus::Unavailable;
                 return true;
             }
-            complete = scan(&self.config, &self.config.path, &mut files);
+            self.folders.clear();
+            complete = scan(&self.config, &self.config.path, &mut files, &mut self.folders);
             self.files = files;
         } else if let Dirty::Paths(paths) = dirty {
             for path in paths {
@@ -144,8 +150,11 @@ impl Root {
                     continue;
                 }
                 remove_below(&mut self.files, &path);
+                if self.folders.contains(&path) {
+                    self.folders.retain(|folder| !folder.starts_with(&path));
+                }
                 if within_regular_tree(&self.config, &path) {
-                    complete &= scan(&self.config, &path, &mut self.files);
+                    complete &= scan(&self.config, &path, &mut self.files, &mut self.folders);
                 }
             }
         } else {
@@ -231,7 +240,7 @@ fn allowed(entry: &DirEntry) -> bool {
             || entry.metadata().is_ok_and(|metadata| regular(&metadata)))
 }
 
-fn scan(config: &WatchDirectory, path: &Path, files: &mut BTreeMap<PathBuf, FileVersion>) -> bool {
+fn scan(config: &WatchDirectory, path: &Path, files: &mut BTreeMap<PathBuf, FileVersion>, folders: &mut BTreeSet<PathBuf>) -> bool {
     let mut complete = true;
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) if regular(&metadata) => metadata,
@@ -261,6 +270,9 @@ fn scan(config: &WatchDirectory, path: &Path, files: &mut BTreeMap<PathBuf, File
                 if let Some(version) = asset_version(&path) {
                     files.insert(path, version);
                 }
+            }
+            Ok(entry) if entry.file_type().is_dir() && (config.recursive || entry.path() == config.path) => {
+                folders.insert(entry.into_path());
             }
             Ok(_) => {}
             Err(error)
@@ -399,6 +411,7 @@ fn run(commands: &Receiver<Configure>, publish: impl Fn(u64, WatchSnapshot)) {
                     .map(|root| (root.config.clone(), root.status))
                     .collect(),
                 assets: inventory.assets.clone(),
+                folders: roots.iter().flat_map(|root| root.folders.iter().cloned()).collect(),
             };
             if published.as_ref() != Some(&snapshot) {
                 published = Some(snapshot.clone());
@@ -430,15 +443,15 @@ mod tests {
 
         let flat = directory(base.clone(), false);
         let mut files = BTreeMap::new();
-        assert!(scan(&flat, &base, &mut files));
+        assert!(scan(&flat, &base, &mut files, &mut BTreeSet::new()));
         assert_eq!(files.keys().collect::<Vec<_>>(), [&photo]);
         assert!(target_overlaps(&flat, &base));
         assert!(!target_overlaps(&flat, &child));
 
         let mut outer = Root::new(directory(base.clone(), true));
-        assert!(scan(&outer.config, &base, &mut outer.files));
+        assert!(scan(&outer.config, &base, &mut outer.files, &mut outer.folders));
         let mut inner = Root::new(directory(child.clone(), true));
-        assert!(scan(&inner.config, &child, &mut inner.files));
+        assert!(scan(&inner.config, &child, &mut inner.files, &mut inner.folders));
         let roots = [outer, inner];
         let mut inventory = Inventory::default();
         let now = Instant::now();
@@ -464,12 +477,12 @@ mod tests {
         let file = base.join("partial.mp4");
         let mut root = Root::new(directory(base.clone(), false));
         fs::write(&file, b"first bytes").unwrap();
-        assert!(scan(&root.config, &base, &mut root.files));
+        assert!(scan(&root.config, &base, &mut root.files, &mut root.folders));
         let mut inventory = Inventory::default();
         let now = Instant::now();
         inventory.reconcile(std::slice::from_ref(&root), now);
         fs::write(&file, b"first bytes and more").unwrap();
-        assert!(scan(&root.config, &file, &mut root.files));
+        assert!(scan(&root.config, &file, &mut root.files, &mut root.folders));
         inventory.reconcile(std::slice::from_ref(&root), now + STABLE_FOR);
         assert!(inventory.assets.is_empty());
         inventory.reconcile(std::slice::from_ref(&root), now + 2 * STABLE_FOR);

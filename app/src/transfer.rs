@@ -6,6 +6,7 @@ pub struct FileOperationResult {
     pub moves: Vec<(PathBuf, PathBuf)>,
     pub error: Option<String>,
     pub copies: Vec<PathBuf>,
+    pub created_dirs: Vec<PathBuf>,
     pub recycled: Vec<(PathBuf, RecycleItem)>,
 }
 
@@ -41,7 +42,7 @@ mod win {
         UI::{
             Shell::*,
             WindowsAndMessaging::{
-                GA_ROOT, GetAncestor, GetCursorPos, IDC_SIZEALL, LoadCursorW, SetCursor,
+                GA_ROOT, GetAncestor, GetCursorPos, IDC_NO, IDC_SIZEALL, LoadCursorW, SetCursor,
                 WindowFromPoint,
             },
         },
@@ -148,9 +149,10 @@ mod win {
         }
 
         fn GiveFeedback(&self, _: DROPEFFECT) -> HRESULT {
-            if !(self.target)().is_empty()
-                && let Ok(cursor) = unsafe { LoadCursorW(None, IDC_SIZEALL) }
-            {
+            let target = (self.target)();
+            let cursor = if !target.is_empty() { Some(IDC_SIZEALL) }
+                else if cursor_in_client(self.hwnd, 1.0).is_some() { Some(IDC_NO) } else { None };
+            if let Some(icon) = cursor && let Ok(cursor) = unsafe { LoadCursorW(None, icon) } {
                 unsafe {
                     SetCursor(Some(cursor));
                 }
@@ -478,7 +480,7 @@ mod win {
             Ok(expected) if failed || expected != count => Some("文件操作未全部完成。".into()),
             Ok(_) => None,
         };
-        FileOperationResult { count, moves, copies, recycled, error }
+        FileOperationResult { count, moves, copies, recycled, error, ..Default::default() }
     }
 
     #[cfg(test)]

@@ -165,14 +165,14 @@ pub(crate) struct Entry {
 
 impl Entry {
     pub fn transfer(action: &'static str, result: &FileOperationResult) -> Self {
-        let changes = result
-            .moves
-            .iter()
-            .map(|(from, to)| Change::Move {
+        let changes = result.created_dirs.iter().map(|path| Change::CreateDirectory {
+                path: path.clone(), identity: file_identity(path),
+            })
+            .chain(result.moves.iter().map(|(from, to)| Change::Move {
                 from: from.clone(),
                 to: to.clone(),
                 identity: file_identity(to),
-            })
+            }))
             .chain(result.copies.iter().map(|path| Change::Copy {
                 path: path.clone(),
                 recycled: None,
@@ -269,6 +269,10 @@ pub(crate) struct Replay {
     pub direction: Direction,
     completed: Entry,
     remaining: Entry,
+}
+
+impl Replay {
+    pub fn is_intake(&self) -> bool { self.completed.action == "收录" }
 }
 
 #[derive(Default)]

@@ -320,6 +320,12 @@ component SettingsPage inherits Rectangle {
                                     clicked => { App.check-updates(); }
                                 }
                             }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text { text: "启动时检查更新"; color: Theme.text; vertical-alignment: center; }
+                                Rectangle { horizontal-stretch: 1; }
+                                AppToggle { checked <=> App.settings-check-updates; }
+                            }
                             if root.advanced: HorizontalLayout {
                                 alignment: start;
                                 AboutSlint { width: 270px; height: 95px; }

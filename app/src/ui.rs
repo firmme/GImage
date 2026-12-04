@@ -221,6 +221,7 @@ impl UiState {
         app.set_settings_explorer_menu(settings.explorer_menu_enabled);
         app.set_settings_hidden(settings.include_hidden);
         app.set_settings_low_power(settings.low_power);
+        app.set_settings_check_updates(settings.check_updates_on_startup);
 
         let caps = &self.core.capabilities;
         let formats: Vec<ExportFormat> = ExportFormat::all()
@@ -827,6 +828,7 @@ impl UiState {
             app.set_selected_child_folder("".into());
             app.set_child_folder_scope("".into());
             app.set_show_descendants(false);
+            app.set_child_assets_collapsed(false);
             app.set_temporary_browser(false);
             app.set_inbox_path("".into());
             app.set_scanning(true);
@@ -907,7 +909,7 @@ impl UiState {
 
     fn handle_event(&mut self, event: AppEvent) {
         let settings_changed = matches!(&event, AppEvent::SettingsStats { .. } | AppEvent::CacheStats(_)
-            | AppEvent::LibraryUpdated { .. } | AppEvent::Toast { .. } | AppEvent::UpdateChecked(_)
+            | AppEvent::LibraryUpdated { .. } | AppEvent::Toast { .. } | AppEvent::UpdateChecked { .. }
             | AppEvent::UpdateDownloaded(_));
         match event {
             AppEvent::LibraryTreeReady { serial, rows, paths, libraries } => {
@@ -916,10 +918,13 @@ impl UiState {
             }
             AppEvent::FolderMetadataReady { revision, folders } => self.finish_folder_metadata(revision, folders),
             AppEvent::TreeBranchesReady { serial, branches } => self.finish_tree_group(serial, branches),
+            AppEvent::InboxFolderMoveReady(result) => self.inbox_folder_move_ready(result),
+            AppEvent::InboxTreeReady { serial, rows } => self.finish_inbox_tree(serial, rows),
             AppEvent::InboxChanged { revision, snapshot } => self.inbox_changed(revision, snapshot),
             AppEvent::InboxBrowserReady(ready) => self.inbox_browser_ready(ready),
             AppEvent::FileOperationFinished { generation, result, changes, intake, entry, replay } => {
                 let replay_label = replay.as_ref().map(|replay| replay.direction.label());
+                let preserve_inbox = intake || replay.as_ref().is_some_and(|replay| replay.is_intake());
                 self.complete_file_history(entry, replay, result.count > 0);
                 if intake { self.inbox_move_finished(&result); }
                 else if replay_label.is_some() { self.replay_inbox_paths(&result.moves); }
@@ -933,7 +938,7 @@ impl UiState {
                     preview.starts_with(PathBuf::from(display_path(old)))
                 });
                 for (old, new) in result.moves {
-                    self.remap_library_paths(&old, &new);
+                    self.remap_library_paths(&old, &new, preserve_inbox);
                 }
                 if !intake {
                     if let Some(error) = result.error {
@@ -948,7 +953,9 @@ impl UiState {
                     self.open_folder_visit(path, false, false);
                     if previewing { self.restore_preview_after_scan(); }
                 } else if refresh && self.page == 0 && generation == self.generation {
-                    if let Some(path) = active.filter(|path| !path.is_dir())
+                    if self.browsing_inbox() && preserve_inbox {
+                        self.invalidate_library_tree(changes);
+                    } else if let Some(path) = active.filter(|path| !path.is_dir())
                         && let Some(parent) = path.ancestors().skip(1).find(|path| path.is_dir())
                     {
                         self.invalidate_library_tree(changes);
@@ -961,7 +968,7 @@ impl UiState {
                     if preview_moved { self.show_current_history_preview(); }
                 }
             }
-            AppEvent::UpdateChecked(result) => self.update_checked(result),
+            AppEvent::UpdateChecked { result, automatic } => self.update_checked(result, automatic),
             AppEvent::UpdateDownloaded(result) => self.update_downloaded(result),
             AppEvent::DroppedBrowser { request, generation, page, preview, result } => {
                 self.dropped_browser_ready(request, generation, page, preview, result);
@@ -1097,8 +1104,8 @@ impl UiState {
                     self.browser.child_folder_model.set_vec(folders);
                     app.set_child_folders(ModelRc::new(self.browser.child_folder_model.clone()));
                 }
-                self.update_folder_card_preferences();
                 app.set_show_descendants(descendants);
+                self.update_folder_card_preferences();
                 self.request_folder_covers();
                 if let Some(session) = self.core.current_session() {
                     let current_sort = self.core.settings.read().folder_sorts.get(&session.path).copied().unwrap_or_default();
@@ -1687,7 +1694,7 @@ impl UiState {
         self.set_page(6);
     }
 
-    fn check_updates(&mut self) {
+    fn check_updates(&mut self, automatic: bool) {
         let app = self.ui.global::<App>();
         if app.get_update_busy() || self.pending_confirm.is_some() {
             return;
@@ -1696,19 +1703,19 @@ impl UiState {
         app.set_update_status("正在检查…".into());
         let core = Arc::clone(&self.core);
         let started = std::thread::Builder::new().name("gimage-update-check".into()).spawn(move || {
-            core.emit(AppEvent::UpdateChecked(updater::check()));
+            core.emit(AppEvent::UpdateChecked { result: updater::check(), automatic });
         });
         if let Err(error) = started {
-            self.update_checked(Err(error.to_string()));
+            self.update_checked(Err(error.to_string()), automatic);
         }
     }
 
-    fn update_checked(&mut self, result: Result<Option<updater::Update>, String>) {
+    fn update_checked(&mut self, result: Result<Option<updater::Update>, String>, automatic: bool) {
         let app = self.ui.global::<App>();
         app.set_update_busy(false);
         app.set_update_status("".into());
         match result {
-            Ok(Some(update)) if self.pending_confirm.is_none() && !app.get_export_open() => {
+            Ok(Some(update)) if self.pending_confirm.is_none() && !app.get_export_open() && !app.get_inbox_move_open() => {
                 app.set_confirm_title(format!("发现 GImage {}", update.version).into());
                 app.set_confirm_body(format!("当前版本 {}。确认后将下载并校验新版，完成后重启 GImage。", env!("CARGO_PKG_VERSION")).into());
                 app.set_confirm_label("下载并更新".into());
@@ -1718,8 +1725,10 @@ impl UiState {
                 app.set_confirm_open(true);
             }
             Ok(Some(update)) => self.toast(format!("发现新版 {}，请关闭当前对话框后重新检查。", update.version), false),
-            Ok(None) => self.toast("已是最新版本".into(), false),
-            Err(error) => self.toast(error, true),
+            Ok(None) if !automatic => self.toast("已是最新版本".into(), false),
+            Err(error) if !automatic => self.toast(error, true),
+            Err(error) => tracing::warn!(%error, "startup update check failed"),
+            Ok(None) => {}
         }
     }
 
@@ -1792,6 +1801,7 @@ impl UiState {
         settings.recursive_scan = draft.get_settings_recursive();
         settings.include_hidden = draft.get_settings_hidden();
         settings.low_power = draft.get_settings_low_power();
+        settings.check_updates_on_startup = draft.get_settings_check_updates();
         settings.file_menu_positions = [
             draft.get_settings_context_browse(), draft.get_settings_context_convert(), draft.get_settings_context_rename(),
         ].map(|position| position.clamp(0, 2) as u8);
@@ -1933,6 +1943,7 @@ impl UiState {
             app.set_settings_recursive(settings.recursive_scan);
             app.set_settings_hidden(settings.include_hidden);
             app.set_settings_low_power(settings.low_power);
+            app.set_settings_check_updates(settings.check_updates_on_startup);
             app.set_settings_explorer_menu(settings.explorer_menu_enabled);
             let [browse, convert, rename] = settings.file_menu_positions.map(i32::from);
             app.set_settings_context_browse(browse);
@@ -2452,7 +2463,7 @@ pub fn wire(ui: &MainWindow, queue: ActionQueue) {
     simple!(on_rename_add_files, |s| s.rename_add_files());
     simple!(on_rename_apply, |s| s.confirm_rename_plan());
     simple!(on_settings_apply, |s| s.settings_apply());
-    simple!(on_check_updates, |s| s.check_updates());
+    simple!(on_check_updates, |s| s.check_updates(false));
     simple!(on_cache_clear, |s| s.clear_cache());
     simple!(on_open_data_folder, |s| s.open_data_folder());
     simple!(on_file_associations, |s| {
@@ -2501,7 +2512,11 @@ pub fn wire(ui: &MainWindow, queue: ActionQueue) {
         app.on_open_folder_path(move |path| {
             let queue = Rc::clone(&queue);
             let path = PathBuf::from(path.to_string());
-            push(&queue, move |s| s.open_folder(path));
+            push(&queue, move |s| {
+                if s.browsing_inbox() && let Ok(path) = path.canonicalize() && s.inbox_config_for(&path).is_some() {
+                    s.open_inbox_folder(path, None, false);
+                } else { s.open_folder(path); }
+            });
         });
     }
     {
@@ -2662,6 +2677,7 @@ pub fn wire(ui: &MainWindow, queue: ActionQueue) {
 
 pub fn setup_initial_library(state: &mut UiState, startup_path: Option<PathBuf>, workbench: Option<i32>) {
     actions::publish_library(&state.core);
+    if state.core.settings_snapshot().check_updates_on_startup { state.check_updates(true); }
     if workbench == Some(6) {
         state.set_page(6);
         if let Some(path) = startup_path {

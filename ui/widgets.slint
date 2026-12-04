@@ -1,4 +1,6 @@
 import { Theme } from "theme.slint";
+import { App } from "state.slint";
+import { Icon } from "icons.slint";
 
 export component WindowOutline inherits Rectangle {
     background: transparent;
@@ -677,5 +679,49 @@ export component EmptyHint inherits VerticalLayout {
         font-size: 12px;
         horizontal-alignment: center;
         wrap: word-wrap;
+    }
+}
+
+export component FolderDragArea inherits TouchArea {
+    in property <string> directory;
+    in property <bool> inbox: false;
+    out property <bool> drag-started: false;
+    property <length> press-x;
+    property <length> press-y;
+    callback context-requested(length, length);
+    mouse-cursor: pointer;
+    pointer-event(event) => {
+        if (event.kind == PointerEventKind.down) {
+            if (event.button == PointerEventButton.left) {
+                self.press-x = self.mouse-x;
+                self.press-y = self.mouse-y;
+                self.drag-started = false;
+            } else if (event.button == PointerEventButton.right) {
+                root.context-requested(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
+    moved => {
+        if (self.pressed && !self.drag-started &&
+            (abs(self.mouse-x - self.press-x) > 6px || abs(self.mouse-y - self.press-y) > 6px)) {
+            self.drag-started = true;
+            App.drag-folder(root.directory, root.inbox);
+        }
+    }
+}
+
+export component VideoBadge inherits Rectangle {
+    width: 18px;
+    height: 15px;
+    border-radius: 3px;
+    background: #171717c9;
+    accessible-role: image;
+    accessible-label: "视频";
+    Icon {
+        name: "video";
+        size: 12px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        tint: #ffffff;
     }
 }

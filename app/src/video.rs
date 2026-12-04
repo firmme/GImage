@@ -1,3 +1,9 @@
+#[derive(Debug)]
+pub struct VideoMetadata {
+    pub encoding: String,
+    pub summary: String,
+}
+
 #[cfg(windows)]
 mod win {
     use std::path::Path;
@@ -42,6 +48,176 @@ mod win {
                 Some(std::mem::transmute::<_, CreatePlayer>(address))
             })
             .ok_or_else(|| anyhow::anyhow!("Windows 媒体功能不可用"))
+    }
+
+    pub fn metadata(path: &Path) -> Option<super::VideoMetadata> {
+        use windows::core::GUID;
+
+        type Startup = unsafe extern "system" fn(u32, u32) -> HRESULT;
+        type Shutdown = unsafe extern "system" fn() -> HRESULT;
+        type SourceReader = unsafe extern "system" fn(
+            PCWSTR,
+            *mut std::ffi::c_void,
+            *mut *mut std::ffi::c_void,
+        ) -> HRESULT;
+        static API: OnceLock<Option<(Startup, Shutdown, SourceReader)>> = OnceLock::new();
+
+        fn codec(subtype: GUID) -> Option<String> {
+            let names = [
+                (MFVideoFormat_H264, "H.264 / AVC"),
+                (MFVideoFormat_HEVC, "H.265 / HEVC"),
+                (MFVideoFormat_AV1, "AV1"),
+                (MFVideoFormat_VP80, "VP8"),
+                (MFVideoFormat_VP90, "VP9"),
+                (MFVideoFormat_MJPG, "Motion JPEG"),
+                (MFVideoFormat_MPEG2, "MPEG-2"),
+                (MFAudioFormat_AAC, "AAC"),
+                (MFAudioFormat_MP3, "MP3"),
+                (MFAudioFormat_PCM, "PCM"),
+                (MFAudioFormat_Float, "PCM（浮点）"),
+                (MFAudioFormat_FLAC, "FLAC"),
+                (MFAudioFormat_Opus, "Opus"),
+            ];
+            if let Some((_, name)) = names.into_iter().find(|(id, _)| *id == subtype) {
+                return Some(name.into());
+            }
+            let code = subtype.data1.to_le_bytes();
+            (subtype.data2 == 0
+                && subtype.data3 == 0x10
+                && code
+                    .iter()
+                    .all(|byte| byte.is_ascii_graphic() || *byte == b' '))
+            .then(|| String::from_utf8_lossy(&code).trim().to_owned())
+        }
+
+        let _apartment = crate::native::UiApartment::new().ok()?;
+        let &(startup, shutdown, read) = API
+            .get_or_init(|| unsafe {
+                let platform =
+                    LoadLibraryExW(w!("mfplat.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+                let reader =
+                    LoadLibraryExW(w!("mfreadwrite.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+                        .ok()?;
+                Some((
+                    std::mem::transmute::<_, Startup>(GetProcAddress(platform, s!("MFStartup"))?),
+                    std::mem::transmute::<_, Shutdown>(GetProcAddress(platform, s!("MFShutdown"))?),
+                    std::mem::transmute::<_, SourceReader>(GetProcAddress(
+                        reader,
+                        s!("MFCreateSourceReaderFromURL"),
+                    )?),
+                ))
+            })
+            .as_ref()?;
+        unsafe {
+            startup(MF_VERSION, MFSTARTUP_LITE).ok().ok()?;
+        }
+        struct Platform(Shutdown);
+        impl Drop for Platform {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = (self.0)();
+                }
+            }
+        }
+        let _platform = Platform(shutdown);
+        let container = path
+            .extension()
+            .map(|ext| ext.to_string_lossy().to_uppercase());
+        let path = crate::transfer::wide_path(path);
+        let mut raw = std::ptr::null_mut();
+        unsafe {
+            read(PCWSTR(path.as_ptr()), std::ptr::null_mut(), &mut raw)
+                .ok()
+                .ok()?;
+        }
+        if raw.is_null() {
+            return None;
+        }
+        let source = unsafe { IMFSourceReader::from_raw(raw) };
+        let video =
+            unsafe { source.GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0) }
+                .ok()?;
+        let audio =
+            unsafe { source.GetNativeMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, 0) }
+                .ok();
+        let encoding = unsafe { video.GetGUID(&MF_MT_SUBTYPE) }
+            .ok()
+            .and_then(codec)
+            .unwrap_or_default();
+        let pair = |key: &GUID| {
+            unsafe { video.GetUINT64(key) }
+                .ok()
+                .map(|packed| ((packed >> 32) as u32, packed as u32))
+                .filter(|(a, b)| *a > 0 && *b > 0)
+        };
+        let duration = unsafe {
+            source.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+        }
+        .ok()
+        .map(seconds)
+        .filter(|seconds| *seconds > 0.0)
+        .map(|seconds| {
+            let millis = (f64::from(seconds) * 1000.0).round() as u64;
+            format!(
+                "{:02}:{:02}:{:02}.{:03}",
+                millis / 3_600_000,
+                millis / 60_000 % 60,
+                millis / 1_000 % 60,
+                millis % 1_000
+            )
+        });
+        let audio_value = |key: &GUID| {
+            unsafe { audio.as_ref()?.GetUINT32(key) }
+                .ok()
+                .filter(|n| *n > 0)
+        };
+        let rows = [
+            ("封装格式", container),
+            ("时长", duration),
+            (
+                "分辨率",
+                pair(&MF_MT_FRAME_SIZE).map(|(width, height)| format!("{width} × {height}")),
+            ),
+            (
+                "帧率",
+                pair(&MF_MT_FRAME_RATE).map(|(frames, period)| {
+                    format!("{:.2} fps", f64::from(frames) / f64::from(period))
+                }),
+            ),
+            (
+                "视频码率",
+                unsafe { video.GetUINT32(&MF_MT_AVG_BITRATE) }
+                    .ok()
+                    .filter(|rate| *rate > 0)
+                    .map(|rate| format!("{:.0} kb/s", f64::from(rate) / 1000.0)),
+            ),
+            (
+                "音频编码",
+                audio
+                    .as_ref()
+                    .and_then(|track| unsafe { track.GetGUID(&MF_MT_SUBTYPE) }.ok())
+                    .and_then(codec),
+            ),
+            (
+                "音频声道",
+                audio_value(&MF_MT_AUDIO_NUM_CHANNELS).map(|count| count.to_string()),
+            ),
+            (
+                "采样率",
+                audio_value(&MF_MT_AUDIO_SAMPLES_PER_SECOND).map(|rate| format!("{rate} Hz")),
+            ),
+            (
+                "音频码率",
+                audio_value(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND)
+                    .map(|rate| format!("{:.0} kb/s", f64::from(rate) * 0.008)),
+            ),
+        ];
+        let summary = rows
+            .into_iter()
+            .filter_map(|(label, value)| value.map(|value| format!("{label}  {value}")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some(super::VideoMetadata { encoding, summary })
     }
 
     #[implement(IMFPMediaPlayerCallback)]
@@ -246,8 +422,11 @@ mod win {
                 app.get_video_height(),
             ]
             .map(|value| (value * scale).round() as i32);
-            let hidden = rect[2] <= 1 || rect[3] <= 1 || app.get_confirm_open()
-                || app.get_export_open() || app.get_toolbar_menu_open();
+            let hidden = rect[2] <= 1
+                || rect[3] <= 1
+                || app.get_confirm_open()
+                || app.get_export_open()
+                || app.get_toolbar_menu_open();
             unsafe {
                 if hidden {
                     if !self.hidden {
@@ -316,7 +495,12 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{Player, thumbnail};
+pub use win::{Player, metadata, thumbnail};
+
+#[cfg(not(windows))]
+pub fn metadata(_: &std::path::Path) -> Option<VideoMetadata> {
+    None
+}
 
 #[cfg(not(windows))]
 pub fn thumbnail(_: &std::path::Path, _: u32) -> Option<gimage_core::RgbaImage> {
@@ -337,5 +521,21 @@ impl Player {
     }
     pub fn command(&self, _: &str, _: f32) -> Result<(), String> {
         Ok(())
+    }
+}
+
+
+#[cfg(all(test, windows))]
+mod tests {
+    #[test]
+    fn reads_native_video_and_audio_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("video.mp4");
+        std::fs::write(&path, include_bytes!("../tests/fixtures/probe-av.mp4")).unwrap();
+        let details = super::metadata(&path).expect("Media Foundation must read the test MP4");
+        assert_eq!(details.encoding, "H.264 / AVC");
+        for text in ["MP4", "64 × 32", "25.00 fps", "AAC", "44100 Hz"] {
+            assert!(details.summary.contains(text), "missing {text}: {}", details.summary);
+        }
     }
 }

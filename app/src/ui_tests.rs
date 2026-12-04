@@ -1289,7 +1289,7 @@ fn pinned_library_row_is_keyboard_accessible_and_is_a_drop_target() {
 fn inbox_rows_show_counts_and_select_the_watched_directory() {
     let window = window();
     let app = window.global::<App>();
-    app.set_inbox_folders(ModelRc::new(VecModel::from(vec![crate::FolderRow {
+    app.set_inbox_folders(ModelRc::new(VecModel::from(vec![crate::InboxFolderRow { available: true,
         name: "Incoming".into(), path: "D:/Incoming".into(), count: 7, ..Default::default()
     }])));
     let observed = Rc::new(RefCell::new(None));
@@ -1346,4 +1346,55 @@ fn sidebar_section_divider_resizes_and_heading_collapses() {
     ElementHandle::find_by_accessible_label(&window, "最近打开").next().unwrap().mock_single_click(Button::Left);
     assert!(app.get_recent_collapsed());
     assert!(app.get_tree_top() < original_tree_top);
+}
+
+
+#[test]
+fn preview_tiles_keep_their_width_as_the_strip_fills_and_mark_videos() {
+    let window = window();
+    let app = window.global::<App>();
+    let video = ImageCell { id: 12, name: "clip.mp4".into(), video: true, ..Default::default() };
+    app.set_page(1);
+    app.set_preview_id(video.id);
+    app.set_preview_items(ModelRc::new(VecModel::from(vec![video.clone()])));
+    let tile = || ElementHandle::find_by_accessible_label(&window, "clip.mp4").next().unwrap();
+    let width = tile().size().width;
+    assert!(width > 25.0);
+    assert!(ElementHandle::find_by_accessible_label(&window, "视频").next().is_some());
+    let rows = [video].into_iter().chain((0..6).map(|i| ImageCell {
+        id: 20 + i, name: format!("image-{i}.jpg").into(), ..Default::default()
+    })).collect::<Vec<_>>();
+    app.set_preview_items(ModelRc::new(VecModel::from(rows)));
+    assert_eq!(tile().size().width, width);
+}
+
+
+#[test]
+fn folder_cards_offer_drag_and_sub_assets_splitter_resizes() {
+    let window = window();
+    let app = window.global::<App>();
+    app.set_folder_path("D:/Media".into());
+    app.set_show_descendants(true);
+    app.set_child_folders(ModelRc::new(VecModel::from(vec![ChildFolder {
+        name: "Folder to move".into(), path: "D:/Media/child".into(), ..Default::default()
+    }])));
+    let recorded = Rc::new(RefCell::new(None));
+    let received = Rc::clone(&recorded);
+    app.on_drag_folder(move |path, inbox| *received.borrow_mut() = Some((path, inbox)));
+    let folder = ElementHandle::find_by_accessible_label(&window, "Folder to move").next().unwrap();
+    let at = folder.absolute_position();
+    let from = LogicalPosition::new(at.x + 30.0, at.y + 30.0);
+    pointer(&window, Button::Left, from, LogicalPosition::new(from.x + 12.0, from.y));
+    assert_eq!(*recorded.borrow(), Some(("D:/Media/child".into(), false)));
+
+    let fold = || ElementHandle::find_by_accessible_label(&window, "折叠子素材").next().unwrap();
+    let at = fold().absolute_position();
+    let from = LogicalPosition::new(at.x - 80.0, at.y - 4.0);
+    let previous = app.get_child_height();
+    pointer(&window, Button::Left, from, LogicalPosition::new(from.x, from.y + 32.0));
+    assert!(app.get_child_height() > previous);
+    fold().mock_single_click(Button::Left);
+    assert!(app.get_child_assets_collapsed());
+    ElementHandle::find_by_accessible_label(&window, "展开子素材").next().unwrap().mock_single_click(Button::Left);
+    assert!(!app.get_child_assets_collapsed());
 }

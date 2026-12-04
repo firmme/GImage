@@ -1,3 +1,4 @@
+import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { App } from "state.slint";
 import {
@@ -243,5 +244,39 @@ export component ConfirmDialog inherits DialogShell {
             primary: App.confirm-danger || App.confirm-discard;
             clicked => { App.confirm-accepted(); }
         }
+    }
+}
+
+export component InboxFolderMoveDialog inherits DialogShell {
+    panel-width: 570px;
+    dismissed => { App.inbox-folder-move-choice(0); }
+    Text { text: App.inbox-move-title; color: Theme.text; font-size: 15px; font-weight: 600; }
+    Text {
+        text: "目录中包含以下其他文件。可以一并移动，或把它们留在原目录。";
+        color: Theme.text-muted; font-size: 12px; wrap: word-wrap;
+    }
+    Rectangle {
+        height: min(280px, App.inbox-move-tree.length * 25px + 8px);
+        border-width: 1px;
+        border-color: Theme.border;
+        border-radius: 5px;
+        background: Theme.bg;
+        ListView {
+            x: 6px; y: 4px;
+            width: parent.width - 12px; height: parent.height - 8px;
+            for line in App.inbox-move-tree: Text {
+                height: 25px;
+                text: line; color: Theme.text; font-size: 12px;
+                overflow: elide; vertical-alignment: center;
+                Tooltip { text: @markdown("\{line}"); }
+            }
+        }
+    }
+    HorizontalLayout {
+        alignment: end;
+        spacing: 8px;
+        AppButton { text: "取消"; ghost: true; clicked => { App.inbox-folder-move-choice(0); } }
+        AppButton { text: "保留其他文件"; clicked => { App.inbox-folder-move-choice(1); } }
+        AppButton { text: "移动所有文件"; primary: true; clicked => { App.inbox-folder-move-choice(2); } }
     }
 }

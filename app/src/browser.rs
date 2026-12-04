@@ -656,9 +656,10 @@ impl UiState {
         }) {
             app.set_sel_created("—".into());
             app.set_sel_accessed("—".into());
+            app.set_sel_encoding(if meta.format.is_video() { "—".into() } else { meta.format.label().into() });
             app.set_sel_dpi("—".into());
             app.set_sel_depth("—".into());
-            app.set_exif_text(if meta.missing { "未找到 EXIF 信息" } else { "正在读取…" }.into());
+            app.set_exif_text(if !meta.missing { "正在读取…" } else if meta.format.is_video() { "未找到视频元数据" } else { "未找到 EXIF 信息" }.into());
             let revision = self.core.next_seq();
             self.browser.details_request = Some((revision, meta));
             self.request_asset_details();
@@ -1049,6 +1050,7 @@ impl UiState {
                 app.set_sel_accessed(details.accessed.into());
                 app.set_sel_dpi(details.dpi.into());
                 app.set_sel_depth(details.depth.into());
+                app.set_sel_encoding(details.encoding.into());
                 app.set_exif_text(details.exif.into());
             }
         }
@@ -1091,6 +1093,7 @@ impl UiState {
         self.clear_selection();
         let app = self.ui.global::<App>();
         app.set_selected_child_folder(display.into());
+        app.set_child_assets_collapsed(false);
         let refresh = app.get_show_descendants() && app.get_child_folder_scope() != display;
         app.set_child_folder_scope(display.into());
         self.browser.filter.directory_prefix = path;

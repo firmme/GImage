@@ -1,7 +1,8 @@
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
+import { FolderDragArea, VideoBadge } from "widgets.slint";
 import { App, ChildFolder, GridRow, ImageCell } from "state.slint";
-import { LibrarySidebar } from "library.slint";
+import { LibrarySidebar, SectionResize } from "library.slint";
 import { PreviewPage, VideoPreview, PreviewOverlay } from "preview.slint";
 import { Icon } from "icons.slint";
 import { DirectoryMenu, FileMenu, IconMenu } from "context.slint";
@@ -89,21 +90,9 @@ component CardView inherits Rectangle {
                 }
             }
 
-            if root.cell.video: Rectangle {
-                x: 8px;
-                y: parent.height - self.height - 8px;
-                width: 52px;
-                height: 22px;
-                border-radius: 4px;
-                background: #171717df;
-                Text {
-                    text: "▶ 视频"; color: #ffffff; font-size: 11px;
-                    horizontal-alignment: center; vertical-alignment: center;
-                }
-            }
-            if root.cell.video && root.cell.state != 1: Text {
-                text: "▶"; color: Theme.accent; font-size: 24px;
-                horizontal-alignment: center; vertical-alignment: center;
+            if root.cell.video: VideoBadge {
+                x: 5px;
+                y: parent.height - self.height - 5px;
             }
 
         }
@@ -397,6 +386,7 @@ component FileInspector inherits InspectorScroll {
         MetaRow { label: "修改时间"; value: App.sel-modified; }
         MetaRow { label: "创建时间"; value: App.sel-created; }
         MetaRow { label: "访问时间"; value: App.sel-accessed; }
+        MetaRow { label: "编码格式"; value: App.sel-encoding; }
         if !App.sel-video: MetaRow { label: "DPI"; value: App.sel-dpi; }
         if !App.sel-video: MetaRow { label: "位深度"; value: App.sel-depth; }
         if App.sel-status != "": MetaRow { label: "状态"; value: App.sel-status; }
@@ -437,10 +427,10 @@ component FileInspector inherits InspectorScroll {
             enabled: !App.sel-missing;
             clicked => { App.reveal-in-explorer(App.selected-id); }
         }
-        if !App.sel-video: VerticalLayout {
+        VerticalLayout {
             spacing: 8px;
             Divider {}
-            SectionTitle { text: "EXIF 信息"; }
+            SectionTitle { text: App.sel-video ? "视频元数据" : "EXIF 信息"; }
             Rectangle {
                 height: exif-details.preferred-height;
                 exif-details := Text {
@@ -452,7 +442,7 @@ component FileInspector inherits InspectorScroll {
                 }
                 ContextMenuArea {
                     Menu {
-                        MenuItem { title: "复制 EXIF 信息"; activated => { App.copy-text(App.exif-text); } }
+                        MenuItem { title: App.sel-video ? "复制视频元数据" : "复制 EXIF 信息"; activated => { App.copy-text(App.exif-text); } }
                     }
                 }
             }
@@ -578,16 +568,12 @@ component FolderCard inherits Rectangle {
             if (event.text == " ") { App.select-child-folder(root.folder.path); return accept; }
             return reject;
         }
-        open := TouchArea {
-            mouse-cursor: pointer;
-            pointer-event(event) => {
-                if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
-                    keys.focus();
-                    folder-menu.show-at-pointer(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
-                }
-            }
-            clicked => { keys.focus(); App.select-child-folder(root.folder.path); }
-            double-clicked => { App.open-folder-path(root.folder.path); }
+        open := FolderDragArea {
+            directory: root.folder.path;
+            inbox: App.inbox-path != "";
+            context-requested(x, y) => { keys.focus(); folder-menu.show-at-pointer(x, y); }
+            clicked => { if (!self.drag-started) { keys.focus(); App.select-child-folder(root.folder.path); } }
+            double-clicked => { if (!self.drag-started) { App.open-folder-path(root.folder.path); } }
         }
     }
     folder-name := CardLabel {
@@ -630,7 +616,10 @@ component FolderPane inherits Rectangle {
     property <length> card-width: max(1px, min(App.card-size, folders.visible-width));
     property <length> row-height: card-width * 0.74 + 36px;
     property <int> rows: ceil(App.child-folders.length / root.columns);
-    height: min(rows * row-height, min(row-height * 2, max(App.window-height / 3, row-height)));
+    property <length> maximum-pane-height: max(row-height, App.window-height * 0.7);
+    height: App.show-descendants && App.child-pane-height > 0px
+        ? clamp(App.child-pane-height, min(64px, root.maximum-pane-height), root.maximum-pane-height)
+        : min(rows * row-height, min(row-height * 2, max(App.window-height / 3, row-height)));
     property <length> top: folders.absolute-position.y;
     property <length> left: folders.absolute-position.x;
     property <length> extent: folders.visible-width;
@@ -728,7 +717,10 @@ export component BrowserPage inherits Rectangle {
                     }
 
                     if App.child-folders.length > 0 && App.file-grid-prefix == 0: FolderPane {}
-                    if App.show-descendants && App.child-folders.length > 0: Divider {}
+                    if App.show-descendants && App.child-folders.length > 0: SectionResize {
+                        content-height: App.child-height;
+                        resized(value) => { App.child-pane-height = clamp(value, 64px, max(64px, App.window-height * 0.7)); }
+                    }
                     if App.show-descendants: HorizontalLayout {
                         height: 30px;
                         SectionTitle { text: "子素材"; }
@@ -739,8 +731,14 @@ export component BrowserPage inherits Rectangle {
                             text: "显示全部";
                             clicked => { App.select-child-folder(""); }
                         }
+                        if App.child-folder-scope == "": IconButton {
+                            side: 26px;
+                            icon: App.child-assets-collapsed ? "chevron-down" : "chevron-up";
+                            tip: App.child-assets-collapsed ? "展开子素材" : "折叠子素材";
+                            clicked => { App.child-assets-collapsed = !App.child-assets-collapsed; }
+                        }
                     }
-                    if App.show-descendants && App.grid-rows.length == 0 && !App.scanning: Text {
+                    if App.show-descendants && !App.child-assets-collapsed && App.grid-rows.length == 0 && !App.scanning: Text {
                         height: 30px;
                         text: "当前深度和筛选条件下没有子素材";
                         color: Theme.text-muted;
@@ -798,7 +796,7 @@ export component BrowserPage inherits Rectangle {
                     }
 
                     if App.grid-rows.length == 0 && App.child-folders.length > 0 && !App.scanning: Rectangle { vertical-stretch: 1; }
-                    if App.grid-rows.length > 0: Rectangle {
+                    if App.grid-rows.length > 0 && (!App.show-descendants || !App.child-assets-collapsed): Rectangle {
                       vertical-stretch: 1;
                       grid-area := ListView {
                         width: parent.width - 8px;
@@ -871,6 +869,20 @@ export component BrowserPage inherits Rectangle {
                       }
                     }
 
+                }
+                if App.drop-browser-area && App.page == 0: Rectangle {
+                    border-width: 3px;
+                    border-radius: 6px;
+                    border-color: Theme.accent;
+                    background: #5296eb23;
+                    Text {
+                        text: App.drop-moving ? "移动到当前目录" : "复制到当前目录";
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                        vertical-alignment: bottom;
+                        y: 0px;
+                        height: parent.height - 7px;
+                    }
                 }
                 if App.box-visible && App.page == 0: Rectangle {
                     x: App.box-x - grid-host.absolute-position.x;

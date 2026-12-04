@@ -191,7 +191,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     action(&mut state.borrow_mut());
                     ran_ui_action = true;
                 }
-                let drag = {
+                let (drag, from_inbox) = {
                     let mut state = state.borrow_mut();
                     state.tick();
                     if ran_ui_action { state.sync_settings_window(); }
@@ -199,7 +199,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 if let Some(ui) = window.upgrade() {
                     if !drag.is_empty() {
-                        ui::drop_files::drag_out(&ui, &queue, drag);
+                        ui::drop_files::drag_out(&ui, &queue, drag, from_inbox);
                     }
                     let app = ui.global::<App>();
                     let scale = ui.window().scale_factor();

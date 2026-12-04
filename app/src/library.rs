@@ -17,7 +17,8 @@ pub(super) struct LibraryState {
     expand_all: bool,
     tree_jobs: Option<crossbeam_channel::Sender<TreeRequest>>,
     tree_changes: FolderChanges,
-    pub(super) drag: Vec<PathBuf>,
+    drag: Vec<PathBuf>,
+    drag_inbox: bool,
     name_operation: Option<NameOperation>,
     file_operations: Option<crossbeam_channel::Sender<FileJob>>,
     file_history: History,
@@ -91,7 +92,7 @@ impl LibraryState {
 
     fn parent_within_root<'a>(&self, path: &'a Path) -> Option<&'a Path> {
         let visit = self.current()?;
-        if !matches!(visit.source, BrowserSource::Library) { return None; }
+        if matches!(visit.source, BrowserSource::Temporary(_)) { return None; }
         path.parent().filter(|parent| parent.starts_with(&visit.root))
     }
 }
@@ -113,6 +114,7 @@ enum FileOperation {
     Rename { path: PathBuf, name: String },
     CreateDirectory(PathBuf),
     Replay { entry: FileHistoryEntry, direction: Direction },
+    IntakeFolder { plan: super::inbox::InboxFolderMove, all: bool },
     Intake { assets: Vec<crate::intake_watch::Asset>, destination: PathBuf },
 }
 
@@ -385,11 +387,11 @@ impl UiState {
         self.library.visit_source(&session.path, session.path.clone(), BrowserSource::Temporary(session.clone()));
     }
 
-    pub(super) fn record_inbox_folder(&mut self, path: &Path, position: Option<usize>) {
+    pub(super) fn record_inbox_folder(&mut self, path: &Path, root: &Path, position: Option<usize>) {
         if let Some(position) = position {
             self.library.position = position;
         } else {
-            self.library.visit_source(path, path.to_owned(), BrowserSource::Inbox);
+            self.library.visit_source(path, root.to_owned(), BrowserSource::Inbox);
         }
     }
 
@@ -451,7 +453,8 @@ impl UiState {
             if let Some(parent) = self.library.current()
                 .and_then(|visit| self.library.parent_within_root(&visit.path).map(Path::to_owned))
             {
-                self.open_folder(parent);
+                if self.browsing_inbox() { self.open_inbox_folder(parent, None, false); }
+                else { self.open_folder(parent); }
             }
             return;
         }
@@ -619,7 +622,7 @@ impl UiState {
         self.queue_file_operation(FileOperation::Rename { path, name: name.into() });
     }
 
-    pub(super) fn remap_library_paths(&mut self, path: &Path, destination: &Path) {
+    pub(super) fn remap_library_paths(&mut self, path: &Path, destination: &Path, preserve_inbox: bool) {
         let remap = |item: &Path| remap_under(item, path, destination);
         let mut settings = self.core.settings_snapshot();
         for root in &mut settings.library_roots {
@@ -633,6 +636,7 @@ impl UiState {
             *last = new;
         }
         for item in &mut self.library.history {
+            if preserve_inbox && matches!(item.source, BrowserSource::Inbox) { continue; }
             if let Some(new) = remap(&item.path) {
                 item.path = new;
             }
@@ -659,7 +663,7 @@ impl UiState {
         settings.folder_sorts = settings.folder_sorts.into_iter()
             .map(|(item, sort)| (remap(&item).unwrap_or(item), sort)).collect();
         for watch in &mut settings.watch_directories {
-            if let Some(new) = remap(&watch.path) {
+            if !preserve_inbox && let Some(new) = remap(&watch.path) {
                 watch.path = new;
             }
         }
@@ -1040,6 +1044,10 @@ impl UiState {
         self.queue_file_operation(FileOperation::Intake { assets, destination })
     }
 
+    pub(super) fn queue_intake_folder(&mut self, plan: super::inbox::InboxFolderMove, all: bool) -> bool {
+        self.queue_file_operation(FileOperation::IntakeFolder { plan, all })
+    }
+
     fn publish_file_history(&self) {
         let app = self.ui.global::<App>();
         app.set_file_undo_label(self.library.file_history.description(Direction::Undo).into());
@@ -1079,7 +1087,7 @@ impl UiState {
                 .spawn(move || {
                     while let Ok(job) = receive.recv() {
                         let mut changes = FolderChanges::default();
-                        let intake = matches!(&job.operation, FileOperation::Intake { .. });
+                        let intake = matches!(&job.operation, FileOperation::Intake { .. } | FileOperation::IntakeFolder { .. });
                         let mut replay = None;
                         let mut created = None;
                         let action;
@@ -1098,6 +1106,11 @@ impl UiState {
                                 action = "收录";
                                 changes.merge(FolderChanges::path(destination.clone()));
                                 super::inbox::move_assets(&core.settings_snapshot(), assets, destination)
+                            }
+                            FileOperation::IntakeFolder { plan, all } => {
+                                action = "收录";
+                                changes.merge(FolderChanges::path(plan.destination.clone()));
+                                super::inbox::move_folder(&core.settings_snapshot(), plan, all)
                             }
                             FileOperation::Rename { path, name } => {
                                 action = "重命名";
@@ -1172,24 +1185,36 @@ impl UiState {
         true
     }
 
-    pub fn take_drag_paths(&mut self) -> Vec<PathBuf> {
-        std::mem::take(&mut self.library.drag)
+    pub fn take_drag_paths(&mut self) -> (Vec<PathBuf>, bool) {
+        (std::mem::take(&mut self.library.drag), std::mem::take(&mut self.library.drag_inbox))
     }
 
     pub(super) fn drop_on_library(&mut self, paths: Vec<PathBuf>, target: &str, internal: bool) {
-        if paths.is_empty() || self.saving.is_some() || self.pending_confirm.is_some() {
+        self.drop_on_library_from(paths, target, internal, internal && self.browsing_inbox());
+    }
+
+    pub(super) fn drop_on_library_from(&mut self, paths: Vec<PathBuf>, target: &str, internal: bool, from_inbox: bool) {
+        if paths.is_empty() || self.saving.is_some() || self.pending_confirm.is_some() || self.ui.global::<App>().get_inbox_move_open() {
             return;
         }
         if matches!(self.page, 0 | 1) {
             if let Some(destination) = self.tree_path(target).or_else(|| {
-                self.app()?
-                    .get_child_folders()
+                let app = self.app()?;
+                if app.get_folder_path() == target && !target.is_empty() {
+                    return self.core.current_session().filter(|session| session.temporary_catalog.is_none()).map(|session| session.path);
+                }
+                if self.browsing_inbox() { return None; }
+                app.get_child_folders()
                     .iter()
                     .find(|folder| folder.path == target)
                     .map(|folder| PathBuf::from(folder.path.as_str()))
             }) {
-                if internal && self.browsing_inbox() {
-                    self.move_inbox_selection(paths, destination);
+                if from_inbox {
+                    if let [source] = paths.as_slice() && source.is_dir() {
+                        self.plan_inbox_folder_move(source.clone(), destination);
+                    } else {
+                        self.move_inbox_selection(paths, destination);
+                    }
                 } else {
                     self.transfer_to(paths, destination, internal);
                 }
@@ -1274,6 +1299,18 @@ pub(super) fn wire(ui: &MainWindow, queue: ActionQueue) {
     action!(on_drag_files, |id| |s: &mut UiState| {
         if s.page == 0 {
             s.library.drag = s.selection_paths(Some(id as i64));
+            s.library.drag_inbox = s.browsing_inbox();
+        }
+    });
+    action!(on_drag_folder, |path, inbox| |s: &mut UiState| {
+        if s.page != 0 || s.pending_confirm.is_some() { return; }
+        let source = if inbox { s.inbox_display_path(path.as_str()) } else {
+            s.tree_path(path.as_str()).or_else(|| s.browser.folder_covers.iter()
+                .find(|folder| folder.path == path.as_str()).map(|folder| folder.source_path.clone()))
+        };
+        if let Some(source) = source.filter(|source| source.is_dir()) {
+            s.library.drag = vec![source];
+            s.library.drag_inbox = inbox;
         }
     });
     action!(on_file_rename_accepted, |name| |s: &mut UiState| s

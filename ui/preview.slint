@@ -1,7 +1,7 @@
 import { Theme } from "theme.slint";
 import { App } from "state.slint";
 import { FileMenu } from "context.slint";
-import { AppButton, EmptyHint, IconButton } from "widgets.slint";
+import { AppButton, EmptyHint, IconButton, VideoBadge } from "widgets.slint";
 import { Icon } from "icons.slint";
 
 component ZoomField inherits Rectangle {
@@ -567,7 +567,8 @@ export component PreviewOverlay inherits Rectangle {
     }
     filmstrip := TouchArea {
         visible: App.preview-items.length > 0 && (idle.running || self.has-hover);
-        width: min(parent.width - 24px, App.preview-items.length * 66px + 90px);
+        property <length> tile-width: clamp((parent.width - 106px) / 7, 34px, 60px);
+        width: 82px + App.preview-items.length * (self.tile-width + 6px);
         height: 62px;
         x: (parent.width - self.width) / 2;
         y: parent.height - self.height - (App.preview-video ? 48px : 43px);
@@ -583,8 +584,8 @@ export component PreviewOverlay inherits Rectangle {
                 }
             }
             for asset in App.preview-items: Rectangle {
-                min-width: 0px;
-                horizontal-stretch: 1;
+                width: filmstrip.tile-width;
+                height: 50px;
                 border-radius: 5px;
                 background: #222222b8;
                 drop-shadow-color: #00000085;
@@ -596,8 +597,10 @@ export component PreviewOverlay inherits Rectangle {
                     border-radius: 5px;
                     clip: true;
                     Image {
+                        width: parent.width;
+                        height: parent.height;
                         source: asset.thumb;
-                        image-fit: contain;
+                        image-fit: cover;
                         visible: asset.state == 1;
                     }
                     if asset.state != 1: Icon {
@@ -610,6 +613,10 @@ export component PreviewOverlay inherits Rectangle {
                     border-radius: 5px;
                     border-width: asset.id == App.preview-id ? 2px : tile.has-hover ? 1px : 0px;
                     border-color: asset.id == App.preview-id ? Theme.accent : #ffffff9c;
+                }
+                if asset.video: VideoBadge {
+                    x: 4px;
+                    y: parent.height - self.height - 4px;
                 }
                 accessible-role: button;
                 accessible-label: asset.name;

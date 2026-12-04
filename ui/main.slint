@@ -1,12 +1,12 @@
 import { Theme } from "theme.slint";
-import { App, ChildFolder, ConvertRow, FolderRow, FormatChip, GridRow, ImageCell, LibraryRow, RenameRow, TaskRow } from "state.slint";
+import { App, ChildFolder, ConvertRow, FolderRow, FormatChip, GridRow, ImageCell, InboxFolderRow, LibraryRow, RenameRow, TaskRow } from "state.slint";
 import { BrowserPage } from "browser.slint";
 import { EditorPage } from "editor.slint";
 import { TasksPage } from "tasks.slint";
 export { SettingsWindow } from "settings.slint";
 import { ConvertPage } from "convert.slint";
 import { RenamePage } from "rename.slint";
-import { ConfirmDialog, ExportDialog } from "dialogs.slint";
+import { ConfirmDialog, ExportDialog, InboxFolderMoveDialog } from "dialogs.slint";
 
 import { TitleBar, ToolboxPanel, CardSizePanel } from "titlebar.slint";
 import { AppButton, WindowOutline } from "widgets.slint";
@@ -74,7 +74,8 @@ export component MainWindow inherits Window {
                 if (event.text == Key.Escape) { App.file-rename = ""; return accept; }
                 return reject;
             }
-            if (App.confirm-open || App.export-open) { return reject; }
+            if (App.inbox-move-open && event.text == Key.Escape) { App.inbox-folder-move-choice(0); return accept; }
+            if (App.confirm-open || App.export-open || App.inbox-move-open) { return reject; }
             if (event.text == Key.Escape && App.toolbox-open) {
                 App.toolbox-open = false;
                 return accept;
@@ -199,6 +200,7 @@ export component MainWindow inherits Window {
             width: app-root.width;
             height: app-root.height;
         }
+        if App.inbox-move-open: InboxFolderMoveDialog { width: app-root.width; height: app-root.height; }
         if App.file-rename != "": Rectangle {
             width: parent.width;
             height: parent.height;
@@ -248,5 +250,5 @@ export component MainWindow inherits Window {
     }
 }
 
-export { App, ChildFolder, ImageCell, GridRow, TaskRow, FolderRow, LibraryRow, FormatChip, ConvertRow, RenameRow }
+export { App, ChildFolder, ImageCell, GridRow, TaskRow, FolderRow, InboxFolderRow, LibraryRow, FormatChip, ConvertRow, RenameRow }
 export { Theme }

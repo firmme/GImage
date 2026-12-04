@@ -51,6 +51,16 @@ export struct FolderRow {
     count: int,
 }
 
+export struct InboxFolderRow {
+    name: string,
+    path: string,
+    count: int,
+    depth: int,
+    expanded: bool,
+    has-children: bool,
+    available: bool,
+}
+
 export struct FormatChip {
     label: string,
     active: bool,
@@ -130,9 +140,10 @@ export global App {
     in-out property <length> window-height: 860px;
     callback exit-requested();
 
-    in-out property <[FolderRow]> inbox-folders: [];
+    in-out property <[InboxFolderRow]> inbox-folders: [];
     in-out property <string> inbox-path: "";
     callback browse-inbox(string);
+    callback toggle-inbox-folder(string);
     in-out property <[WatchDirectoryRow]> watch-directories: [];
     callback add-watch-directory();
     callback remove-watch-directory(string);
@@ -239,6 +250,14 @@ export global App {
     callback file-history-action(string);
     callback browser-key(string, int);
     callback drag-files(int);
+    callback drag-folder(string, bool);
+    in-out property <bool> inbox-move-open: false;
+    in-out property <string> inbox-move-title: "";
+    in-out property <[string]> inbox-move-tree: [];
+    callback inbox-folder-move-choice(int);
+    in-out property <bool> child-assets-collapsed: false;
+    in-out property <length> child-pane-height: 0px;
+    in-out property <bool> drop-browser-area: false;
     in-out property <string> file-rename: "";
     in-out property <string> file-name-title: "重命名素材";
     callback file-rename-accepted(string);
@@ -296,6 +315,7 @@ export global App {
     in-out property <int> preview-pos: 0;
     in-out property <int> preview-total: 0;
     in-out property <bool> exif-open: false;
+    in-out property <string> sel-encoding: "—";
     in-out property <string> exif-text: "";
     callback preview-detail-changed(bool);
 
@@ -343,6 +363,7 @@ export global App {
     in-out property <bool> settings-recursive: true;
     in-out property <bool> settings-hidden: false;
     in-out property <bool> settings-low-power: false;
+    in-out property <bool> settings-check-updates: false;
     in-out property <int> context-browse: 0;
     in-out property <int> context-convert: 0;
     in-out property <int> context-rename: 1;

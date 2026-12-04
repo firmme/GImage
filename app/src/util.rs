@@ -67,6 +67,7 @@ pub fn file_version(path: &Path) -> std::io::Result<FileVersion> {
 pub struct AssetDetails {
     pub created: String,
     pub accessed: String,
+    pub encoding: String,
     pub dpi: String,
     pub depth: String,
     pub exif: String,
@@ -82,6 +83,12 @@ pub fn asset_details(path: &Path, video: bool) -> AssetDetails {
         let file = std::fs::File::open(path).ok()?;
         exif::Reader::new().read_from_container(&mut std::io::BufReader::new(file)).ok()
     }).flatten();
+    let video_details = video.then(|| crate::video::metadata(path)).flatten();
+    let encoding = if video {
+        video_details.as_ref().map(|details| details.encoding.clone())
+    } else {
+        gimage_engine::image_encoding(path)
+    }.filter(|encoding| !encoding.is_empty()).unwrap_or_else(|| "—".into());
     let dpi = exif.as_ref().and_then(exif_dpi).or(image.dpi);
     let axis = |dpi: f64| format!("{dpi:.2}").trim_end_matches('0').trim_end_matches('.').to_owned();
     let dpi = dpi.map(|(x, y)| {
@@ -91,9 +98,14 @@ pub fn asset_details(path: &Path, video: bool) -> AssetDetails {
     AssetDetails {
         created: date(metadata.as_ref().and_then(|meta| meta.created().ok())),
         accessed: date(metadata.as_ref().and_then(|meta| meta.accessed().ok())),
+        encoding,
         dpi,
         depth: image.bits_per_pixel.map(|bits| format!("{bits} 位/像素")).unwrap_or_else(|| "—".into()),
-        exif: exif.as_ref().map(exif_text).unwrap_or_else(|| "未找到 EXIF 信息".into()),
+        exif: if video {
+            video_details.map(|details| details.summary).unwrap_or_else(|| "未找到可读取的视频元数据".into())
+        } else {
+            exif.as_ref().map(exif_text).filter(|text| !text.is_empty()).unwrap_or_else(|| "未找到 EXIF 信息".into())
+        },
     }
 }
 
@@ -115,32 +127,51 @@ fn exif_dpi(data: &exif::Exif) -> Option<(f64, f64)> {
 }
 
 fn exif_text(data: &exif::Exif) -> String {
-    use exif::{In, Tag};
-    let fields = [
-        ("厂商", Tag::Make),
-        ("相机", Tag::Model),
-        ("镜头", Tag::LensModel),
-        ("拍摄时间", Tag::DateTimeOriginal),
-        ("曝光时间", Tag::ExposureTime),
-        ("光圈", Tag::FNumber),
-        ("ISO", Tag::PhotographicSensitivity),
-        ("焦距", Tag::FocalLength),
-        ("曝光补偿", Tag::ExposureBiasValue),
-        ("方向", Tag::Orientation),
-        ("软件", Tag::Software),
+    use exif::{In, Tag, Value};
+    let get = |tag| data.get_field(tag, In::PRIMARY);
+    let text = |tag| {
+        let Value::Ascii(values) = &get(tag)?.value else { return None; };
+        let value = String::from_utf8_lossy(values.first()?).trim_matches(|ch: char| ch == '\0' || ch.is_whitespace()).to_owned();
+        (!value.is_empty()).then_some(value)
+    };
+    let number = |tag| {
+        let value = match &get(tag)?.value {
+            Value::Rational(values) => values.first()?.to_f64(),
+            Value::SRational(values) => values.first()?.to_f64(),
+            other => f64::from(other.get_uint(0)?),
+        };
+        value.is_finite().then_some(value)
+    };
+    let display = |value: f64| format!("{value:.2}").trim_end_matches('0').trim_end_matches('.').to_owned();
+    let choice = |tag, values: &[&str]| {
+        let index = get(tag)?.value.get_uint(0)? as usize;
+        values.get(index).filter(|value| !value.is_empty()).map(|value| value.to_string())
+    };
+    let timestamp = text(Tag::DateTimeOriginal).or_else(|| text(Tag::DateTimeDigitized)).or_else(|| text(Tag::DateTime))
+        .map(|date| date.replacen(':', "-", 2));
+    let shutter = number(Tag::ExposureTime).filter(|seconds| *seconds > 0.0).map(|seconds| {
+        if seconds < 1.0 { format!("1/{} 秒", display(1.0 / seconds)) } else { format!("{} 秒", display(seconds)) }
+    });
+    let rows = [
+        ("厂商", text(Tag::Make)),
+        ("相机", text(Tag::Model)),
+        ("镜头", text(Tag::LensModel)),
+        ("拍摄时间", timestamp),
+        ("快门速度", shutter),
+        ("光圈", number(Tag::FNumber).map(|f| format!("f/{}", display(f)))),
+        ("感光度", number(Tag::PhotographicSensitivity).map(|iso| format!("ISO {iso:.0}"))),
+        ("焦距", number(Tag::FocalLength).map(|mm| format!("{} mm", display(mm)))),
+        ("35 mm 等效焦距", number(Tag::FocalLengthIn35mmFilm).filter(|mm| *mm > 0.0).map(|mm| format!("{mm:.0} mm"))),
+        ("曝光补偿", number(Tag::ExposureBiasValue).map(|ev| format!("{ev:+.2} EV"))),
+        ("曝光模式", choice(Tag::ExposureMode, &["自动曝光", "手动曝光", "自动包围曝光"])),
+        ("白平衡", choice(Tag::WhiteBalance, &["自动", "手动"])),
+        ("闪光灯", get(Tag::Flash).and_then(|field| field.value.get_uint(0)).map(|value| if value & 1 == 0 { "未闪光" } else { "已闪光" }.into())),
+        ("方向", choice(Tag::Orientation, &["", "正常", "水平翻转", "旋转 180°", "垂直翻转", "转置", "顺时针旋转 90°", "反转置", "逆时针旋转 90°"])),
+        ("色彩空间", get(Tag::ColorSpace).and_then(|field| match field.value.get_uint(0)? { 1 => Some("sRGB".into()), 2 => Some("Adobe RGB".into()), _ => None })),
+        ("软件", text(Tag::Software)),
     ];
-    let lines: Vec<_> = fields.iter().filter_map(|(label, tag)| {
-        let value = data.get_field(*tag, In::PRIMARY)?.display_value().with_unit(data).to_string();
-        Some(format!("{label}  {}", value.trim_matches('"')))
-    }).collect();
-    if !lines.is_empty() {
-        return lines.join("\n");
-    }
-    let fields: Vec<_> = data.fields()
-        .filter(|field| field.ifd_num == In::PRIMARY)
-        .map(|field| format!("{}  {}", field.tag, field.display_value().with_unit(data)))
-        .collect();
-    if fields.is_empty() { "未找到 EXIF 信息".into() } else { fields.join("\n") }
+    rows.into_iter().filter_map(|(label, value)| value.map(|value| format!("{label}  {value}"))).collect::<Vec<_>>().join("
+")
 }
 
 pub fn display_path(path: &Path) -> String {
@@ -157,6 +188,26 @@ pub fn display_path(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exif_turns_camera_values_into_readable_units() {
+        use exif::{Field, In, Tag, Value, experimental::Writer};
+        let fields = [
+            Field { tag: Tag::ExposureTime, ifd_num: In::PRIMARY, value: Value::Rational(vec![(1, 125).into()]) },
+            Field { tag: Tag::FNumber, ifd_num: In::PRIMARY, value: Value::Rational(vec![(28, 10).into()]) },
+            Field { tag: Tag::Orientation, ifd_num: In::PRIMARY, value: Value::Short(vec![6]) },
+            Field { tag: Tag::DateTimeOriginal, ifd_num: In::PRIMARY, value: Value::Ascii(vec![b"2026:12:04 11:20:30".to_vec()]) },
+        ];
+        let mut writer = Writer::new();
+        for field in &fields { writer.push_field(field); }
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        writer.write(&mut bytes, true).unwrap();
+        let parsed = exif::Reader::new().read_raw(bytes.into_inner()).unwrap();
+        let readable = exif_text(&parsed);
+        for expected in ["1/125 秒", "f/2.8", "顺时针旋转 90°", "2026-12-04 11:20:30"] {
+            assert!(readable.contains(expected), "{readable}");
+        }
+    }
 
     #[test]
     fn reads_file_times_and_image_properties() {
@@ -184,6 +235,7 @@ mod tests {
         #[cfg(windows)]
         assert_eq!(details.dpi, "300 × 200");
         assert_eq!(details.exif, "未找到 EXIF 信息");
+        assert_eq!(details.encoding, "BMP");
     }
 
     #[test]

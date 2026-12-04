@@ -78,9 +78,11 @@ pub enum AppEvent {
         entry: crate::file_history::Entry,
         replay: Option<crate::file_history::Replay>,
     },
+    InboxFolderMoveReady(Result<crate::ui::inbox::InboxFolderMove, String>),
+    InboxTreeReady { serial: u64, rows: Vec<crate::InboxFolderRow> },
     InboxChanged { revision: u64, snapshot: crate::intake_watch::WatchSnapshot },
     InboxBrowserReady(crate::ui::inbox::InboxBrowserReady),
-    UpdateChecked(Result<Option<crate::updater::Update>, String>),
+    UpdateChecked { result: Result<Option<crate::updater::Update>, String>, automatic: bool },
     UpdateDownloaded(Result<crate::updater::StagedUpdate, String>),
     DroppedBrowser {
         request: u64, generation: u64, page: i32, preview: bool,

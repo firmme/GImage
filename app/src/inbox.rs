@@ -1,8 +1,8 @@
 use super::*;
-use crate::WatchDirectoryRow;
 use crate::core::FolderSession;
 use crate::intake_watch::{self, Asset, Configure, WatchSnapshot, WatchStatus};
 use crate::transfer::FileOperationResult;
+use crate::{InboxFolderRow, WatchDirectoryRow};
 use gimage_catalog::{Catalog, ScannedFile};
 use gimage_core::WatchDirectory;
 use std::path::Path;
@@ -12,16 +12,22 @@ pub(super) struct InboxState {
     watch: Option<crossbeam_channel::Sender<Configure>>,
     revision: u64,
     assets: Vec<Asset>,
+    folders: std::collections::BTreeSet<PathBuf>,
     removed: HashMap<PathBuf, FileVersion>,
     in_flight: HashMap<PathBuf, FileVersion>,
     contents_revision: u64,
     displayed_revision: u64,
     loading: Option<u64>,
+    tree_serial: u64,
+    expanded: HashSet<PathBuf>,
+    folder_move: Option<InboxFolderMove>,
+    checking_move: bool,
+    moving_folder: bool,
 }
 
 impl InboxState {
     pub(super) fn is_moving(&self) -> bool {
-        !self.in_flight.is_empty()
+        !self.in_flight.is_empty() || self.moving_folder
     }
 }
 
@@ -175,6 +181,10 @@ impl UiState {
             })
             .collect();
         self.inbox.removed = still_present;
+        if self.inbox.folders != snapshot.folders {
+            self.inbox.folders = snapshot.folders;
+            self.inbox.contents_revision = self.inbox.contents_revision.wrapping_add(1);
+        }
         self.replace_inbox_assets(assets);
     }
 
@@ -186,31 +196,104 @@ impl UiState {
         self.publish_inbox_folders();
     }
 
-    fn publish_inbox_folders(&self) {
-        let rows: Vec<_> = self
-            .core
+    fn publish_inbox_folders(&mut self) {
+        self.inbox.tree_serial = self.inbox.tree_serial.wrapping_add(1);
+        let serial = self.inbox.tree_serial;
+        let configs = self.core.settings.read().watch_directories.clone();
+        let include_hidden = self.core.settings.read().include_hidden;
+        let expanded = self.inbox.expanded.clone();
+        let assets = self
+            .inbox
+            .assets
+            .iter()
+            .map(|asset| asset.path.clone())
+            .collect::<Vec<_>>();
+        let core = Arc::clone(&self.core);
+        std::thread::spawn(move || {
+            let mut counts = HashMap::<PathBuf, i32>::new();
+            for asset in &assets {
+                for directory in asset.ancestors().skip(1) {
+                    let count = counts.entry(directory.to_owned()).or_default();
+                    *count = count.saturating_add(1);
+                }
+            }
+            let mut rows = Vec::new();
+            for config in configs {
+                let direct_count = if !config.recursive {
+                    Some(
+                        assets
+                            .iter()
+                            .filter(|asset| asset.parent() == Some(config.path.as_path()))
+                            .count()
+                            .min(i32::MAX as usize) as i32,
+                    )
+                } else {
+                    None
+                };
+                let mut pending = vec![(config.path, 0)];
+                while let Some((path, depth)) = pending.pop() {
+                    let expanded = config.recursive && expanded.contains(&path);
+                    let mut children = if expanded {
+                        child_directories(&path, include_hidden)
+                    } else {
+                        Vec::new()
+                    };
+                    let has_children = if expanded {
+                        !children.is_empty()
+                    } else {
+                        config.recursive && has_child_directories(&path, include_hidden)
+                    };
+                    rows.push(InboxFolderRow {
+                        name: file_name_of(&path).into(),
+                        path: display_path(&path).into(),
+                        count: direct_count
+                            .unwrap_or_else(|| counts.get(&path).copied().unwrap_or_default()),
+                        depth,
+                        expanded,
+                        has_children,
+                        available: path.is_dir(),
+                    });
+                    sort_directories(&mut children, gimage_core::FolderSort::NameAscending);
+                    pending.extend(children.into_iter().rev().map(|child| (child, depth + 1)));
+                }
+            }
+            core.emit(AppEvent::InboxTreeReady { serial, rows });
+        });
+    }
+
+    pub(super) fn finish_inbox_tree(&self, serial: u64, rows: Vec<InboxFolderRow>) {
+        if serial == self.inbox.tree_serial {
+            let app = self.ui.global::<App>();
+            if !app.get_inbox_folders().iter().eq(rows.iter().cloned()) {
+                app.set_inbox_folders(ModelRc::new(VecModel::from(rows)));
+            }
+        }
+    }
+
+    pub(super) fn inbox_config_for(&self, path: &Path) -> Option<WatchDirectory> {
+        self.core
             .settings
             .read()
             .watch_directories
             .iter()
-            .map(|config| {
-                let count = self
-                    .inbox
-                    .assets
-                    .iter()
-                    .filter(|asset| intake_watch::in_scope(config, &asset.path))
-                    .count();
-                FolderRow {
-                    id: 0,
-                    name: file_name_of(&config.path).into(),
-                    path: display_path(&config.path).into(),
-                    count: count.min(i32::MAX as usize) as i32,
-                }
+            .filter(|config| {
+                config.path == path || (config.recursive && path.starts_with(&config.path))
             })
-            .collect();
-        let app = self.ui.global::<App>();
-        if !app.get_inbox_folders().iter().eq(rows.iter().cloned()) {
-            app.set_inbox_folders(ModelRc::new(VecModel::from(rows)));
+            .max_by_key(|config| config.path.components().count())
+            .cloned()
+    }
+
+    pub(super) fn inbox_display_path(&self, display: &str) -> Option<PathBuf> {
+        let path = PathBuf::from(display).canonicalize().ok()?;
+        (path.is_dir() && self.inbox_config_for(&path).is_some()).then_some(path)
+    }
+
+    fn toggle_inbox_folder(&mut self, display: &str) {
+        if let Some(path) = self.inbox_display_path(display) {
+            if !self.inbox.expanded.remove(&path) {
+                self.inbox.expanded.insert(path);
+            }
+            self.publish_inbox_folders();
         }
     }
 
@@ -233,13 +316,9 @@ impl UiState {
 
     pub(super) fn current_inbox_path(&self) -> Option<PathBuf> {
         let display = self.ui.global::<App>().get_inbox_path();
-        self.core
-            .settings
-            .read()
-            .watch_directories
-            .iter()
-            .find(|config| display_path(&config.path) == display.as_str())
-            .map(|config| config.path.clone())
+        (!display.is_empty())
+            .then(|| self.inbox_display_path(display.as_str()))
+            .flatten()
     }
 
     pub(super) fn filter_inbox_hidden(&self, root: &Path, filter: &mut ImageFilter) {
@@ -274,15 +353,7 @@ impl UiState {
             self.set_page(0);
             return;
         }
-        let Some(config) = self
-            .core
-            .settings
-            .read()
-            .watch_directories
-            .iter()
-            .find(|config| config.path == path)
-            .cloned()
-        else {
+        let Some(config) = self.inbox_config_for(&path) else {
             self.toast("此待收录目录已从监控列表移除。".into(), true);
             return;
         };
@@ -290,12 +361,15 @@ impl UiState {
             .inbox
             .assets
             .iter()
-            .filter(|asset| intake_watch::in_scope(&config, &asset.path))
+            .filter(|asset| {
+                asset.path.starts_with(&path) && intake_watch::in_scope(&config, &asset.path)
+            })
             .cloned()
             .collect();
         self.drop_request = self.drop_request.wrapping_add(1);
         let request = self.drop_request;
         let revision = self.inbox.contents_revision;
+        let include_hidden = self.core.settings.read().include_hidden;
         let generation = self.generation;
         let page = self.page;
         let core = Arc::clone(&self.core);
@@ -309,7 +383,15 @@ impl UiState {
         let started = std::thread::Builder::new()
             .name("gimage-inbox-browser".into())
             .spawn(move || {
-                let result = build_inbox_session(&core, path, assets, sort, filter);
+                let result = build_inbox_session(
+                    &core,
+                    path,
+                    assets,
+                    sort,
+                    filter,
+                    config.recursive,
+                    include_hidden,
+                );
                 core.emit(AppEvent::InboxBrowserReady(InboxBrowserReady {
                     request,
                     revision,
@@ -351,23 +433,16 @@ impl UiState {
             return;
         }
         self.inbox.displayed_revision = revision;
-        let (session, items) = match result {
+        let (session, items, children) = match result {
             Ok(result) => result,
             Err(error) => {
                 self.toast(error, true);
                 return;
             }
         };
-        if !self
-            .core
-            .settings
-            .read()
-            .watch_directories
-            .iter()
-            .any(|config| config.path == session.path)
-        {
+        let Some(config) = self.inbox_config_for(&session.path) else {
             return;
-        }
+        };
         let selected = refresh
             .then(|| self.browser.selected)
             .flatten()
@@ -390,15 +465,110 @@ impl UiState {
         let marked = marked.iter().filter_map(|path| find(path)).collect();
         drop(catalog);
         if !refresh {
-            self.record_inbox_folder(&session.path, position);
+            self.record_inbox_folder(&session.path, &config.path, position);
+            self.inbox.expanded.extend(
+                session
+                    .path
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|path| path.starts_with(&config.path))
+                    .map(PathBuf::from),
+            );
+            self.publish_inbox_folders();
         }
+        let scope = session.filter.directory_prefix.clone();
+        let show_descendants = !children.is_empty();
         self.show_temporary_browser(session, items, true);
+        self.handle_event(AppEvent::DirectoryContents {
+            generation: self.generation,
+            children,
+            descendants: show_descendants,
+            sort: gimage_core::FolderSort::default(),
+        });
+        if let Some(scope) = scope {
+            let app = self.ui.global::<App>();
+            let display = display_path(&scope);
+            if app
+                .get_child_folders()
+                .iter()
+                .any(|folder| folder.path == display)
+            {
+                app.set_selected_child_folder(display.as_str().into());
+                app.set_child_folder_scope(display.into());
+            }
+        }
+        self.rebuild_rows();
         self.set_marked(marked);
         if let Some(id) = selected {
             self.select(id);
         }
         if position.is_some() {
             self.show_current_history_preview();
+        }
+    }
+
+    pub(super) fn plan_inbox_folder_move(&mut self, source: PathBuf, destination: PathBuf) {
+        if self.inbox.checking_move || self.inbox.folder_move.is_some() || self.inbox.is_moving() {
+            return;
+        }
+        let settings = self.core.settings_snapshot();
+        let core = Arc::clone(&self.core);
+        self.inbox.checking_move = true;
+        std::thread::spawn(move || {
+            let result = (|| {
+                let destination = valid_folder_target(&settings, &source, &destination)?;
+                let files = inspect_folder(&source)?;
+                Ok(InboxFolderMove {
+                    source,
+                    destination,
+                    other: files.other,
+                })
+            })();
+            core.emit(AppEvent::InboxFolderMoveReady(result));
+        });
+    }
+
+    pub(super) fn inbox_folder_move_ready(&mut self, result: Result<InboxFolderMove, String>) {
+        self.inbox.checking_move = false;
+        let plan = match result {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.toast(error, true);
+                return;
+            }
+        };
+        if self.pending_confirm.is_some() || self.saving.is_some() || self.page > 1 {
+            return;
+        }
+        let has_other = !plan.other.is_empty();
+        if has_other {
+            let app = self.ui.global::<App>();
+            app.set_inbox_move_title(
+                format!(
+                    "收录 {} · {} 个其他文件",
+                    file_name_of(&plan.source),
+                    plan.other.len()
+                )
+                .into(),
+            );
+            app.set_inbox_move_tree(ModelRc::new(VecModel::from(other_file_tree(&plan.other))));
+            app.set_inbox_move_open(true);
+        }
+        self.inbox.folder_move = Some(plan);
+        if !has_other {
+            self.finish_inbox_folder_move(2);
+        }
+    }
+
+    fn finish_inbox_folder_move(&mut self, choice: i32) {
+        let app = self.ui.global::<App>();
+        app.set_inbox_move_open(false);
+        app.set_inbox_move_tree(ModelRc::default());
+        if let Some(plan) = self.inbox.folder_move.take()
+            && matches!(choice, 1 | 2)
+            && self.queue_intake_folder(plan, choice == 2)
+        {
+            self.inbox.moving_folder = true;
         }
     }
 
@@ -433,11 +603,17 @@ impl UiState {
         }
         let mut assets = self.inbox.assets.clone();
         for (old, path) in moves {
-            if let Some(index) = assets.iter().position(|asset| asset.path == *old) {
-                let moved = assets.remove(index);
-                self.inbox.removed.insert(moved.path, moved.version);
-            }
-            self.inbox.removed.remove(path);
+            assets.retain(|asset| {
+                if asset.path.starts_with(old) {
+                    self.inbox.removed.insert(asset.path.clone(), asset.version);
+                    false
+                } else {
+                    true
+                }
+            });
+            self.inbox
+                .removed
+                .retain(|removed, _| !removed.starts_with(path));
             if let Some(config) = self
                 .core
                 .settings
@@ -463,15 +639,26 @@ impl UiState {
                 .then_with(|| a.path.cmp(&b.path))
         });
         self.replace_inbox_assets(assets);
+        self.sync_inbox_location(moves);
     }
 
     pub(super) fn inbox_move_finished(&mut self, result: &FileOperationResult) {
+        self.inbox.moving_folder = false;
         for (old, _) in &result.moves {
             if let Some(version) = self.inbox.in_flight.remove(old) {
                 self.inbox.removed.insert(old.clone(), version);
             }
         }
         self.inbox.in_flight.clear();
+        for asset in &self.inbox.assets {
+            if result
+                .moves
+                .iter()
+                .any(|(old, _)| asset.path.starts_with(old))
+            {
+                self.inbox.removed.insert(asset.path.clone(), asset.version);
+            }
+        }
         if !result.moves.is_empty() {
             let previous = self.inbox.assets.len();
             self.inbox
@@ -479,13 +666,33 @@ impl UiState {
                 .retain(|asset| self.inbox.removed.get(&asset.path) != Some(&asset.version));
             if self.inbox.assets.len() != previous {
                 self.inbox.contents_revision = self.inbox.contents_revision.wrapping_add(1);
-                self.publish_inbox_folders();
             }
         }
+        self.publish_inbox_folders();
+        self.sync_inbox_location(&result.moves);
         if let Some(error) = &result.error {
             self.toast(error.clone(), true);
         } else {
             self.toast(format!("已移动 {} 个待收录素材", result.moves.len()), false);
+        }
+    }
+    fn sync_inbox_location(&mut self, moves: &[(PathBuf, PathBuf)]) {
+        let Some(source) = self
+            .core
+            .current_session()
+            .filter(|session| self.browsing_inbox() && !session.path.is_dir())
+            .map(|session| session.path)
+        else {
+            return;
+        };
+        if let Some(parent) = source
+            .ancestors()
+            .skip(1)
+            .find(|parent| parent.is_dir() && self.inbox_config_for(parent).is_some())
+        {
+            self.open_inbox_folder(parent.to_owned(), None, false);
+        } else if let Some((_, target)) = moves.iter().find(|(old, _)| source.starts_with(old)) {
+            self.open_folder(target.clone());
         }
     }
 }
@@ -498,16 +705,20 @@ pub(crate) struct InboxBrowserReady {
     page: i32,
     position: Option<usize>,
     refresh: bool,
-    result: Result<(FolderSession, Vec<ImageMeta>), String>,
+    result: Result<InboxBrowseResults, String>,
 }
+
+type InboxBrowseResults = (FolderSession, Vec<ImageMeta>, Vec<ChildFolderInfo>);
 
 fn build_inbox_session(
     core: &AppCore,
     path: PathBuf,
     assets: Vec<Asset>,
     sort: SortSpec,
-    filter: ImageFilter,
-) -> Result<(FolderSession, Vec<ImageMeta>), String> {
+    mut filter: ImageFilter,
+    recursive: bool,
+    include_hidden: bool,
+) -> Result<InboxBrowseResults, String> {
     let files: Vec<_> = assets
         .into_iter()
         .filter_map(|asset| {
@@ -520,6 +731,50 @@ fn build_inbox_session(
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |time| time.as_nanos().min(i64::MAX as u128) as i64),
                 path: asset.path,
+            })
+        })
+        .collect();
+    let mut folders = if recursive {
+        child_directories(&path, include_hidden)
+    } else {
+        Vec::new()
+    };
+    sort_directories(&mut folders, gimage_core::FolderSort::default());
+    let mut children: std::collections::BTreeMap<_, _> = folders
+        .iter()
+        .map(|child| (child.clone(), (0i32, Vec::new())))
+        .collect();
+    if filter
+        .directory_prefix
+        .as_ref()
+        .is_some_and(|prefix| !children.contains_key(prefix))
+    {
+        filter.directory_prefix = None;
+    }
+    for file in &files {
+        let Some(child) = file.path.strip_prefix(&path).ok().and_then(|relative| {
+            (relative.components().count() > 1)
+                .then(|| path.join(relative.components().next().unwrap()))
+        }) else {
+            continue;
+        };
+        if let Some((count, covers)) = children.get_mut(&child) {
+            *count = count.saturating_add(1);
+            if covers.len() < 4 && !filter.excluded_paths.contains(&file.path) {
+                covers.push(file.clone());
+            }
+        }
+    }
+    let children = folders
+        .into_iter()
+        .filter_map(|path| {
+            let (media, covers) = children.remove(&path)?;
+            Some(ChildFolderInfo {
+                path,
+                media,
+                covers,
+                color_index: 0,
+                pinned: false,
             })
         })
         .collect();
@@ -542,6 +797,7 @@ fn build_inbox_session(
             temporary_catalog: Some(Arc::new(parking_lot::Mutex::new(catalog))),
         },
         first.items,
+        children,
     ))
 }
 
@@ -581,6 +837,206 @@ fn valid_target(settings: &Settings, destination: &Path) -> Result<PathBuf, Stri
         return Err("目标仍在监控范围内，请选择其他资源库目录。".into());
     }
     Ok(destination)
+}
+
+#[derive(Debug)]
+pub(crate) struct InboxFolderMove {
+    source: PathBuf,
+    pub destination: PathBuf,
+    other: Vec<PathBuf>,
+}
+
+struct FolderFiles {
+    media: Vec<PathBuf>,
+    other: Vec<PathBuf>,
+}
+
+fn inspect_folder(source: &Path) -> Result<FolderFiles, String> {
+    let mut files = FolderFiles {
+        media: Vec::new(),
+        other: Vec::new(),
+    };
+    let mut entries = walkdir::WalkDir::new(source)
+        .min_depth(1)
+        .follow_links(false)
+        .sort_by_file_name()
+        .into_iter();
+    while let Some(entry) = entries.next() {
+        let entry = entry.map_err(|error| format!("无法完整读取目录：{error}"))?;
+        let path = entry.path();
+        let linked = entry.file_type().is_symlink() || {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                path.symlink_metadata()
+                    .map_err(|error| format!("无法读取项目属性：{error}"))?
+                    .file_attributes()
+                    & 0x400
+                    != 0
+            }
+            #[cfg(not(windows))]
+            {
+                false
+            }
+        };
+        if entry.file_type().is_dir() {
+            if !linked {
+                continue;
+            }
+            entries.skip_current_dir();
+        }
+        let regular = entry.file_type().is_file() && !linked;
+        let relative = path
+            .strip_prefix(source)
+            .map_err(|error| error.to_string())?
+            .to_owned();
+        if regular && ImageFormat::from_media_path(path).is_some() {
+            files.media.push(relative);
+        } else {
+            files.other.push(relative);
+        }
+    }
+    Ok(files)
+}
+
+fn other_file_tree(files: &[PathBuf]) -> Vec<slint::SharedString> {
+    let mut rows = Vec::new();
+    let mut previous = Vec::<std::ffi::OsString>::new();
+    for path in files {
+        let parts: Vec<_> = path
+            .components()
+            .map(|part| part.as_os_str().to_owned())
+            .collect();
+        let repeated = parts
+            .iter()
+            .zip(&previous)
+            .take_while(|(current, prior)| current == prior)
+            .count();
+        for (depth, name) in parts.iter().enumerate().skip(repeated) {
+            let suffix = if depth + 1 < parts.len() { "/" } else { "" };
+            rows.push(format!("{}{}{}", "　".repeat(depth), name.to_string_lossy(), suffix).into());
+        }
+        previous = parts;
+    }
+    rows
+}
+
+fn valid_folder_target(
+    settings: &Settings,
+    source: &Path,
+    destination: &Path,
+) -> Result<PathBuf, String> {
+    let destination = valid_target(settings, destination)?;
+    if !source.is_dir()
+        || source.canonicalize().ok().as_deref() != Some(source)
+        || !settings.watch_directories.iter().any(|config| {
+            config.path == source || (config.recursive && source.starts_with(&config.path))
+        })
+        || destination.starts_with(source)
+    {
+        return Err("待收录目录或目标已变更，请重新选择。".into());
+    }
+    Ok(destination)
+}
+
+pub(super) fn move_folder(
+    settings: &Settings,
+    plan: InboxFolderMove,
+    all: bool,
+) -> FileOperationResult {
+    let mut result = FileOperationResult::default();
+    let run = (|| -> Result<(), String> {
+        let InboxFolderMove {
+            source,
+            destination,
+            other,
+        } = plan;
+        let destination = valid_folder_target(settings, &source, &destination)?;
+        let files = inspect_folder(&source)?;
+        if all {
+            if other.is_empty() && !files.other.is_empty() {
+                return Err("目录新增了其他类型的文件，请重新拖动以选择处理方式。".into());
+            }
+            result = crate::transfer::file_operation(vec![source], Some(destination), true);
+            return Ok(());
+        }
+        let requested = files.media.len();
+        let media: Vec<_> = files
+            .media
+            .into_iter()
+            .filter(|relative| {
+                let path = source.join(relative);
+                intake_watch::ready_version(&path).is_some()
+                    && path.canonicalize().ok().as_ref() == Some(&path)
+            })
+            .collect();
+        if media.is_empty() {
+            return Err("这个目录没有可移动的图片或视频。".into());
+        }
+        let name = source.file_name().ok_or("无法移动驱动器根目录")?;
+        let root = (0..=10_000)
+            .find_map(|index| {
+                let child = if index == 0 {
+                    destination.join(name)
+                } else {
+                    destination.join(format!("{} ({index})", name.to_string_lossy()))
+                };
+                match std::fs::create_dir(&child) {
+                    Ok(()) => Some(Ok(child)),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(error) => Some(Err(error.to_string())),
+                }
+            })
+            .ok_or("目标目录中有过多同名文件夹")??;
+        result.created_dirs.push(root.clone());
+        let mut created = HashSet::from([root.clone()]);
+        let mut skipped = requested - media.len();
+        let mut last_error = None;
+        for relative in media {
+            let from = source.join(&relative);
+            let to = root.join(&relative);
+            if intake_watch::ready_version(&from).is_none()
+                || from.canonicalize().ok().as_ref() != Some(&from)
+            {
+                skipped += 1;
+                continue;
+            }
+            if let Some(parent) = relative.parent() {
+                let mut directory = root.clone();
+                for part in parent.components() {
+                    directory.push(part);
+                    if created.insert(directory.clone()) {
+                        std::fs::create_dir(&directory)
+                            .map_err(|error| format!("无法创建目标子目录：{error}"))?;
+                        result.created_dirs.push(directory.clone());
+                    }
+                }
+            }
+            match crate::transfer::move_exact(&from, &to) {
+                Ok(()) => result.moves.push((from, to)),
+                Err(error) => {
+                    skipped += 1;
+                    last_error = Some(error);
+                }
+            }
+        }
+        if skipped > 0 {
+            Err(format!(
+                "已移动 {} 个素材，{skipped} 个文件未移动。{}",
+                result.moves.len(),
+                last_error
+                    .map(|error| format!(" {error}"))
+                    .unwrap_or_default()
+            ))
+        } else {
+            Ok(())
+        }
+    })();
+    result.count = result.moves.len() + result.created_dirs.len();
+    if let Err(error) = run {
+        result.error = Some(error);
+    }
+    result
 }
 
 pub(super) fn move_assets(
@@ -641,18 +1097,18 @@ pub(super) fn wire(window: &MainWindow, queue: &ActionQueue) {
     let q = Rc::clone(queue);
     app.on_browse_inbox(move |path| {
         push(&q, move |state| {
-            let config = state
-                .core
-                .settings
-                .read()
-                .watch_directories
-                .iter()
-                .find(|config| display_path(&config.path) == path.as_str())
-                .cloned();
-            if let Some(config) = config {
-                state.open_inbox_folder(config.path, None, false);
+            if let Some(path) = state.inbox_display_path(path.as_str()) {
+                state.open_inbox_folder(path, None, false);
             }
         })
+    });
+    let q = Rc::clone(queue);
+    app.on_toggle_inbox_folder(move |path| {
+        push(&q, move |state| state.toggle_inbox_folder(path.as_str()))
+    });
+    let q = Rc::clone(queue);
+    app.on_inbox_folder_move_choice(move |choice| {
+        push(&q, move |state| state.finish_inbox_folder_move(choice))
     });
     let q = Rc::clone(queue);
     app.on_add_watch_directory(move || push(&q, UiState::add_watch_directory));
@@ -673,6 +1129,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn folder_move_keeps_non_media_and_preserves_subfolders_or_moves_everything() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("watch");
+        let source = root.join("album");
+        let sub = source.join("day");
+        let target = base.join("library");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(sub.join("photo.png"), b"image").unwrap();
+        std::fs::write(sub.join("notes.txt"), b"notes").unwrap();
+        std::fs::write(source.join("project.json"), b"{}").unwrap();
+        let settings = Settings {
+            watch_directories: vec![WatchDirectory { path: root, recursive: true }],
+            library_roots: vec![target.clone()],
+            ..Settings::default()
+        };
+        let files = inspect_folder(&source).unwrap();
+        assert_eq!(files.media, [PathBuf::from("day").join("photo.png")]);
+        let tree = other_file_tree(&files.other);
+        assert_eq!(tree, ["day/", "　notes.txt", "project.json"]);
+
+        let result = move_folder(&settings, InboxFolderMove {
+            source: source.clone(), destination: target.clone(), other: files.other.clone(),
+        }, false);
+        assert!(result.error.is_none(), "{result:?}");
+        assert_eq!(result.moves.len(), 1);
+        assert_eq!(result.created_dirs.len(), 2);
+        assert!(target.join("album/day/photo.png").is_file());
+        assert!(sub.join("notes.txt").is_file());
+        assert!(source.join("project.json").is_file());
+
+        let result = move_folder(&settings, InboxFolderMove {
+            source: source.clone(), destination: target, other: files.other,
+        }, true);
+        assert!(result.error.is_none(), "{result:?}");
+        assert!(!source.exists());
+        let moved = &result.moves[0].1;
+        assert!(moved.join("day/notes.txt").is_file());
+        assert!(moved.join("project.json").is_file());
+    }
+
+    #[test]
     fn main_browser_switches_inbox_sources_and_replays_preview_and_move() {
         i_slint_backend_testing::init_no_event_loop();
         let ui = MainWindow::new().unwrap();
@@ -686,7 +1185,9 @@ mod tests {
         for path in [&incoming, &empty, &library] {
             std::fs::create_dir(path).unwrap();
         }
-        let asset = incoming.join("photo.png");
+        let child = incoming.join("child");
+        std::fs::create_dir(&child).unwrap();
+        let asset = child.join("photo.png");
         std::fs::write(&asset, b"test image").unwrap();
         let (events, event_rx) = crossbeam_channel::unbounded();
         let (thumbs, _thumb_rx) = crossbeam_channel::unbounded();
@@ -723,6 +1224,7 @@ mod tests {
         state.inbox_changed(
             0,
             WatchSnapshot {
+                folders: Default::default(),
                 directories: settings
                     .watch_directories
                     .into_iter()
@@ -757,7 +1259,13 @@ mod tests {
         app.invoke_browse_inbox(display_path(&incoming).into());
         pump_until(&mut state, &|| {
             app.get_total_images() == 1 && app.get_library_tree().row_count() > 0
+                && app.get_child_folders().row_count() == 1
         });
+        app.invoke_toggle_inbox_folder(display_path(&incoming).into());
+        pump_until(&mut state, &|| app.get_inbox_folders().iter().any(|folder| folder.depth == 1 && folder.name == "child"));
+        app.invoke_browse_inbox(display_path(&child).into());
+        pump_until(&mut state, &|| app.get_inbox_path() == display_path(&child));
+        assert!(app.get_can_go_up());
         let original_id = app
             .get_grid_rows()
             .row_data(0)
@@ -781,7 +1289,7 @@ mod tests {
         assert_eq!(app.get_total_images(), 0);
         app.invoke_folder_navigation("back".into());
         pump_until(&mut state, &|| {
-            app.get_page() == 1 && app.get_inbox_path() == display_path(&incoming)
+            app.get_page() == 1 && app.get_inbox_path() == display_path(&child)
         });
         app.invoke_folder_navigation("back".into());
         pump_until(&mut state, &|| app.get_page() == 0);
