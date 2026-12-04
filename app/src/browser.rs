@@ -654,6 +654,7 @@ impl UiState {
             previous.id == meta.id && previous.path == meta.path && previous.modified_ns == meta.modified_ns
                 && previous.size_bytes == meta.size_bytes && previous.missing == meta.missing
         }) {
+            app.set_sel_description(slint::ModelRc::default());
             app.set_sel_created("—".into());
             app.set_sel_accessed("—".into());
             app.set_sel_encoding(if meta.format.is_video() { "—".into() } else { meta.format.label().into() });
@@ -677,6 +678,7 @@ impl UiState {
         self.browser.details_request = None;
         if let Some(app) = self.app() {
             app.set_selected_id(-1);
+            app.set_sel_description(slint::ModelRc::default());
             app.set_sel_thumb(slint::Image::default());
         }
     }
@@ -837,6 +839,7 @@ impl UiState {
         self.core.preview_buffer.clear();
         if let Some(app) = self.app() {
             app.set_preview_video(false);
+            app.set_video_menu_open(false);
             app.set_preview_image(slint::Image::default());
         }
     }
@@ -860,12 +863,13 @@ impl UiState {
         }
         self.leave_conversion_if_open();
         self.leave_rename_if_open();
-        self.clear_preview_buffer();
         let video = meta.format.is_video();
+        self.video = None;
+        self.set_preview_window(id, meta.path.clone());
         let seq = if video {
+            self.core.preview_buffer.prefetch();
             0
         } else {
-            self.set_preview_window(id, meta.path.clone());
             actions::request_render(
                 &self.core,
                 RenderKind::Preview,
@@ -906,7 +910,8 @@ impl UiState {
         app.set_preview_h(0);
         app.set_exif_open(false);
         app.set_preview_id(id as i32);
-        app.set_preview_loading(!video);
+        app.set_preview_image(slint::Image::default());
+        app.set_preview_loading(true);
         app.set_preview_video(video);
         app.set_video_error("".into());
         app.set_video_playing(false);
@@ -918,6 +923,7 @@ impl UiState {
         app.set_preview_source_h(h as i32);
         app.set_preview_pos(position as i32);
         app.set_preview_total(total);
+        app.set_preview_activity(app.get_preview_activity().wrapping_add(1));
         app.set_page(1);
         self.refresh_preview_items();
     }
@@ -952,6 +958,11 @@ impl UiState {
                     .into_iter()
                     .collect()
             });
+        if self.browser.preview_items.iter().map(|cell| i64::from(cell.id))
+            .eq(items.iter().map(|item| item.id))
+        {
+            return;
+        }
         let previous: HashMap<_, _> = self
             .browser
             .preview_items
@@ -1046,6 +1057,7 @@ impl UiState {
             if *latest != revision {
                 self.request_asset_details();
             } else if let Some(app) = self.app() {
+                app.set_sel_description(slint::ModelRc::new(slint::VecModel::from(details.description)));
                 app.set_sel_created(details.created.into());
                 app.set_sel_accessed(details.accessed.into());
                 app.set_sel_dpi(details.dpi.into());

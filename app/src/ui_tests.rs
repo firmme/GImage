@@ -229,7 +229,7 @@ fn file_menu_tracks_clicks_and_opens_inward_at_window_edges() {
     // The first command is inset below the corner where the menu meets the pointer.
     for (anchor, first_command) in [
         ((380.0, 130.0), (395.0, 149.0)),
-        ((1300.0, 750.0), (1095.0, 295.0)),
+        ((1300.0, 750.0), (1095.0, 266.0)),
     ] {
         *received.borrow_mut() = None;
         let at = LogicalPosition::new(anchor.0, anchor.1);
@@ -238,6 +238,11 @@ fn file_menu_tracks_clicks_and_opens_inward_at_window_edges() {
         pointer(&window, Button::Left, command, command);
         assert_eq!(*received.borrow(), Some((42, "preview".into())), "anchor {anchor:?}");
     }
+    let at = LogicalPosition::new(380.0, 130.0);
+    pointer(&window, Button::Right, at, at);
+    ElementHandle::find_by_accessible_label(&window, "属性")
+        .next().unwrap().mock_single_click(Button::Left);
+    assert_eq!(*received.borrow(), Some((42, "properties".into())));
 }
 
 #[test]
@@ -409,8 +414,15 @@ fn preview_shows_close_on_activity_and_moves_image_actions_into_the_menu() {
     find("打印").unwrap().mock_single_click(Button::Left);
     assert_eq!(*file_action.borrow(), Some((42, "print".into())));
 
+    let mut status_geometry = None;
     for video in [false, true] {
         app.set_preview_video(video);
+        let status = ElementHandle::find_by_element_id(&window, "PreviewPage::status-bar").next().unwrap();
+        let geometry = (status.absolute_position().y, status.size().height);
+        if let Some(previous) = status_geometry {
+            assert_eq!(geometry, previous);
+        }
+        status_geometry = Some(geometry);
         let position = LogicalPosition::new(545.0, if video { 245.0 } else { 215.0 });
         window.window().dispatch_event(WindowEvent::PointerMoved { position });
         i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
@@ -428,7 +440,7 @@ fn preview_shows_close_on_activity_and_moves_image_actions_into_the_menu() {
         if video {
             app.set_video_duration(100.0);
             app.set_video_time(25.0);
-            let fill = ElementHandle::find_by_element_id(&window, "VideoPreview::progress-fill").next().unwrap();
+            let fill = ElementHandle::find_by_element_id(&window, "VideoControls::progress-fill").next().unwrap();
             let left = fill.absolute_position().x;
             let quarter = fill.size().width;
             app.set_video_time(75.0);
@@ -452,6 +464,12 @@ fn preview_shows_close_on_activity_and_moves_image_actions_into_the_menu() {
         find("关闭预览").unwrap().mock_single_click(Button::Left);
         assert_eq!(received.borrow_mut().take(), Some(0));
     }
+    app.set_video_error("无法播放此视频".into());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1900));
+    let fallback = find("用其他播放器打开").unwrap();
+    assert!(find("after.png").is_some(), "the filmstrip stays available after playback fails");
+    fallback.mock_single_click(Button::Left);
+    assert_eq!(*file_action.borrow(), Some((42, "open-with".into())));
 }
 
 #[test]

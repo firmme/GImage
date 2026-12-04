@@ -39,7 +39,8 @@ mod windows {
             Controls::Dialogs::*,
             Shell::{
                 OAIF_EXEC, OAIF_HIDE_REGISTRATION, OPENASINFO, SHCNE_ASSOCCHANGED, SHCNF_IDLIST,
-                SHChangeNotify, SHOpenWithDialog, ShellExecuteW,
+                SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SHChangeNotify, SHOpenWithDialog,
+                ShellExecuteExW, ShellExecuteW,
             },
             WindowsAndMessaging::{
                 GetForegroundWindow, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
@@ -463,6 +464,70 @@ mod windows {
         Ok(())
     }
 
+    pub fn image_description(path: &Path) -> Vec<crate::ImageDescription> {
+        use ::windows::Win32::{
+            Foundation::PROPERTYKEY,
+            System::Com::{CoTaskMemFree, StructuredStorage::PropVariantClear},
+            UI::Shell::PropertiesSystem::{
+                GPS_DEFAULT, IPropertyStore, PDFF_DEFAULT, PSFormatForDisplayAlloc,
+                PSGetPropertyKeyFromName, SHGetPropertyStoreFromParsingName,
+            },
+        };
+        use ::windows::core::{PCWSTR, w};
+
+        let Ok(_apartment) = UiApartment::new() else { return Vec::new() };
+        let path = crate::transfer::wide_path(path);
+        let store: IPropertyStore = match unsafe {
+            SHGetPropertyStoreFromParsingName(PCWSTR(path.as_ptr()), None, GPS_DEFAULT)
+        } {
+            Ok(store) => store,
+            Err(_) => return Vec::new(),
+        };
+        let fields = [
+            ("标题", w!("System.Title")),
+            ("主题", w!("System.Subject")),
+            ("标记", w!("System.Keywords")),
+            ("分级", w!("System.Rating")),
+            ("备注", w!("System.Comment")),
+            ("作者", w!("System.Author")),
+            ("版权", w!("System.Copyright")),
+        ];
+        fields.into_iter().filter_map(|(label, name)| unsafe {
+            let mut key = PROPERTYKEY::default();
+            PSGetPropertyKeyFromName(name, &mut key).ok()?;
+            let mut value = store.GetValue(&key).ok()?;
+            let formatted = PSFormatForDisplayAlloc(&key, &value, PDFF_DEFAULT);
+            let _ = PropVariantClear(&mut value);
+            let formatted = formatted.ok()?;
+            let text = formatted.to_string();
+            CoTaskMemFree(Some(formatted.0.cast()));
+            let text = text.ok()?;
+            let value = text.trim();
+            (!value.is_empty()).then(|| crate::ImageDescription {
+                label: label.into(),
+                value: value.into(),
+            })
+        }).collect()
+    }
+
+    pub fn file_properties(path: &Path) -> Result<(), String> {
+        let path = crate::transfer::wide_path(path);
+        let verb = wide(OsStr::new("properties"));
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_INVOKEIDLIST,
+            hwnd: owner() as HWND,
+            lpVerb: verb.as_ptr(),
+            lpFile: path.as_ptr(),
+            nShow: 1,
+            ..Default::default()
+        };
+        if unsafe { ShellExecuteExW(&mut info) } == 0 {
+            return Err(format!("无法打开文件属性：{}", std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
     pub fn open_with(path: &Path) -> Result<(), String> {
         let path = wide(OsStr::new(&crate::util::display_path(path)));
         let info = OPENASINFO {
@@ -646,6 +711,16 @@ pub fn open_default(path: &Path) -> Result<(), String> {
     #[cfg(not(target_os = "macos"))]
     let command = "xdg-open";
     std::process::Command::new(command).arg(path).spawn().map(|_| ()).map_err(|error| error.to_string())
+}
+
+#[cfg(not(windows))]
+pub fn image_description(_: &Path) -> Vec<crate::ImageDescription> {
+    Vec::new()
+}
+
+#[cfg(not(windows))]
+pub fn file_properties(_: &Path) -> Result<(), String> {
+    Err("系统文件属性仅支持 Windows".into())
 }
 
 #[cfg(not(windows))]

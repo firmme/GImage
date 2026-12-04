@@ -303,7 +303,7 @@ export component FileMenu inherits IconMenu {
     in property <bool> video: false;
     in property <bool> hidden: false;
     property <bool> has-overflow: App.context-browse == 1 || (!root.video && App.context-convert == 1) || App.context-rename == 1;
-    shown-count: (root.video ? 11 : 13) + (App.context-browse == 0 ? 1 : 0)
+    shown-count: (root.video ? 12 : 14) + (App.context-browse == 0 ? 1 : 0)
         + (!root.video && App.context-convert == 0 ? 1 : 0) + (App.context-rename == 0 ? 1 : 0) + (root.has-overflow ? 1 : 0);
     overflow-count: (App.context-browse == 1 ? 1 : 0)
         + (!root.video && App.context-convert == 1 ? 1 : 0) + (App.context-rename == 1 ? 1 : 0);
@@ -314,6 +314,7 @@ export component FileMenu inherits IconMenu {
         { label: "编辑与标注", icon: "edit", action: "edit", shown: !root.video },
         { label: "使用默认应用打开", icon: "external", action: "open", shown: true },
         { label: "在资源管理器中显示", icon: "folder", action: "reveal", hint: "Ctrl+Enter", shown: true },
+        { label: "属性", icon: "info", action: "properties", shown: true },
         { label: "全屏预览", icon: "fullscreen", action: "fullscreen", shown: true },
         { label: "重命名", icon: "rename", action: "rename", hint: "Ctrl+R", shown: true, divider: true },
         { label: "复制文件", icon: "copy", action: "copy-file", hint: "Ctrl+C", shown: true },

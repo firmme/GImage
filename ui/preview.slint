@@ -129,6 +129,72 @@ component PreviewStatus inherits HorizontalLayout {
     }
 }
 
+component VideoSurface inherits Rectangle {
+    property <length> player-x: root.absolute-position.x;
+    property <length> player-y: root.absolute-position.y;
+    property <length> player-w: root.width;
+    property <length> player-h: root.height;
+    function report-geometry() {
+        App.video-x = root.player-x;
+        App.video-y = root.player-y;
+        App.video-width = root.player-w;
+        App.video-height = root.player-h;
+    }
+    changed player-x => { root.report-geometry(); }
+    changed player-y => { root.report-geometry(); }
+    changed player-w => { root.report-geometry(); }
+    changed player-h => { root.report-geometry(); }
+    init => { root.report-geometry(); }
+}
+
+component VideoControls inherits HorizontalLayout {
+    horizontal-stretch: 1;
+    spacing: 8px;
+    pure function clock(seconds: float) -> string {
+        let whole = floor(max(0, seconds));
+        let tail = mod(whole, 60);
+        return "\{floor(whole / 60)}:" + (tail < 10 ? "0" : "") + "\{tail}";
+    }
+
+    AppButton {
+        height: 29px;
+        compact: true;
+        text: App.video-playing ? "暂停" : "播放";
+        enabled: !App.preview-loading && App.video-error == "";
+        clicked => { App.video-command("toggle", 0); }
+    }
+    Text {
+        color: Theme.text-muted;
+        font-size: 12px;
+        vertical-alignment: center;
+        text: root.clock(App.video-time) + " / " + root.clock(App.video-duration);
+    }
+    progress := Rectangle {
+        horizontal-stretch: 1;
+        property <float> fraction: App.video-duration > 0
+            ? clamp(App.video-time / App.video-duration, 0, 1) : 0;
+        Rectangle {
+            width: parent.width;
+            height: 5px;
+            y: (parent.height - self.height) / 2;
+            background: Theme.border-strong;
+            border-radius: 3px;
+            progress-fill := Rectangle {
+                x: 0px;
+                width: parent.width * progress.fraction;
+                height: parent.height;
+                background: Theme.accent;
+                border-radius: 3px;
+            }
+        }
+        TouchArea {
+            enabled: App.video-duration > 0 && App.video-error == "";
+            mouse-cursor: pointer;
+            clicked => { App.video-command("seek", clamp(self.mouse-x / self.width, 0, 1) * App.video-duration); }
+        }
+    }
+}
+
 export component PreviewPage inherits Rectangle {
     background: Theme.canvas;
     callback fullscreen-requested();
@@ -171,7 +237,7 @@ export component PreviewPage inherits Rectangle {
     }
 
     function zoom-at(next-scale: float, mx: length, my: length) {
-        if (App.preview-w <= 0) { return; }
+        if (App.preview-video || App.preview-w <= 0) { return; }
         let old = root.zoom;
         let next = clamp(next-scale, min(0.01 / App.dpi-scale, root.fit-scale()), max(16 / App.dpi-scale, root.fit-scale()));
         let cx = canvas.width / 2;
@@ -231,10 +297,16 @@ export component PreviewPage inherits Rectangle {
             x: 0;
             y: 0;
             width: root.width;
-            height: root.height - (App.fullscreen ? 0px : 36px);
+            height: root.height - (App.fullscreen && !App.preview-video ? 0px : Theme.preview-status-h);
             clip: true;
 
-            if App.preview-w > 0: Image {
+            if App.preview-video: VideoSurface {
+                // Keep the native child clear of the toolbox, filmstrip and status bar.
+                y: App.toolbox-open && !App.browser-left-open && !App.fullscreen ? 99px : 48px;
+                height: max(0px, canvas.height - self.y - 70px);
+            }
+
+            if !App.preview-video && App.preview-w > 0: Image {
                 source: App.preview-image;
                 x: (canvas.width - self.width) / 2 + root.pan-x;
                 y: (canvas.height - self.height) / 2 + root.pan-y;
@@ -246,23 +318,26 @@ export component PreviewPage inherits Rectangle {
             if App.preview-loading: Text {
                 width: parent.width;
                 height: parent.height;
-                text: "正在载入…";
+                text: App.preview-video ? "正在加载视频…" : "正在载入…";
                 color: Theme.text-muted;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
 
-            if App.preview-id >= 0: file-menu := FileMenu {
+            file-menu := FileMenu {
+                visible: App.preview-id >= 0;
                 file-id: App.preview-id;
+                video: App.preview-video;
                 hidden: App.sel-hidden;
                 width: parent.width;
                 height: parent.height;
+                changed open => { App.video-menu-open = self.open; }
                 TouchArea {
                     mouse-cursor: root.dragging ? MouseCursor.grabbing : MouseCursor.default;
                     pointer-event(pe) => {
                         if (pe.kind == PointerEventKind.down && pe.button == PointerEventButton.right && App.preview-id >= 0) {
                             file-menu.show-at-pointer(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
-                        } else if (pe.kind == PointerEventKind.down && pe.button == PointerEventButton.left) {
+                        } else if (!App.preview-video && pe.kind == PointerEventKind.down && pe.button == PointerEventButton.left) {
                             preview-keys.focus();
                             root.dragging = true;
                             root.drag-x = self.mouse-x;
@@ -282,9 +357,9 @@ export component PreviewPage inherits Rectangle {
                             }
                         }
                     }
-                    double-clicked => { root.toggle-fit(); }
+                    double-clicked => { if (!App.preview-video) { root.toggle-fit(); } }
                     scroll-event(event) => {
-                        if (event.delta-y == 0px) { return reject; }
+                        if (App.preview-video || event.delta-y == 0px) { return reject; }
                         root.zoom-at(root.zoom * (event.delta-y > 0px ? 1.16 : 0.86), self.mouse-x, self.mouse-y);
                         return accept;
                     }
@@ -306,7 +381,28 @@ export component PreviewPage inherits Rectangle {
                 }
             }
 
-            if App.exif-open: Rectangle {
+            if App.preview-video && App.video-error != "": VerticalLayout {
+                height: max(0px, parent.height - 70px);
+                alignment: center;
+                padding: 24px;
+                spacing: 14px;
+                Text {
+                    text: App.video-error;
+                    color: Theme.text;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    AppButton {
+                        text: "用其他播放器打开";
+                        icon: "external";
+                        clicked => { App.file-action(App.preview-id, "open-with"); }
+                    }
+                }
+            }
+
+            if !App.preview-video && App.exif-open: Rectangle {
                 x: 16px;
                 y: App.fullscreen ? 52px : 12px;
                 width: min(320px, parent.width - 32px);
@@ -337,19 +433,20 @@ export component PreviewPage inherits Rectangle {
             }
         }
 
-        if !App.fullscreen || App.preview-chrome: status-bar := Rectangle {
+        if !App.fullscreen || App.preview-chrome || App.preview-video: status-bar := Rectangle {
             x: 0;
             y: root.height - self.height;
             width: root.width;
-            height: 36px;
-            background: App.fullscreen ? Theme.surface : Theme.canvas;
+            height: Theme.preview-status-h;
+            background: Theme.surface;
             HorizontalLayout {
                 padding-left: 8px;
                 padding-right: 8px;
                 padding-top: 3px;
                 padding-bottom: 3px;
                 spacing: 4px;
-                IconButton {
+                if App.preview-video: VideoControls {}
+                if !App.preview-video: IconButton {
                     icon: "info";
                     tip: App.exif-open ? "关闭 EXIF 信息" : "EXIF 信息";
                     active: App.exif-open;
@@ -358,28 +455,28 @@ export component PreviewPage inherits Rectangle {
                     clicked => { root.toggle-exif(); }
                 }
                 PreviewStatus {}
-                if App.preview-id >= 0: IconButton {
+                if !App.preview-video && App.preview-id >= 0: IconButton {
                     icon: "star"; tip: "收藏"; side: 29px; active: App.sel-favorite;
                     clicked => { App.star-clicked(App.preview-id); }
                 }
-                if App.preview-id >= 0: IconButton {
+                if !App.preview-video && App.preview-id >= 0: IconButton {
                     icon: root.fit-mode ? "" : "fit";
                     glyph: "1:1";
                     tip: root.fit-mode ? "切换到 100% 实际像素" : "适应窗口";
                     side: 29px;
                     clicked => { root.toggle-fit(); }
                 }
-                if App.preview-id >= 0: ZoomField {
+                if !App.preview-video && App.preview-id >= 0: ZoomField {
                     percent: max(1, round(root.zoom * App.dpi-scale * 100));
                     apply(percent) => { root.set-percent(percent); }
                     actual => { root.actual-size(); }
                     fit => { root.fit-image(); }
                 }
-                if App.preview-id >= 0: IconButton {
+                if !App.preview-video && App.preview-id >= 0: IconButton {
                     icon: "plus"; tip: "放大"; side: 29px;
                     clicked => { root.set-percent(root.zoom * App.dpi-scale * 120); }
                 }
-                if App.preview-id >= 0: IconButton {
+                if !App.preview-video && App.preview-id >= 0: IconButton {
                     icon: "minus"; tip: "缩小"; side: 29px;
                     clicked => { root.set-percent(root.zoom * App.dpi-scale * 83.33); }
                 }
@@ -388,116 +485,6 @@ export component PreviewPage inherits Rectangle {
                     tip: App.fullscreen ? "退出全屏 · Esc" : "全屏 · F11";
                     side: 29px;
                     enabled: App.preview-id >= 0;
-                    clicked => { root.fullscreen-requested(); }
-                }
-            }
-        }
-    }
-}
-
-export component VideoPreview inherits Rectangle {
-    background: #101010;
-    callback fullscreen-requested();
-    in property <bool> compact-player: false;
-    property <length> player-x: video-surface.absolute-position.x;
-    property <length> player-y: video-surface.absolute-position.y;
-    property <length> player-w: video-surface.width;
-    property <length> player-h: video-surface.height;
-    function report-geometry() {
-        App.video-x = root.player-x;
-        App.video-y = root.player-y;
-        App.video-width = root.player-w;
-        App.video-height = root.player-h;
-    }
-    changed player-x => { root.report-geometry(); }
-    changed player-y => { root.report-geometry(); }
-    changed player-w => { root.report-geometry(); }
-    changed player-h => { root.report-geometry(); }
-    init => { root.report-geometry(); }
-
-    pure function clock(seconds: float) -> string {
-        let whole = floor(max(0, seconds));
-        let tail = mod(whole, 60);
-        return "\{floor(whole / 60)}:" + (tail < 10 ? "0" : "") + "\{tail}";
-    }
-
-    VerticalLayout {
-        // The native video child window cannot be composited under Slint controls.
-        padding-top: root.compact-player ? 0px : (App.toolbox-open && !App.browser-left-open && !App.fullscreen) ? 99px : 48px;
-        video-surface := Rectangle {
-            vertical-stretch: 1;
-            TouchArea {
-                pointer-event(event) => {
-                    if (event.kind == PointerEventKind.move) { App.preview-activity += 1; }
-                }
-            }
-            if App.video-error != "": VerticalLayout {
-                alignment: center;
-                padding: 24px;
-                spacing: 14px;
-                Text {
-                    text: App.video-error;
-                    color: #ffffff;
-                    horizontal-alignment: center;
-                    wrap: word-wrap;
-                }
-                HorizontalLayout {
-                    alignment: center;
-                    AppButton {
-                        text: "用其他播放器打开";
-                        icon: "external";
-                        clicked => { App.file-action(App.preview-id, "open-with"); }
-                    }
-                }
-            }
-        }
-        if !root.compact-player: Rectangle { height: 70px; }
-        Rectangle {
-            height: 44px;
-            background: Theme.surface;
-            HorizontalLayout {
-                padding: 6px;
-                spacing: 8px;
-                AppButton {
-                    compact: true;
-                    text: App.video-playing ? "暂停" : "播放";
-                    enabled: App.video-error == "";
-                    clicked => { App.video-command("toggle", 0); }
-                }
-                Text {
-                    color: Theme.text-muted;
-                    font-size: 12px;
-                    vertical-alignment: center;
-                    text: root.clock(App.video-time) + " / " + root.clock(App.video-duration);
-                }
-                progress := Rectangle {
-                    horizontal-stretch: 1;
-                    property <float> fraction: App.video-duration > 0
-                        ? clamp(App.video-time / App.video-duration, 0, 1) : 0;
-                    Rectangle {
-                        width: parent.width;
-                        height: 5px;
-                        y: (parent.height - self.height) / 2;
-                        background: Theme.border-strong;
-                        border-radius: 3px;
-                        progress-fill := Rectangle {
-                            x: 0px;
-                            width: parent.width * progress.fraction;
-                            height: parent.height;
-                            background: Theme.accent;
-                            border-radius: 3px;
-                        }
-                    }
-                    TouchArea {
-                        enabled: App.video-duration > 0;
-                        mouse-cursor: pointer;
-                        clicked => { App.video-command("seek", clamp(self.mouse-x / self.width, 0, 1) * App.video-duration); }
-                    }
-                }
-                if !root.compact-player: PreviewStatus {}
-                if !root.compact-player: IconButton {
-                    icon: App.fullscreen ? "restore" : "maximize";
-                    tip: "全屏 · F11";
                     clicked => { root.fullscreen-requested(); }
                 }
             }
@@ -566,12 +553,12 @@ export component PreviewOverlay inherits Rectangle {
         }
     }
     filmstrip := TouchArea {
-        visible: App.preview-items.length > 0 && (idle.running || self.has-hover);
+        visible: App.preview-items.length > 0 && (idle.running || self.has-hover || (App.preview-video && App.video-error != ""));
         property <length> tile-width: clamp((parent.width - 106px) / 7, 34px, 60px);
         width: 82px + App.preview-items.length * (self.tile-width + 6px);
         height: 62px;
         x: (parent.width - self.width) / 2;
-        y: parent.height - self.height - (App.preview-video ? 48px : 43px);
+        y: parent.height - self.height - Theme.preview-status-h - 7px;
         HorizontalLayout {
             padding: 6px;
             spacing: 6px;

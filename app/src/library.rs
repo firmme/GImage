@@ -1246,23 +1246,31 @@ impl UiState {
             return;
         }
         let app = self.ui.global::<App>();
-        if self.video_pending.is_some() {
-            #[cfg(windows)]
-            if crate::transfer::hwnd(&self.ui).is_none() {
-                return;
-            }
-            if let Some(path) = self.video_pending.take() {
-                match crate::video::Player::open(self.ui.window(), &path) {
-                    Ok(player) => self.video = Some(player),
-                    Err(error) => app.set_video_error(format!("无法播放此视频：{error}").into()),
-                }
-            }
+        #[cfg(windows)]
+        if self.video_pending.is_some() && crate::transfer::hwnd(&self.ui).is_none() {
+            return;
         }
-        if let Some(video) = self.video.as_mut() {
-            if let Err(error) = video.update(&app, self.ui.window().scale_factor()) {
-                self.video = None;
-                app.set_video_error(format!("无法播放此视频：{error}").into());
+        let error = if let Some(path) = self.video_pending.take() {
+            match crate::video::Player::open(self.ui.window(), &path) {
+                Ok(player) => {
+                    self.video = Some(player);
+                    None
+                }
+                Err(error) => Some(error),
             }
+        } else {
+            self.video
+                .as_mut()
+                .and_then(|video| video.update(&app, self.ui.window().scale_factor()).err())
+        };
+        if let Some(error) = error {
+            self.video = None;
+            app.set_preview_loading(false);
+            app.set_video_playing(false);
+            app.set_video_duration(0.0);
+            app.set_video_time(0.0);
+            tracing::warn!(%error, "video preview failed");
+            app.set_video_error("无法播放此视频。可能是格式或编码不受支持，也可能是文件无法读取。".into());
         }
     }
 }

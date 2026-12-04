@@ -2242,6 +2242,11 @@ impl UiState {
                 });
             }
             "reveal" => reveal_in_explorer(&meta.path),
+            "properties" => {
+                if let Err(error) = crate::native::file_properties(&meta.path) {
+                    self.toast(error, true);
+                }
+            }
             "copy-path" => self.copy_text(display_path(&meta.path)),
             "copy-name" => self.copy_text(file_name_of(&meta.path)),
             "copy-file" => {

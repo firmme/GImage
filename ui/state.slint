@@ -1,6 +1,11 @@
 // Central UI state. Pages bind to these properties directly, so Rust only has
 // to touch the global (ui.global::<App>()) instead of drilling dozens of props.
 
+export struct ImageDescription {
+    label: string,
+    value: string,
+}
+
 export struct ImageCell {
     id: int,
     name: string,
@@ -280,6 +285,7 @@ export global App {
     in-out property <int> marked-count: 0;
     in-out property <string> sel-name: "";
     in-out property <string> sel-dir: "";
+    in-out property <[ImageDescription]> sel-description;
     in-out property <string> sel-path: "";
     in-out property <string> sel-format: "";
     in-out property <string> sel-dims: "";
@@ -303,6 +309,7 @@ export global App {
     in-out property <float> video-time: 0;
     in-out property <float> video-duration: 0;
     in-out property <string> video-error: "";
+    in-out property <bool> video-menu-open: false;
     in-out property <length> video-x: 0px;
     in-out property <length> video-y: 0px;
     in-out property <length> video-width: 0px;
@@ -367,7 +374,7 @@ export global App {
     in-out property <bool> settings-recursive: true;
     in-out property <bool> settings-hidden: false;
     in-out property <bool> settings-low-power: false;
-    in-out property <bool> settings-check-updates: false;
+    in-out property <bool> settings-check-updates: true;
     in-out property <int> context-browse: 0;
     in-out property <int> context-convert: 0;
     in-out property <int> context-rename: 1;

@@ -3,7 +3,7 @@ import { Theme } from "theme.slint";
 import { FolderDragArea, VideoBadge } from "widgets.slint";
 import { App, ChildFolder, GridRow, ImageCell } from "state.slint";
 import { LibrarySidebar, SectionResize } from "library.slint";
-import { PreviewPage, VideoPreview, PreviewOverlay } from "preview.slint";
+import { PreviewPage, PreviewOverlay } from "preview.slint";
 import { Icon } from "icons.slint";
 import { DirectoryMenu, FileMenu, IconMenu } from "context.slint";
 import {
@@ -383,6 +383,28 @@ component FileInspector inherits InspectorScroll {
         }
 
         MetaRow { label: "位置"; value: App.sel-dir; }
+        if App.sel-description.length > 0: VerticalLayout {
+            spacing: 8px;
+            Divider {}
+            SectionTitle { text: "图片描述"; }
+            for field in App.sel-description: VerticalLayout {
+                spacing: 3px;
+                Text { text: field.label; color: Theme.text-muted; font-size: 12px; }
+                ContextMenuArea {
+                    vertical-stretch: 0;
+                    height: field-text.preferred-height;
+                    field-text := Text {
+                        width: parent.width;
+                        text: field.value;
+                        color: Theme.text;
+                        font-size: 13px;
+                        wrap: char-wrap;
+                    }
+                    Menu { MenuItem { title: "复制"; activated => { App.copy-text(field.value); } } }
+                }
+            }
+            Divider {}
+        }
         MetaRow { label: "修改时间"; value: App.sel-modified; }
         MetaRow { label: "创建时间"; value: App.sel-created; }
         MetaRow { label: "访问时间"; value: App.sel-accessed; }
@@ -896,10 +918,7 @@ export component BrowserPage inherits Rectangle {
                     border-width: 1px; border-color: Theme.accent;
                     background: #5296eb36;
                 }
-                if App.page == 1 && !App.preview-video: PreviewPage {
-                    fullscreen-requested => { root.fullscreen-requested(); }
-                }
-                if App.page == 1 && App.preview-video: VideoPreview {
+                if App.page == 1: PreviewPage {
                     fullscreen-requested => { root.fullscreen-requested(); }
                 }
                 if App.page == 1 && App.preview-id >= 0: PreviewOverlay {

@@ -9,7 +9,7 @@ mod win {
     use std::path::Path;
     use std::sync::{
         Arc, OnceLock,
-        atomic::{AtomicI32, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
     };
     use std::time::{Duration, Instant};
     use windows::Win32::{
@@ -221,14 +221,49 @@ mod win {
     }
 
     #[implement(IMFPMediaPlayerCallback)]
-    struct MediaEvents(Arc<AtomicI32>);
+    struct MediaEvents(Arc<PlaybackStatus>);
+
+    #[derive(Default)]
+    struct PlaybackStatus {
+        error: AtomicI32,
+        ready: AtomicBool,
+    }
+
+    // MFPlay supplies the complete event structure, with its header at offset zero.
+    unsafe fn handle_media_event(event: *const MFP_EVENT_HEADER) -> windows::core::Result<bool> {
+        let Some(header) = (unsafe { event.as_ref() }) else { return Ok(false) };
+        header.hrEvent.ok()?;
+        match header.eEventType {
+            MFP_EVENT_TYPE_MEDIAITEM_CREATED => unsafe {
+                let event = &*event.cast::<MFP_MEDIAITEM_CREATED_EVENT>();
+                let item = event.pMediaItem.as_ref().ok_or_else(|| {
+                    windows::core::Error::from_hresult(MF_E_INVALIDMEDIATYPE)
+                })?;
+                let mut selected = BOOL(0);
+                item.HasVideo(None, Some(&mut selected))?;
+                if !selected.as_bool() {
+                    return Err(windows::core::Error::from_hresult(MF_E_INVALIDMEDIATYPE));
+                }
+                if let Some(player) = header.pMediaPlayer.as_ref() {
+                    player.SetMediaItem(item)?;
+                }
+            },
+            MFP_EVENT_TYPE_MEDIAITEM_SET => unsafe {
+                if let Some(player) = header.pMediaPlayer.as_ref() {
+                    player.Play()?;
+                }
+            },
+            _ => {}
+        }
+        Ok(header.eEventType == MFP_EVENT_TYPE_PLAY)
+    }
 
     impl IMFPMediaPlayerCallback_Impl for MediaEvents_Impl {
-        fn OnMediaPlayerEvent(&self, header: *const MFP_EVENT_HEADER) {
-            if let Some(header) = unsafe { header.as_ref() }
-                && header.hrEvent.is_err()
-            {
-                self.0.store(header.hrEvent.0, Ordering::Release);
+        fn OnMediaPlayerEvent(&self, event: *const MFP_EVENT_HEADER) {
+            match unsafe { handle_media_event(event) } {
+                Ok(true) => self.0.ready.store(true, Ordering::Release),
+                Ok(false) => {}
+                Err(error) => self.0.error.store(error.code().0, Ordering::Release),
             }
         }
     }
@@ -236,7 +271,8 @@ mod win {
     pub struct Player {
         window: HWND,
         player: Box<IMFPMediaPlayer>,
-        error: Arc<AtomicI32>,
+        status: Arc<PlaybackStatus>,
+        open_deadline: Instant,
         rect: [i32; 4],
         next_poll: Instant,
         hidden: bool,
@@ -366,14 +402,13 @@ mod win {
                         None,
                     )?
                 };
-                let error = Arc::new(AtomicI32::new(0));
-                let events: IMFPMediaPlayerCallback = MediaEvents(error.clone()).into();
-                let path = crate::transfer::wide_path(path);
+                let status = Arc::new(PlaybackStatus::default());
+                let events: IMFPMediaPlayerCallback = MediaEvents(status.clone()).into();
                 let mut player: Option<IMFPMediaPlayer> = None;
                 let loaded = unsafe {
                     create_player(
-                        PCWSTR(path.as_ptr()),
-                        true.into(),
+                        PCWSTR::null(),
+                        false.into(),
                         MFP_CREATION_OPTIONS(0),
                         events.as_raw(),
                         child,
@@ -392,14 +427,20 @@ mod win {
                                 (&*player as *const IMFPMediaPlayer) as usize,
                             )
                         };
-                        Ok(Self {
+                        let player = Self {
                             window: child,
                             player,
-                            error,
+                            status,
+                            open_deadline: Instant::now() + Duration::from_secs(15),
                             rect: [0; 4],
                             next_poll: Instant::now(),
                             hidden: true,
-                        })
+                        };
+                        let path = crate::transfer::wide_path(path);
+                        unsafe {
+                            player.player.CreateMediaItemFromURL(PCWSTR(path.as_ptr()), false, 0, None)?;
+                        }
+                        Ok(player)
                     }
                     (result, _) => {
                         let _ = unsafe { DestroyWindow(child) };
@@ -412,9 +453,19 @@ mod win {
         }
 
         pub fn update(&mut self, app: &crate::App<'_>, scale: f32) -> Result<(), String> {
-            HRESULT(self.error.load(Ordering::Acquire))
+            HRESULT(self.status.error.load(Ordering::Acquire))
                 .ok()
                 .map_err(|error| error.to_string())?;
+            if !self.status.ready.load(Ordering::Acquire) {
+                return if Instant::now() >= self.open_deadline {
+                    Err("视频加载超时".into())
+                } else {
+                    Ok(())
+                };
+            }
+            if app.get_preview_loading() {
+                app.set_preview_loading(false);
+            }
             let rect = [
                 app.get_video_x(),
                 app.get_video_y(),
@@ -426,7 +477,8 @@ mod win {
                 || rect[3] <= 1
                 || app.get_confirm_open()
                 || app.get_export_open()
-                || app.get_toolbar_menu_open();
+                || app.get_toolbar_menu_open()
+                || app.get_video_menu_open();
             unsafe {
                 if hidden {
                     if !self.hidden {
@@ -463,6 +515,9 @@ mod win {
         }
 
         pub fn command(&self, command: &str, value: f32) -> Result<(), String> {
+            if !self.status.ready.load(Ordering::Acquire) {
+                return Ok(());
+            }
             let run = || unsafe {
                 match command {
                     "toggle" if self.player.GetState()? == MFP_MEDIAPLAYER_STATE_PLAYING => {

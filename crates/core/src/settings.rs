@@ -103,7 +103,7 @@ impl Default for Settings {
             scan_depth: 5,
             include_hidden: false,
             low_power: false,
-            check_updates_on_startup: false,
+            check_updates_on_startup: true,
             max_decode_pixels: default_max_decode(),
             sort: SortSpec { key: SortKey::Name, direction: SortDirection::Ascending },
             last_folder: None,
@@ -198,6 +198,15 @@ mod tests {
         assert_eq!(settings.thumbnail_px, 320);
         assert_eq!(settings.concurrency, 8);
         assert_eq!(settings.memory_cache_mb, 16);
+    }
+
+    #[test]
+    fn startup_update_check_defaults_on_and_preserves_opt_out() {
+        let older: Settings = serde_json::from_str("{}").unwrap();
+        let opted_out: Settings = serde_json::from_str(r#"{"check_updates_on_startup":false}"#).unwrap();
+        assert!(Settings::default().check_updates_on_startup);
+        assert!(older.check_updates_on_startup);
+        assert!(!opted_out.check_updates_on_startup);
     }
 
     #[test]
