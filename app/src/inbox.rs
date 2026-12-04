@@ -433,7 +433,7 @@ impl UiState {
             return;
         }
         self.inbox.displayed_revision = revision;
-        let (session, items, children) = match result {
+        let (session, items, children, show_descendants) = match result {
             Ok(result) => result,
             Err(error) => {
                 self.toast(error, true);
@@ -477,7 +477,6 @@ impl UiState {
             self.publish_inbox_folders();
         }
         let scope = session.filter.directory_prefix.clone();
-        let show_descendants = !children.is_empty();
         self.show_temporary_browser(session, items, true);
         self.handle_event(AppEvent::DirectoryContents {
             generation: self.generation,
@@ -708,7 +707,7 @@ pub(crate) struct InboxBrowserReady {
     result: Result<InboxBrowseResults, String>,
 }
 
-type InboxBrowseResults = (FolderSession, Vec<ImageMeta>, Vec<ChildFolderInfo>);
+type InboxBrowseResults = (FolderSession, Vec<ImageMeta>, Vec<ChildFolderInfo>, bool);
 
 fn build_inbox_session(
     core: &AppCore,
@@ -744,13 +743,13 @@ fn build_inbox_session(
         .iter()
         .map(|child| (child.clone(), (0i32, Vec::new())))
         .collect();
-    if filter
-        .directory_prefix
-        .as_ref()
-        .is_some_and(|prefix| !children.contains_key(prefix))
-    {
-        filter.directory_prefix = None;
-    }
+    let has_direct_media = files.iter().any(|file| {
+        file.path.parent() == Some(path.as_path()) && !filter.excluded_paths.contains(&file.path)
+    });
+    let show_descendants = actions::show_folder_descendants(!children.is_empty(), has_direct_media);
+    filter.max_directory_depth = (!show_descendants).then_some(0);
+    filter.directory_prefix = filter.directory_prefix
+        .filter(|prefix| show_descendants && children.contains_key(prefix));
     for file in &files {
         let Some(child) = file.path.strip_prefix(&path).ok().and_then(|relative| {
             (relative.components().count() > 1)
@@ -798,6 +797,7 @@ fn build_inbox_session(
         },
         first.items,
         children,
+        show_descendants,
     ))
 }
 
@@ -1188,7 +1188,9 @@ mod tests {
         let child = incoming.join("child");
         std::fs::create_dir(&child).unwrap();
         let asset = child.join("photo.png");
+        let direct = incoming.join("direct.png");
         std::fs::write(&asset, b"test image").unwrap();
+        std::fs::write(&direct, b"direct image").unwrap();
         let (events, event_rx) = crossbeam_channel::unbounded();
         let (thumbs, _thumb_rx) = crossbeam_channel::unbounded();
         let (renders, _render_rx) = crossbeam_channel::unbounded();
@@ -1230,11 +1232,11 @@ mod tests {
                     .into_iter()
                     .map(|config| (config, WatchStatus::Watching))
                     .collect(),
-                assets: vec![Asset {
-                    path: asset.clone(),
+                assets: [&asset, &direct].into_iter().map(|path| Asset {
+                    path: path.clone(),
                     source: incoming.clone(),
-                    version: file_version(&asset).unwrap(),
-                }],
+                    version: file_version(path).unwrap(),
+                }).collect(),
             },
         );
         let pump_until = |state: &mut UiState, ready: &dyn Fn() -> bool| {
@@ -1261,6 +1263,9 @@ mod tests {
             app.get_total_images() == 1 && app.get_library_tree().row_count() > 0
                 && app.get_child_folders().row_count() == 1
         });
+        assert!(!app.get_show_descendants());
+        assert_eq!(app.get_file_grid_prefix(), 1);
+        assert_eq!(app.get_grid_rows().row_data(0).unwrap().cells.row_data(0).unwrap().name, "direct.png");
         app.invoke_toggle_inbox_folder(display_path(&incoming).into());
         pump_until(&mut state, &|| app.get_inbox_folders().iter().any(|folder| folder.depth == 1 && folder.name == "child"));
         app.invoke_browse_inbox(display_path(&child).into());

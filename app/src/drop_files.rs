@@ -114,6 +114,7 @@ impl BoxInput {
             || app.get_card_size_open()
             || app.get_confirm_open()
             || app.get_export_open()
+            || app.get_inbox_move_open()
             || !app.get_file_rename().is_empty()
             || WindowInner::from_pub(window.window())
                 .active_popups()
@@ -189,14 +190,129 @@ impl BoxInput {
     }
 }
 
-pub fn wire(window: &MainWindow, queue: ActionQueue) {
+struct DragSession {
+    paths: Vec<PathBuf>,
+    from_inbox: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct DragInput {
+    session: Option<DragSession>,
+    cursor: Option<(f32, f32)>,
+    pressed: bool,
+    outside: bool,
+}
+
+impl DragInput {
+    fn handle(&mut self, window: &MainWindow, scale: f64, event: &WindowEvent, queue: &ActionQueue) -> bool {
+        use slint::winit_030::winit::{
+            event::{ElementState, MouseButton},
+            keyboard::{Key, NamedKey},
+        };
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                let position = position.to_logical::<f32>(scale);
+                let size = window.window().size().to_logical(scale as f32);
+                self.outside = position.x < 0.0 || position.y < 0.0 || position.x >= size.width || position.y >= size.height;
+                self.cursor = (!self.outside).then_some((position.x, position.y));
+                self.update(window);
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.outside = true;
+                self.cursor = None;
+                self.update(window);
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+                self.pressed = true;
+            }
+            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+                self.pressed = false;
+                if let Some(drag) = self.session.take() {
+                    let app = window.global::<App>();
+                    let target = drop_target_at(&app, self.cursor, Some((&drag.paths, drag.from_inbox)));
+                    clear_drop(&app);
+                    if !target.is_empty() {
+                        push(queue, move |state| state.drop_on_library_from(drag.paths, target.as_str(), true, drag.from_inbox));
+                    }
+                }
+            }
+            WindowEvent::Focused(false) => {
+                self.pressed = false;
+                if self.session.take().is_some() { clear_drop(&window.global::<App>()); }
+            }
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed && event.logical_key == Key::Named(NamedKey::Escape) =>
+            {
+                if self.session.take().is_some() {
+                    clear_drop(&window.global::<App>());
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    pub(crate) fn begin(&mut self, window: &MainWindow, paths: Vec<PathBuf>, from_inbox: bool) {
+        if self.pressed && !paths.is_empty() && self.session.is_none() {
+            self.session = Some(DragSession { paths, from_inbox });
+            self.update(window);
+        }
+    }
+
+    // Keep pointer delivery and painting in the ordinary event loop inside the app.
+    // Hand off to the native shell only once the drag leaves our client area.
+    pub(crate) fn take_external(&mut self, window: &MainWindow) -> Option<(Vec<PathBuf>, bool)> {
+        if !self.outside || !self.pressed { return None; }
+        let drag = self.session.take()?;
+        clear_drop(&window.global::<App>());
+        self.pressed = false;
+        Some((drag.paths, drag.from_inbox))
+    }
+
+    fn update(&self, window: &MainWindow) {
+        let Some(drag) = &self.session else { return; };
+        let app = window.global::<App>();
+        app.set_drop_moving(true);
+        let target = drop_target_at(&app, self.cursor, Some((&drag.paths, drag.from_inbox)));
+        let valid = !target.is_empty();
+        app.set_drop_valid(valid);
+        app.set_drop_active(self.cursor.is_some());
+        if let Some((x, y)) = self.cursor {
+            app.set_drop_pointer_x(x);
+            app.set_drop_pointer_y(y);
+            #[cfg(windows)]
+            crate::transfer::set_drag_cursor(Some(valid));
+        }
+    }
+}
+
+fn clear_drop(app: &App<'_>) {
+    #[cfg(windows)]
+    if app.get_drop_active() { crate::transfer::set_drag_cursor(None); }
+    app.set_drop_active(false);
+    app.set_drop_valid(false);
+    app.set_drop_moving(false);
+    app.set_drop_highlight("".into());
+    app.set_drop_tree_index(-1);
+    app.set_drop_browser_area(false);
+}
+
+pub fn wire(window: &MainWindow, queue: ActionQueue) -> Rc<RefCell<DragInput>> {
     let pending = Rc::new(RefCell::new(Vec::new()));
     let timer = slint::Timer::default();
     #[cfg(windows)]
     let hover = slint::Timer::default();
     let window_ref = window.as_weak();
     let selection = RefCell::new(BoxInput::default());
+    let drag = Rc::new(RefCell::new(DragInput::default()));
+    let input = Rc::clone(&drag);
     window.window().on_winit_window_event(move |native, event| {
+        if let Some(window) = window_ref.upgrade()
+            && input.borrow_mut().handle(&window, f64::from(native.scale_factor()), event, &queue)
+        {
+            return EventResult::PreventDefault;
+        }
         if let Some(window) = window_ref.upgrade()
             && selection.borrow_mut().handle(
                 &window,
@@ -293,19 +409,24 @@ pub fn wire(window: &MainWindow, queue: ActionQueue) {
         );
         EventResult::PreventDefault
     });
+    drag
 }
 
 #[cfg(windows)]
-fn update_drop_target(window: &MainWindow, dragged: Option<&[PathBuf]>) -> slint::SharedString {
+fn update_drop_target(window: &MainWindow, dragged: Option<(&[PathBuf], bool)>) -> slint::SharedString {
     let app = window.global::<App>();
     let point = crate::transfer::hwnd(window)
-        .and_then(|hwnd| crate::transfer::cursor_in_client(hwnd, window.window().scale_factor()))
-        .filter(|_| app.get_page() == 0);
+        .and_then(|hwnd| crate::transfer::cursor_in_client(hwnd, window.window().scale_factor()));
+    drop_target_at(&app, point, dragged)
+}
+
+fn drop_target_at(app: &App<'_>, point: Option<(f32, f32)>, dragged: Option<(&[PathBuf], bool)>) -> slint::SharedString {
+    let point = point.filter(|_| app.get_page() == 0);
     let tree_target = point
         .filter(|&(x, y)| {
             app.get_browser_left_open()
                 && x >= 0.0
-                && x < app.get_tree_width().max(app.get_media_grid_left())
+                && x < app.get_tree_width()
                 && y >= app.get_tree_top()
                 && y < app.get_tree_bottom()
         })
@@ -358,7 +479,13 @@ fn update_drop_target(window: &MainWindow, dragged: Option<&[PathBuf]>) -> slint
     });
     let browser_target = target.is_empty() && over_grid && !app.get_folder_path().is_empty();
     let target = if browser_target { app.get_folder_path() } else { target };
-    let valid = !target.is_empty() && dragged.is_none_or(|paths| valid_internal_target(paths, target.as_str()));
+    let valid = !target.is_empty() && dragged.is_none_or(|(paths, inbox)| {
+        valid_internal_target(paths, target.as_str()) && (!inbox || !app.get_watch_directories().iter().any(|watch| {
+            let target = std::path::Path::new(target.as_str());
+            let path = std::path::Path::new(watch.path.as_str());
+            target == path || (watch.recursive && target.starts_with(path))
+        }))
+    });
     let target = if valid { target } else { "".into() };
     let tree_index = if valid { tree_index } else { -1 };
     let browser_target = valid && browser_target;
@@ -367,7 +494,6 @@ fn update_drop_target(window: &MainWindow, dragged: Option<&[PathBuf]>) -> slint
         app.set_drop_tree_index(tree_index);
         app.set_drop_highlight(highlight);
         app.set_drop_browser_area(browser_target);
-        window.window().request_redraw();
     }
     target
 }
@@ -395,12 +521,10 @@ pub fn drag_out(window: &MainWindow, queue: &ActionQueue, paths: Vec<PathBuf>, f
     let sources = paths.clone();
     let result = crate::transfer::drag(hwnd, &paths, move || {
         weak.upgrade()
-            .map(|window| update_drop_target(&window, Some(&sources)))
+            .map(|window| update_drop_target(&window, Some((&sources, from_inbox))))
             .unwrap_or_default()
     });
-    app.set_drop_highlight("".into());
-    app.set_drop_moving(false);
-    app.set_drop_browser_area(false);
+    clear_drop(&app);
     match result {
         Ok(target) if !target.is_empty() => {
             push(queue, move |state| {
@@ -697,12 +821,47 @@ impl UiState {
 
 #[cfg(test)]
 mod tests {
-    use super::{BoxInput, GridGeometry};
+    use super::{BoxInput, DragInput, GridGeometry};
     use crate::{App, GridRow, ImageCell, MainWindow};
     use i_slint_backend_testing::ElementHandle;
     use slint::platform::{PointerEventButton, WindowEvent as UiEvent};
     use slint::winit_030::winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
     use slint::{ComponentHandle, LogicalPosition, ModelRc, PhysicalSize, VecModel};
+
+    #[test]
+    fn pointer_drag_switches_feedback_between_allowed_and_blocked_targets() {
+        use slint::winit_030::winit::dpi::PhysicalPosition;
+        i_slint_backend_testing::init_no_event_loop();
+        let window = MainWindow::new().unwrap();
+        window.window().set_size(PhysicalSize::new(1360, 860));
+        window.show().unwrap();
+        let app = window.global::<App>();
+        app.set_folder_path("D:/Media".into());
+        app.set_library_tree(ModelRc::new(VecModel::from(vec![
+            crate::LibraryRow { path: "D:/Media".into(), name: "Media".into(), available: true, ..Default::default() },
+            crate::LibraryRow { path: "D:/Destination".into(), name: "Destination".into(), available: true, ..Default::default() },
+        ])));
+        let origin = ElementHandle::find_by_accessible_label(&window, "Media").next().unwrap().absolute_position();
+        let queue = Default::default();
+        let mut drag = DragInput::default();
+        let position = |x, y| WindowEvent::CursorMoved { position: PhysicalPosition::new(x, y), device_id: DeviceId::dummy() };
+        let mouse = |state| WindowEvent::MouseInput { state, button: MouseButton::Left, device_id: DeviceId::dummy() };
+        drag.handle(&window, 1.0, &position(80.0, f64::from(origin.y) + 15.0), &queue);
+        drag.handle(&window, 1.0, &mouse(ElementState::Pressed), &queue);
+        drag.begin(&window, vec!["D:/Media/example.png".into()], false);
+        assert!(app.get_drop_active());
+        assert!(!app.get_drop_valid());
+        assert!(app.get_drop_highlight().is_empty());
+
+        drag.handle(&window, 1.0, &position(80.0, f64::from(origin.y) + 45.0), &queue);
+        assert!(app.get_drop_valid());
+        assert_eq!(app.get_drop_highlight(), "D:/Destination");
+        assert_eq!(app.get_drop_tree_index(), 1);
+        drag.handle(&window, 1.0, &mouse(ElementState::Released), &queue);
+        assert_eq!(queue.borrow().len(), 1);
+        assert!(!app.get_drop_active());
+        assert!(app.get_drop_highlight().is_empty());
+    }
 
     #[test]
     fn overlays_over_grid_gaps_receive_the_whole_click() {

@@ -42,7 +42,7 @@ mod win {
         UI::{
             Shell::*,
             WindowsAndMessaging::{
-                GA_ROOT, GetAncestor, GetCursorPos, IDC_NO, IDC_SIZEALL, LoadCursorW, SetCursor,
+                GA_ROOT, GetAncestor, GetCursorPos, IDC_ARROW, IDC_NO, IDC_SIZEALL, LoadCursorW, SetCursor,
                 WindowFromPoint,
             },
         },
@@ -82,6 +82,13 @@ mod win {
                 Some(HWND(handle.hwnd.get() as _))
             })
             .flatten()
+    }
+
+    pub fn set_drag_cursor(valid: Option<bool>) {
+        let icon = match valid { Some(true) => IDC_SIZEALL, Some(false) => IDC_NO, None => IDC_ARROW };
+        unsafe {
+            if let Ok(cursor) = LoadCursorW(None, icon) { SetCursor(Some(cursor)); }
+        }
     }
 
     pub fn cursor_in_client(hwnd: HWND, scale: f32) -> Option<(f32, f32)> {

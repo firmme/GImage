@@ -689,7 +689,7 @@ export component FolderDragArea inherits TouchArea {
     property <length> press-x;
     property <length> press-y;
     callback context-requested(length, length);
-    mouse-cursor: pointer;
+    mouse-cursor: App.drop-active ? (App.drop-valid ? MouseCursor.move : MouseCursor.not-allowed) : MouseCursor.pointer;
     pointer-event(event) => {
         if (event.kind == PointerEventKind.down) {
             if (event.button == PointerEventButton.left) {

@@ -113,7 +113,7 @@ component CardView inherits Rectangle {
             card-ta := TouchArea {
                 width: parent.width;
                 height: parent.height;
-                mouse-cursor: pointer;
+                mouse-cursor: App.drop-active ? (App.drop-valid ? MouseCursor.move : MouseCursor.not-allowed) : MouseCursor.pointer;
                 clicked => { parent.focus(); }
                 double-clicked => { if (root.click-mode == 0 && !root.drag-started) { root.double-clicked(); } }
                 moved => {
@@ -701,6 +701,10 @@ export component BrowserPage inherits Rectangle {
                 background: Theme.bg;
 
                 VerticalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
                     visible: App.page == 0;
                     spacing: 0;
                     padding-left: 16px;
@@ -795,7 +799,8 @@ export component BrowserPage inherits Rectangle {
                         }
                     }
 
-                    if App.grid-rows.length == 0 && App.child-folders.length > 0 && !App.scanning: Rectangle { vertical-stretch: 1; }
+                    if (App.grid-rows.length == 0 && App.child-folders.length > 0 && !App.scanning)
+                        || (App.show-descendants && App.child-assets-collapsed): Rectangle { vertical-stretch: 1; }
                     if App.grid-rows.length > 0 && (!App.show-descendants || !App.child-assets-collapsed): Rectangle {
                       vertical-stretch: 1;
                       grid-area := ListView {

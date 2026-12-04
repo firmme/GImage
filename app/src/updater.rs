@@ -63,7 +63,7 @@ fn powershell(script: &str) -> Result<Command, String> {
     Ok(command)
 }
 
-fn release_from_json(
+pub(super) fn release_from_json(
     json: &[u8],
     repo: &str,
     installed: &Version,

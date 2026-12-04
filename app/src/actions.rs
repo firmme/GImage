@@ -29,6 +29,10 @@ fn open_catalog(core: &AppCore) -> parking_lot::MutexGuard<'_, gimage_catalog::C
 
 /// Start a new scan generation. Cancels any in-flight scan and clears the UI
 /// state through the caller (the caller owns the UI thread).
+pub fn show_folder_descendants(has_folders: bool, has_direct_media: bool) -> bool {
+    has_folders && !has_direct_media
+}
+
 pub fn begin_scan(core: &Arc<AppCore>, path: PathBuf, sort: SortSpec, mut filter: ImageFilter, show_hidden_assets: bool, record_recent: bool) -> u64 {
     filter.max_directory_depth = Some(core.settings_snapshot().effective_scan_depth());
     let generation = core.next_generation();
@@ -183,7 +187,7 @@ fn spawn_scan(
             crate::util::sort_directories(&mut children, folder_sort);
             let has_direct_media = output.files.iter().any(|file| file.path.parent() == Some(path.as_path())
                 && (show_hidden_assets || !settings.hidden_assets.contains(&file.path)));
-            let descendants = !children.is_empty() && !has_direct_media;
+            let descendants = show_folder_descendants(!children.is_empty(), has_direct_media);
             let mut filter = filter;
             filter.excluded_paths = if show_hidden_assets { Vec::new() } else {
                 settings.hidden_assets.iter().filter(|asset| asset.starts_with(&path)).cloned().collect()

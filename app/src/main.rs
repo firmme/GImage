@@ -152,7 +152,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let queue: ui::ActionQueue = Rc::new(RefCell::new(std::collections::VecDeque::new()));
     ui::wire(&ui, Rc::clone(&queue));
-    ui::drop_files::wire(&ui, Rc::clone(&queue));
+    let drag_input = ui::drop_files::wire(&ui, Rc::clone(&queue));
     let mut arguments = std::env::args_os().skip(1);
     let first = arguments.next();
     let (startup_path, workbench) = match first.as_deref().and_then(std::ffi::OsStr::to_str) {
@@ -198,8 +198,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     state.take_drag_paths()
                 };
                 if let Some(ui) = window.upgrade() {
-                    if !drag.is_empty() {
-                        ui::drop_files::drag_out(&ui, &queue, drag, from_inbox);
+                    let outside_drag = {
+                        let mut input = drag_input.borrow_mut();
+                        input.begin(&ui, drag, from_inbox);
+                        input.take_external(&ui)
+                    };
+                    if let Some((paths, from_inbox)) = outside_drag {
+                        ui::drop_files::drag_out(&ui, &queue, paths, from_inbox);
                     }
                     let app = ui.global::<App>();
                     let scale = ui.window().scale_factor();

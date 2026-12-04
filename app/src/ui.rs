@@ -126,8 +126,8 @@ pub struct UiState {
 
 impl UiState {
     pub fn new(core: Arc<AppCore>, ui: &MainWindow) -> Self {
-        let mut settings = core.settings_snapshot();
-        let original_roots = settings.library_roots.clone();
+        let original_settings = core.settings_snapshot();
+        let mut settings = original_settings.clone();
         let mut seen = HashSet::new();
         settings.library_roots.retain_mut(|path| {
             if let Ok(canonical) = path.canonicalize() {
@@ -135,7 +135,12 @@ impl UiState {
             }
             seen.insert(path.clone())
         });
-        if settings.library_roots != original_roots {
+        for directory in &mut settings.watch_directories {
+            if let Ok(canonical) = directory.path.canonicalize() {
+                directory.path = canonical;
+            }
+        }
+        if settings != original_settings {
             core.update_settings(settings.clone());
         }
         let mut state = Self {
@@ -1352,6 +1357,7 @@ impl UiState {
             }
             AppEvent::Toast { message, error } => {
                 if let Some(app) = self.app() {
+                    app.set_toast_in_settings(false);
                     app.set_toast_message(message.into());
                     app.set_toast_error(error);
                 }
@@ -1724,12 +1730,18 @@ impl UiState {
                 self.pending_confirm = Some(PendingConfirm::Update(update));
                 app.set_confirm_open(true);
             }
-            Ok(Some(update)) => self.toast(format!("发现新版 {}，请关闭当前对话框后重新检查。", update.version), false),
-            Ok(None) if !automatic => self.toast("已是最新版本".into(), false),
-            Err(error) if !automatic => self.toast(error, true),
+            Ok(Some(update)) => self.update_toast(format!("发现新版 {}，请关闭当前对话框后重新检查。", update.version), false),
+            Ok(None) if !automatic => self.update_toast("已是最新版本".into(), false),
+            Err(error) if !automatic => self.update_toast(error, true),
             Err(error) => tracing::warn!(%error, "startup update check failed"),
             Ok(None) => {}
         }
+    }
+
+    fn update_toast(&mut self, message: String, error: bool) {
+        self.toast(message, error);
+        let visible = self.settings_window.as_ref().is_some_and(|window| window.window().is_visible());
+        self.ui.global::<App>().set_toast_in_settings(visible);
     }
 
     fn ready_to_update(&self) -> bool {
@@ -1900,10 +1912,23 @@ impl UiState {
             };
             let app = window.global::<App>();
             let weak = window.as_weak();
+            let main = self.ui.as_weak();
             window.on_dismiss(move || {
-                if let Some(window) = weak.upgrade() {
-                    let _ = window.hide();
+                if let Some(window) = weak.upgrade() { let _ = window.hide(); }
+                if let Some(main) = main.upgrade() {
+                    let app = main.global::<App>();
+                    app.set_confirm_in_settings(false);
+                    app.set_toast_in_settings(false);
                 }
+            });
+            let main = self.ui.as_weak();
+            window.window().on_close_requested(move || {
+                if let Some(main) = main.upgrade() {
+                    let app = main.global::<App>();
+                    app.set_confirm_in_settings(false);
+                    app.set_toast_in_settings(false);
+                }
+                slint::CloseRequestResponse::HideWindow
             });
             macro_rules! forward {
                 ($on:ident, $invoke:ident $(, $argument:ident)*) => {{
@@ -1963,8 +1988,14 @@ impl UiState {
     }
 
     pub fn sync_settings_window(&self) {
-        let Some(window) = self.settings_window.as_ref().filter(|window| window.window().is_visible()) else { return };
         let source = self.ui.global::<App>();
+        let Some(window) = self.settings_window.as_ref().filter(|window| window.window().is_visible()) else {
+            source.set_confirm_in_settings(false);
+            source.set_toast_in_settings(false);
+            return;
+        };
+        let owns_confirm = source.get_confirm_open() && matches!(self.pending_confirm, Some(PendingConfirm::Update(_)));
+        source.set_confirm_in_settings(owns_confirm);
         let settings = window.global::<App>();
         let theme = self.ui.global::<Theme>();
         let window_theme = window.global::<Theme>();
@@ -1991,7 +2022,7 @@ impl UiState {
             get_confirm_danger => set_confirm_danger,
             get_confirm_discard => set_confirm_discard,
         );
-        settings.set_confirm_open(source.get_confirm_open() && matches!(self.pending_confirm, Some(PendingConfirm::Update(_))));
+        settings.set_confirm_open(owns_confirm);
     }
 
     // -----------------------------------------------------------------------
@@ -2047,6 +2078,7 @@ impl UiState {
 
     fn toast(&mut self, message: String, error: bool) {
         if let Some(app) = self.app() {
+            app.set_toast_in_settings(false);
             app.set_toast_message(message.into());
             app.set_toast_error(error);
         }
@@ -2702,5 +2734,60 @@ pub fn setup_initial_library(state: &mut UiState, startup_path: Option<PathBuf>,
         state.open_folder_at(folder, true);
     } else if let Some(folder) = state.core.settings_snapshot().last_folder.filter(|folder| folder.is_dir()) {
         state.open_folder(folder);
+    }
+}
+
+
+#[cfg(test)]
+mod update_dialog_tests {
+    use super::*;
+    use i_slint_backend_testing::ElementHandle;
+
+    #[test]
+    fn update_confirmation_and_status_are_shown_in_only_one_window() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = MainWindow::new().unwrap();
+        ui.show().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let (events, event_rx) = crossbeam_channel::unbounded();
+        let (thumbs, _thumb_rx) = crossbeam_channel::unbounded();
+        let (renders, _render_rx) = crossbeam_channel::unbounded();
+        let (probes, _probe_rx) = crossbeam_channel::unbounded();
+        let settings = Settings {
+            watch_directories: vec![gimage_core::WatchDirectory {
+                path: PathBuf::from(display_path(temp.path())),
+                recursive: true,
+            }],
+            ..Default::default()
+        };
+        let core = Arc::new(AppCore::new(
+            Arc::new(gimage_engine::RustImageEngine::new(Default::default())),
+            Arc::new(gimage_cache::ThumbnailCache::new(temp.path().join("cache"), 1024 * 1024).unwrap()),
+            gimage_catalog::Catalog::open_in_memory().unwrap(), settings,
+            events, event_rx, thumbs, renders, probes, temp.path().to_owned(),
+        ));
+        let mut state = UiState::new(core, &ui);
+        assert_eq!(state.core.settings_snapshot().watch_directories[0].path, temp.path().canonicalize().unwrap());
+        state.show_settings();
+        let app = ui.global::<App>();
+        state.update_checked(Ok(None), false);
+        assert!(app.get_toast_in_settings());
+        state.sync_settings_window();
+        let settings = state.settings_window.as_ref().unwrap().clone_strong();
+        assert_eq!(settings.global::<App>().get_toast_message(), "已是最新版本");
+        let release = serde_json::json!({
+            "tag_name": "v9.0.0", "draft": false, "prerelease": false,
+            "assets": [{"name": "GImage-9.0.0-win64.exe",
+                "browser_download_url": "https://github.com/firmme/GImage/releases/download/v9.0.0/GImage-9.0.0-win64.exe",
+                "size": 1, "digest": format!("sha256:{}", "a".repeat(64))}]
+        });
+        let result = updater::release_from_json(&serde_json::to_vec(&release).unwrap(), "firmme/GImage", &semver::Version::new(0, 3, 4));
+        state.handle_event(AppEvent::UpdateChecked { result, automatic: false });
+        assert!(app.get_confirm_in_settings());
+        assert!(ElementHandle::find_by_accessible_label(&ui, "下载并更新").next().is_none());
+        assert!(ElementHandle::find_by_accessible_label(&settings, "下载并更新").next().is_some());
+        settings.invoke_dismiss();
+        assert!(!app.get_confirm_in_settings());
+        assert!(ElementHandle::find_by_accessible_label(&ui, "下载并更新").next().is_some());
     }
 }

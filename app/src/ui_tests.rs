@@ -1393,8 +1393,12 @@ fn folder_cards_offer_drag_and_sub_assets_splitter_resizes() {
     let previous = app.get_child_height();
     pointer(&window, Button::Left, from, LogicalPosition::new(from.x, from.y + 32.0));
     assert!(app.get_child_height() > previous);
+    let size = window.window().size();
+    let browser_height = app.get_media_grid_bottom() - app.get_media_grid_top();
     fold().mock_single_click(Button::Left);
     assert!(app.get_child_assets_collapsed());
+    assert_eq!(window.window().size(), size);
+    assert_eq!(app.get_media_grid_bottom() - app.get_media_grid_top(), browser_height);
     ElementHandle::find_by_accessible_label(&window, "展开子素材").next().unwrap().mock_single_click(Button::Left);
     assert!(!app.get_child_assets_collapsed());
 }

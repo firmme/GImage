@@ -1,3 +1,4 @@
+import { Icon } from "icons.slint";
 import { Theme } from "theme.slint";
 import { App, ChildFolder, ConvertRow, FolderRow, FormatChip, GridRow, ImageCell, InboxFolderRow, LibraryRow, RenameRow, TaskRow } from "state.slint";
 import { BrowserPage } from "browser.slint";
@@ -156,6 +157,10 @@ export component MainWindow inherits Window {
         }
 
     app-root := Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
         background: Theme.bg;
         VerticalLayout {
             if !App.fullscreen: TitleBar {
@@ -196,7 +201,7 @@ export component MainWindow inherits Window {
             width: app-root.width;
             height: app-root.height;
         }
-        if App.confirm-open: ConfirmDialog {
+        if App.confirm-open && !App.confirm-in-settings: ConfirmDialog {
             width: app-root.width;
             height: app-root.height;
         }
@@ -238,8 +243,34 @@ export component MainWindow inherits Window {
                 }
             }
         }
+        if App.drop-active: Rectangle {
+            width: App.drop-valid ? 60px : 84px;
+            height: 25px;
+            x: clamp(App.drop-pointer-x + 15px, 0px, parent.width - self.width);
+            y: clamp(App.drop-pointer-y + 17px, 0px, parent.height - self.height);
+            border-radius: 5px;
+            border-width: 1px;
+            border-color: App.drop-valid ? Theme.accent : Theme.danger;
+            background: Theme.elevated;
+            Icon {
+                name: App.drop-valid ? "arrow" : "close";
+                size: 13px;
+                x: 6px;
+                y: 6px;
+                tint: App.drop-valid ? Theme.accent : Theme.danger;
+            }
+            Text {
+                x: 24px;
+                width: parent.width - 27px;
+                height: parent.height;
+                text: App.drop-valid ? "移动" : "无法放置";
+                color: Theme.text;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+        }
         if !root.window-maximized && !App.fullscreen: WindowOutline { width: parent.width; height: parent.height; }
-        if App.toast-message != "": Toast {
+        if App.toast-message != "" && !App.toast-in-settings: Toast {
             width: min(self.error ? 760px : 560px, app-root.width - 48px);
             x: (app-root.width - self.width) / 2;
             y: app-root.height - self.height - 18px;

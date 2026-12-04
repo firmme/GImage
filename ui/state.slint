@@ -258,6 +258,10 @@ export global App {
     in-out property <bool> child-assets-collapsed: false;
     in-out property <length> child-pane-height: 0px;
     in-out property <bool> drop-browser-area: false;
+    in-out property <bool> drop-active: false;
+    in-out property <bool> drop-valid: false;
+    in-out property <length> drop-pointer-x: 0px;
+    in-out property <length> drop-pointer-y: 0px;
     in-out property <string> file-rename: "";
     in-out property <string> file-name-title: "重命名素材";
     callback file-rename-accepted(string);
@@ -430,6 +434,8 @@ export global App {
     in-out property <bool> toast-error: false;
 
     // ---- generic confirmation --------------------------------------------
+    in-out property <bool> confirm-in-settings: false;
+    in-out property <bool> toast-in-settings: false;
     in-out property <bool> confirm-open: false;
     in-out property <string> confirm-title: "";
     in-out property <string> confirm-body: "";

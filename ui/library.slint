@@ -17,7 +17,7 @@ component TreeEntry inherits Rectangle {
     property <length> symbol-x: min(7px + item.depth * 15px, self.width - 86px);
     height: 30px;
     border-radius: 5px;
-    background: root.drop-targeted ? Theme.accent : (!item.shortcut && App.folder-path == item.path) || root.keyboard-selected ? Theme.accent-soft
+    background: root.drop-targeted ? Theme.accent-soft : (!item.shortcut && App.folder-path == item.path) || root.keyboard-selected ? Theme.accent-soft
         : row-hover.has-hover || label-click.has-hover ? Theme.hover : transparent;
     border-width: root.drop-targeted ? 2px : 0px;
     border-color: Theme.accent;
@@ -74,7 +74,7 @@ component TreeEntry inherits Rectangle {
         x: root.symbol-x + 18px;
         y: 7px;
         size: 16px;
-        tint: root.drop-targeted ? (Theme.dark ? #101722 : #ffffff) : root.item.color-index > 0 ? App.folder-colors[root.item.color-index] : App.folder-path == root.item.path ? Theme.accent : Theme.text-muted;
+        tint: root.drop-targeted ? Theme.accent : root.item.color-index > 0 ? App.folder-colors[root.item.color-index] : App.folder-path == root.item.path ? Theme.accent : Theme.text-muted;
     }
     label-click := FolderDragArea {
         x: title.x;
@@ -90,7 +90,7 @@ component TreeEntry inherits Rectangle {
         width: min(self.preferred-width, max(0px, root.width - self.x - (root.drop-targeted ? 79px : 6px)));
         height: parent.height;
         text: root.item.name;
-        color: root.drop-targeted ? (Theme.dark ? #101722 : #ffffff) : !root.item.available ? Theme.text-dim : App.folder-path == root.item.path ? Theme.accent : Theme.text;
+        color: root.drop-targeted ? Theme.accent : !root.item.available ? Theme.text-dim : App.folder-path == root.item.path ? Theme.accent : Theme.text;
         font-size: 13px;
         vertical-alignment: center;
         visible: !root.editing;
@@ -100,7 +100,7 @@ component TreeEntry inherits Rectangle {
         x: parent.width - self.width;
         height: parent.height;
         text: App.drop-moving ? "移动到此处" : "复制到此处";
-        color: Theme.dark ? #101722 : #ffffff;
+        color: Theme.accent;
         font-weight: 600;
         font-size: 11px;
         vertical-alignment: center;
