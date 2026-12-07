@@ -59,10 +59,28 @@ GImage 是基于 **Rust + Slint** 的本地桌面图片工具，支持浏览、�
 
 ## 快速开始
 
-### 前置条件
+### macOS
+
+安装 Xcode Command Line Tools（`xcode-select --install`）和通过 rustup 管理的 Rust stable。首次构建需要下载 Cargo 依赖。在仓库根目录运行：
+
+```sh
+cargo run --locked -p gimage-app
+cargo test --locked --workspace
+./scripts/package-macos.sh
+```
+
+打包脚本生成 `dist/GImage-<版本>-macos-<架构>.zip`。在 Apple Silicon 上使用 arm64 Rust，在 Intel Mac 上使用 x86_64 Rust，可得到对应架构的 `GImage.app`。解压后双击应用即可启动本地构建。发布到其他 Mac 前需要使用 Developer ID 签名并公证。
+
+macOS 版通过 AVFoundation 预览系统支持的视频，通过 ImageIO 读取系统支持的 HEIC、AVIF 和相机 RAW。带 PDF 预览的 AI 文件可通过 Core Graphics 渲染。视频和相机 RAW 的兼容性取决于系统支持的编码和机型。
+
+文件可在 GImage 与访达之间拖放。在 GImage 用 `⌘X` 剪切、`⌘V` 粘贴可移动文件，`⌘⌫` 可将选中项目移到废纸篓。文件操作遇到同名目标会保护已有文件。访达「服务」菜单提供 GImage 浏览、转换图片和批量重命名入口，服务的显示由系统设置管理。
+
+应用支持系统取色、打印、设置主显示器壁纸、查看文件属性和选择打开方式。macOS 12 及以上可在打包后的应用中设置文件关联。应用内更新要求 GitHub Release 上传对应架构的 ZIP，更新程序会核对 SHA-256 和应用包签名。当前应用包所在目录需要可写。
+
+### Windows 前置条件
 
 - Windows 10/11 x64。
-- Rust stable（仓库 `rust-toolchain.toml` 固定 `stable-x86_64-pc-windows-gnu`，rustup 会自动安装对应工具链）。
+- Rust stable。运行 `rustup toolchain install stable-x86_64-pc-windows-gnu` 安装 Windows GNU 工具链。
 - MinGW-w64（需要 `gcc.exe`、`dlltool.exe`、`ar.exe` 和用于嵌入 Windows 图标的 `windres.exe`）。将 MinGW-w64 加入 PATH，或设置 `GIMAGE_MINGW_BIN`。
 - 首次构建需要能获取 crates.io 依赖；之后可离线构建（依赖已在本地 Cargo 缓存时）。
 
@@ -73,10 +91,10 @@ GImage 是基于 **Rust + Slint** 的本地桌面图片工具，支持浏览、�
 . ./scripts/setup-toolchain.ps1
 
 # 构建应用（二进制名 gimage）
-cargo build -p gimage-app
+cargo +stable-x86_64-pc-windows-gnu build -p gimage-app
 
 # 运行整个 workspace 的单元测试
-cargo test --workspace
+cargo +stable-x86_64-pc-windows-gnu test --workspace
 
 # 运行调试版二进制
 ./target/debug/gimage.exe
@@ -106,7 +124,7 @@ pwsh -ExecutionPolicy Bypass -File scripts/package.ps1
 
 ## 数据与缓存位置
 
-以下路径由 `crates/core/src/paths.rs` 定义，应用启动时初始化相关目录。
+以下路径由 `crates/core/src/paths.rs` 定义，应用启动时初始化相关目录。macOS 的设置、索引及任务恢复记录保存在 `~/Library/Application Support/GImage/`，缩略图及日志保存在 `~/Library/Caches/GImage/`。
 
 | 内容 | 路径 |
 | --- | --- |
@@ -139,9 +157,10 @@ GImage/
 ├─ scripts/
 │  ├─ extract_spec.py      # 从 .docx 重新生成 docs/spec.md
 │  ├─ run-dev.ps1          # 构建并启动
-│  └─ package.ps1          # release 构建 + 打包
+│  ├─ package.ps1          # Windows release 构建 + 打包
+│  └─ package-macos.sh     # macOS release 构建 + 打包
 ├─ Cargo.toml              # workspace 与 profile
-├─ rust-toolchain.toml     # stable-x86_64-pc-windows-gnu
+├─ rust-toolchain.toml     # 宿主平台的 Rust stable
 └─ .cargo/config.toml      # Cargo 网络配置
 ```
 

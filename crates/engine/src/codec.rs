@@ -494,6 +494,15 @@ fn build_capabilities() -> CodecCapabilities {
         }
     }
     readable.extend([ImageFormat::Svg, ImageFormat::Psd]);
+    #[cfg(target_os = "macos")]
+    {
+        readable.push(ImageFormat::Ai);
+        for format in crate::extended::macos::available_formats() {
+            if !readable.contains(&format) {
+                readable.push(format);
+            }
+        }
+    }
     #[cfg(windows)]
     {
         readable.push(ImageFormat::Ai);

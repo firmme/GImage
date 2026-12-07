@@ -1673,11 +1673,12 @@ dependencies = [
 
 [[package]]
 name = "gimage-app"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "anyhow",
  "arboard",
  "base64 0.22.1",
+ "cc",
  "crossbeam-channel",
  "gimage-cache",
  "gimage-catalog",
@@ -1686,7 +1687,10 @@ dependencies = [
  "gimage-task-queue",
  "i-slint-backend-testing",
  "kamadak-exif",
+ "libc",
  "notify",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
  "parking_lot",
  "raw-window-handle",
  "rfd",
@@ -1707,7 +1711,7 @@ dependencies = [
 
 [[package]]
 name = "gimage-cache"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "gimage-core",
  "image",
@@ -1716,7 +1720,7 @@ dependencies = [
 
 [[package]]
 name = "gimage-catalog"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "gimage-core",
  "rusqlite",
@@ -1729,7 +1733,7 @@ dependencies = [
 
 [[package]]
 name = "gimage-core"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "regex",
  "serde",
@@ -1739,9 +1743,10 @@ dependencies = [
 
 [[package]]
 name = "gimage-engine"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "ab_glyph",
+ "cc",
  "flate2",
  "gimage-core",
  "image",
@@ -1757,7 +1762,7 @@ dependencies = [
 
 [[package]]
 name = "gimage-task-queue"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "gimage-core",
 ]

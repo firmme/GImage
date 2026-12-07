@@ -44,7 +44,7 @@ try {
     }
 
     $profileName = if ($Release) { 'release' } else { 'debug' }
-    $rustupArgs = if ($Skia) { @('+stable-x86_64-pc-windows-msvc') } else { @() }
+    $rustupArgs = if ($Skia) { @('+stable-x86_64-pc-windows-msvc') } else { @('+stable-x86_64-pc-windows-gnu') }
 
     if (-not $SkipBuild) {
         . (Join-Path $PSScriptRoot 'setup-toolchain.ps1') -Skia:$Skia

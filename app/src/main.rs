@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod actions;
 mod core;
@@ -8,6 +8,8 @@ mod intake_watch;
 mod file_history;
 mod marks;
 mod native;
+#[cfg(target_os = "macos")]
+mod macos;
 mod preview_buffer;
 mod task_journal;
 mod thumbnails;
@@ -45,6 +47,10 @@ fn init_logging() {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "macos")]
+    if let Some(result) = updater::apply_from_args() {
+        return result.map_err(Into::into);
+    }
     init_logging();
     tracing::info!("starting GImage");
     #[cfg(windows)]
@@ -105,6 +111,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     core.restore_interrupted_tasks();
 
     let ui = MainWindow::new()?;
+    #[cfg(target_os = "macos")]
+    macos::register_file_open();
     {
         let weak = ui.as_weak();
         ui.on_minimize_window(move || {
@@ -184,6 +192,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             slint::TimerMode::Repeated,
             Duration::from_millis(16),
             move || {
+                if state.try_borrow_mut().is_err() {
+                    return;
+                }
                 let mut ran_ui_action = false;
                 loop {
                     let action = queue.borrow_mut().pop_front();
@@ -194,6 +205,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let (drag, from_inbox) = {
                     let mut state = state.borrow_mut();
                     state.tick();
+                    #[cfg(target_os = "macos")]
+                    state.open_system_files();
                     if ran_ui_action { state.sync_settings_window(); }
                     state.take_drag_paths()
                 };

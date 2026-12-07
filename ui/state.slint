@@ -127,6 +127,11 @@ export struct DirectorySlice {
 }
 
 export global App {
+    in property <bool> macos: false;
+    in property <bool> windows: true;
+    out property <bool> native-tools: windows || macos;
+    in property <bool> updater-available: true;
+    out property <string> shortcut-modifier: macos ? "⌘" : "Ctrl+";
     // ---- navigation -------------------------------------------------------
     in-out property <int> page: 0;
     callback page-requested(int);

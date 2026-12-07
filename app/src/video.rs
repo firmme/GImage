@@ -552,20 +552,23 @@ mod win {
 #[cfg(windows)]
 pub use win::{Player, metadata, thumbnail};
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub use crate::macos::{Player, metadata, thumbnail};
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn metadata(_: &std::path::Path) -> Option<VideoMetadata> {
     None
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn thumbnail(_: &std::path::Path, _: u32) -> Option<gimage_core::RgbaImage> {
     None
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub struct Player;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 impl Player {
     pub fn open(_: &slint::Window, _: &std::path::Path) -> Result<Self, String> {
         Err("内置视频播放需要 Windows。".into())

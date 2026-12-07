@@ -31,10 +31,12 @@ anyhow.workspace = true
 arboard = "3.7"
 serde.workspace = true
 serde_json.workspace = true
-base64 = "0.22"
 semver = "1"
 tempfile = "3"
 kamadak-exif.workspace = true
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
@@ -55,8 +57,15 @@ windows-sys = { version = "0.61", features = [
 [target.'cfg(all(windows, target_env = "msvc"))'.dependencies]
 slint = { version = "1.19", features = ["renderer-skia"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+raw-window-handle = "0.6"
+libc = "0.2"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSFileManager", "NSURL"] }
+
 [dev-dependencies]
 i-slint-backend-testing = "=1.19.0"
 
 [build-dependencies]
 slint-build = "1.19"
+cc = "1.11"

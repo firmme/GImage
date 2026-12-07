@@ -1,7 +1,12 @@
+#[cfg(not(target_os = "macos"))]
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use semver::Version;
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "macos"))]
+use std::path::Path;
+#[cfg(not(target_os = "macos"))]
+use std::path::PathBuf;
+#[cfg(not(target_os = "macos"))]
 use std::process::{Command, Stdio};
 use tempfile::TempDir;
 
@@ -18,8 +23,21 @@ pub struct Update {
 #[derive(Debug)]
 pub struct StagedUpdate {
     directory: TempDir,
+    #[cfg(not(target_os = "macos"))]
     executable: PathBuf,
+    #[cfg(not(target_os = "macos"))]
     sha256: String,
+}
+
+#[cfg(target_os = "macos")]
+#[path = "updater_macos.rs"]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::{apply_from_args, available, check, download};
+
+#[cfg(not(target_os = "macos"))]
+pub fn available() -> bool {
+    cfg!(all(windows, target_arch = "x86_64"))
 }
 
 #[derive(Deserialize)]
@@ -38,6 +56,7 @@ struct Asset {
     digest: Option<String>,
 }
 
+#[cfg(not(target_os = "macos"))]
 fn powershell(script: &str) -> Result<Command, String> {
     if !cfg!(all(windows, target_arch = "x86_64")) {
         return Err("自动更新仅支持 Windows x64".into());
@@ -68,6 +87,20 @@ pub(super) fn release_from_json(
     repo: &str,
     installed: &Version,
 ) -> Result<Option<Update>, String> {
+    release_for_platform(json, repo, installed, asset_suffix())
+}
+
+pub(super) fn asset_suffix() -> &'static str {
+    #[cfg(target_os = "macos")]
+    let suffix = if cfg!(target_arch = "aarch64") { "macos-arm64.zip" } else { "macos-x86_64.zip" };
+    #[cfg(not(target_os = "macos"))]
+    let suffix = "win64.exe";
+    suffix
+}
+
+fn release_for_platform(
+    json: &[u8], repo: &str, installed: &Version, suffix: &str,
+) -> Result<Option<Update>, String> {
     let release: Release =
         serde_json::from_slice(json).map_err(|_| "GitHub 返回的版本信息无法读取")?;
     let version = Version::parse(
@@ -85,7 +118,7 @@ pub(super) fn release_from_json(
     {
         return Ok(None);
     }
-    let expected = format!("GImage-{version}-win64.exe");
+    let expected = format!("GImage-{version}-{suffix}");
     let url = format!(
         "https://github.com/{repo}/releases/download/{}/{expected}",
         release.tag_name
@@ -94,7 +127,7 @@ pub(super) fn release_from_json(
         .assets
         .into_iter()
         .find(|asset| asset.name == expected && asset.browser_download_url == url)
-        .ok_or("新版尚未提供 Windows x64 更新文件")?;
+        .ok_or("新版尚未提供适用于此平台的更新文件")?;
     let digest = asset
         .digest
         .as_deref()
@@ -112,6 +145,7 @@ pub(super) fn release_from_json(
     }))
 }
 
+#[cfg(not(target_os = "macos"))]
 pub fn check() -> Result<Option<Update>, String> {
     let repo = env!("CARGO_PKG_REPOSITORY")
         .strip_prefix("https://github.com/")
@@ -142,6 +176,7 @@ pub fn check() -> Result<Option<Update>, String> {
     release_from_json(&output.stdout, repo, &installed)
 }
 
+#[cfg(not(target_os = "macos"))]
 pub fn download(update: Update) -> Result<StagedUpdate, String> {
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     let parent = executable.parent().ok_or("找不到程序目录")?;
@@ -189,6 +224,7 @@ pub fn download(update: Update) -> Result<StagedUpdate, String> {
     })
 }
 
+#[cfg(not(target_os = "macos"))]
 impl StagedUpdate {
     pub fn launch(self) -> Result<(), String> {
         powershell(concat!(
@@ -226,7 +262,7 @@ mod tests {
             }]
         });
         let parse = |json: &serde_json::Value| {
-            release_from_json(&serde_json::to_vec(json).unwrap(), repo, &installed)
+            release_for_platform(&serde_json::to_vec(json).unwrap(), repo, &installed, "win64.exe")
         };
         assert_eq!(
             parse(&release).unwrap().unwrap().version,

@@ -11,7 +11,14 @@ pub struct FileOperationResult {
 }
 
 #[derive(Clone, Debug)]
+#[cfg(not(target_os = "macos"))]
 pub struct RecycleItem(Vec<u16>);
+
+#[cfg(target_os = "macos")]
+#[path = "transfer_macos.rs"]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::*;
 
 #[cfg(windows)]
 mod win {
@@ -561,39 +568,51 @@ pub use win::*;
 
 #[cfg(not(windows))]
 pub fn put_clipboard(paths: &[PathBuf], cut: bool) -> Result<(), String> {
-    if cut {
+    if cut && !cfg!(target_os = "macos") {
         return Err("此平台暂不支持文件剪切。".into());
     }
     arboard::Clipboard::new()
         .and_then(|mut board| board.set().file_list(paths))
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    #[cfg(target_os = "macos")]
+    CUT_CHANGE.set(cut.then(crate::macos::clipboard_change));
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    static CUT_CHANGE: std::cell::Cell<Option<libc::c_long>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(not(windows))]
 pub fn get_clipboard() -> Result<(Vec<PathBuf>, bool), String> {
+    #[cfg(target_os = "macos")]
+    let cut = CUT_CHANGE.get() == Some(crate::macos::clipboard_change());
+    #[cfg(not(target_os = "macos"))]
+    let cut = false;
     arboard::Clipboard::new()
         .and_then(|mut board| board.get().file_list())
-        .map(|paths| (paths, false))
+        .map(|paths| (paths, cut))
         .map_err(|error| error.to_string())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn file_operation(_: Vec<PathBuf>, _: Option<PathBuf>, _: bool) -> FileOperationResult {
     FileOperationResult { error: Some("此平台暂不支持文件操作。".into()), ..Default::default() }
 }
 
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn recycle_for_history(_: PathBuf) -> anyhow::Result<RecycleItem> {
     anyhow::bail!("此平台暂不支持回收站操作。")
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn restore_recycled(_: &RecycleItem, _: &std::path::Path) -> anyhow::Result<()> {
     anyhow::bail!("此平台暂不支持回收站操作。")
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn move_exact(from: &std::path::Path, to: &std::path::Path) -> anyhow::Result<()> {
     Ok(crate::native::rename_without_replace(from, to)?)
 }

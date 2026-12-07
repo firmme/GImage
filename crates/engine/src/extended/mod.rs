@@ -11,6 +11,8 @@ use crate::codec::Decoded;
 use crate::pipeline::fit_edge;
 
 mod psd;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
 #[cfg(windows)]
 pub(crate) mod windows;
 
@@ -37,6 +39,8 @@ pub fn probe(
             (size.width(), size.height(), 1, true)
         }
         ImageFormat::Psd => psd::probe(path)?,
+        #[cfg(target_os = "macos")]
+        ImageFormat::Ai | ImageFormat::Heic | ImageFormat::Avif | ImageFormat::Raw => macos::probe(path, &format)?,
         #[cfg(windows)]
         ImageFormat::Ai => windows::ai_probe(path)?,
         #[cfg(windows)]
@@ -62,16 +66,20 @@ pub fn decode(
     path: &Path,
     format: ImageFormat,
     edge: Option<u32>,
-    thumbnail: bool,
+    _thumbnail: bool,
 ) -> Result<Decoded, EngineError> {
     let image = match format {
         ImageFormat::Svg => svg_decode(engine, path, edge)?,
         ImageFormat::Psd => psd::decode(engine, path, edge)?,
+        #[cfg(target_os = "macos")]
+        ImageFormat::Ai | ImageFormat::Heic | ImageFormat::Avif | ImageFormat::Raw => {
+            return macos::decode(engine, path, &format, edge);
+        }
         #[cfg(windows)]
         ImageFormat::Ai => windows::ai_decode(engine, path, edge)?,
         #[cfg(windows)]
         ImageFormat::Heic | ImageFormat::Avif | ImageFormat::Raw => {
-            return windows::wic_decode(engine, path, &format, edge, thumbnail);
+            return windows::wic_decode(engine, path, &format, edge, _thumbnail);
         }
         _ => return Err(EngineError::Unsupported(format.label().into())),
     };

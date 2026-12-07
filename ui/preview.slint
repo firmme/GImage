@@ -166,7 +166,9 @@ component VideoControls inherits HorizontalLayout {
     Text {
         color: Theme.text-muted;
         font-size: 12px;
+        width: 100px;
         vertical-alignment: center;
+        overflow: elide;
         text: root.clock(App.video-time) + " / " + root.clock(App.video-duration);
     }
     progress := Rectangle {

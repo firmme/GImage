@@ -126,7 +126,12 @@ impl BoxInput {
         match event {
             WindowEvent::ModifiersChanged(modifiers) => {
                 let state = modifiers.state();
-                self.mode = if state.control_key() {
+                let primary = if cfg!(target_os = "macos") {
+                    state.super_key()
+                } else {
+                    state.control_key()
+                };
+                self.mode = if primary {
                     2
                 } else if state.shift_key() {
                     1
@@ -538,8 +543,15 @@ pub fn drag_out(window: &MainWindow, queue: &ActionQueue, paths: Vec<PathBuf>, f
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn drag_out(_: &MainWindow, _: &ActionQueue, _: Vec<PathBuf>, _: bool) {}
+
+#[cfg(target_os = "macos")]
+pub fn drag_out(window: &MainWindow, queue: &ActionQueue, paths: Vec<PathBuf>, _: bool) {
+    if let Err(error) = crate::macos::drag(window.window(), &paths) {
+        push(queue, move |state| state.toast(error, true));
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum PathFilter {

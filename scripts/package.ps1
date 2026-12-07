@@ -94,7 +94,7 @@ try {
     if (-not $SkipBuild) {
         . (Join-Path $PSScriptRoot 'setup-toolchain.ps1') -Skia:$Skia
         $buildArgs = @('build', '--release', '--locked', '--offline', '-p', 'gimage-app')
-        $rustupArgs = if ($Skia) { @('+stable-x86_64-pc-windows-msvc') } else { @() }
+        $rustupArgs = if ($Skia) { @('+stable-x86_64-pc-windows-msvc') } else { @('+stable-x86_64-pc-windows-gnu') }
         if ($Skia) { $buildArgs += @('--target', 'x86_64-pc-windows-msvc') }
         Write-Host "==> cargo $($buildArgs -join ' ')" -ForegroundColor Cyan
         & cargo @rustupArgs @buildArgs

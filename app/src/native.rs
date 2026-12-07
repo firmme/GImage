@@ -683,12 +683,30 @@ mod windows {
 #[cfg(windows)]
 pub use windows::*;
 
+#[cfg(target_os = "macos")]
+pub use crate::macos::{choose_color, file_associations, file_properties, open_with, print, wallpaper};
+
 #[cfg(not(windows))]
 pub fn owner() -> usize {
     0
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn rename_without_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // Both pointers refer to NUL-terminated strings that live through the call.
+    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn rename_without_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     if to.try_exists()? {
         return Err(std::io::Error::new(
@@ -699,7 +717,7 @@ pub fn rename_without_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::rename(from, to)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn choose_color(_: slint::Color) -> Option<slint::Color> {
     None
 }
@@ -718,18 +736,18 @@ pub fn image_description(_: &Path) -> Vec<crate::ImageDescription> {
     Vec::new()
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn file_properties(_: &Path) -> Result<(), String> {
     Err("系统文件属性仅支持 Windows".into())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn open_with(path: &Path) -> Result<(), String> {
     crate::util::open_folder_in_shell(path);
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn file_associations() -> Result<(), String> {
     Err("文件关联设置仅支持 Windows".into())
 }
@@ -739,12 +757,12 @@ pub fn explorer_menu(_: bool, _: [u8; 3]) -> Result<(), String> {
     Err("资源管理器右键菜单仅支持 Windows".into())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn wallpaper(_: &crate::core::AppCore, _: &gimage_core::RgbaImage) -> Result<bool, String> {
     Err("当前系统不支持设置桌面背景".into())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn print(_: &gimage_core::RgbaImage, _: &str, _: usize) -> Result<bool, String> {
     Err("当前系统不支持打印".into())
 }

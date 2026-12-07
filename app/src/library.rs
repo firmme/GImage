@@ -1250,6 +1250,10 @@ impl UiState {
         if self.video_pending.is_some() && crate::transfer::hwnd(&self.ui).is_none() {
             return;
         }
+        #[cfg(target_os = "macos")]
+        if self.video_pending.is_some() && crate::macos::ns_view(self.ui.window()).is_none() {
+            return;
+        }
         let error = if let Some(path) = self.video_pending.take() {
             match crate::video::Player::open(self.ui.window(), &path) {
                 Ok(player) => {

@@ -183,6 +183,9 @@ impl UiState {
 
     fn install(&mut self, ui: &MainWindow) {
         let app = ui.global::<App>();
+        app.set_macos(cfg!(target_os = "macos"));
+        app.set_windows(cfg!(windows));
+        app.set_updater_available(updater::available());
         let settings = self.core.settings_snapshot();
 
         app.set_grid_rows(ModelRc::new(self.browser.rows.clone()));
@@ -194,6 +197,8 @@ impl UiState {
         app.set_format_chips(ModelRc::new(self.browser.format_model.clone()));
 
         let theme = ui.global::<Theme>();
+        #[cfg(target_os = "macos")]
+        theme.set_font("PingFang SC".into());
         #[cfg(windows)]
         if std::env::var_os("WINDIR").is_some_and(|root| {
             PathBuf::from(root).join("Fonts/NotoSansSC-VF.ttf").is_file()
@@ -714,6 +719,22 @@ impl UiState {
             return;
         }
         self.open_indexed_image(path, None);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn open_system_files(&mut self) {
+        if self.saving.is_some() || self.pending_confirm.is_some() {
+            return;
+        }
+        let requests = crate::macos::take_open_files();
+        let Some((action, _)) = requests.first() else { return };
+        let action = *action;
+        let paths: Vec<_> = requests.into_iter().filter_map(|(kind, path)| (kind == action).then_some(path)).collect();
+        let page = match action { 5 | 6 => action, _ => 0 };
+        self.set_page(page);
+        if self.page == page {
+            self.drop_paths(paths);
+        }
     }
 
     fn open_indexed_image(&mut self, path: PathBuf, workbench: Option<i32>) {
@@ -1702,7 +1723,7 @@ impl UiState {
 
     fn check_updates(&mut self, automatic: bool) {
         let app = self.ui.global::<App>();
-        if app.get_update_busy() || self.pending_confirm.is_some() {
+        if !app.get_updater_available() || app.get_update_busy() || self.pending_confirm.is_some() {
             return;
         }
         app.set_update_busy(true);
@@ -1819,7 +1840,8 @@ impl UiState {
         ].map(|position| position.clamp(0, 2) as u8);
         settings.explorer_menu_enabled = draft.get_settings_explorer_menu();
         let settings = settings.normalized();
-        let update_explorer_menu = settings.explorer_menu_enabled || previous.explorer_menu_enabled;
+        let update_explorer_menu =
+            cfg!(windows) && (settings.explorer_menu_enabled || previous.explorer_menu_enabled);
         if update_explorer_menu {
             if let Err(error) = crate::native::explorer_menu(settings.explorer_menu_enabled, settings.file_menu_positions) {
                 tracing::warn!(%error, "could not update Explorer context menu");
@@ -1911,6 +1933,9 @@ impl UiState {
                 Err(error) => { self.toast(format!("无法打开设置：{error}"), true); return; }
             };
             let app = window.global::<App>();
+            app.set_macos(cfg!(target_os = "macos"));
+            app.set_windows(cfg!(windows));
+            app.set_updater_available(updater::available());
             let weak = window.as_weak();
             let main = self.ui.as_weak();
             window.on_dismiss(move || {
@@ -2780,10 +2805,11 @@ mod update_dialog_tests {
         state.sync_settings_window();
         let settings = state.settings_window.as_ref().unwrap().clone_strong();
         assert_eq!(settings.global::<App>().get_toast_message(), "已是最新版本");
+        let asset = format!("GImage-9.0.0-{}", updater::asset_suffix());
         let release = serde_json::json!({
             "tag_name": "v9.0.0", "draft": false, "prerelease": false,
-            "assets": [{"name": "GImage-9.0.0-win64.exe",
-                "browser_download_url": "https://github.com/firmme/GImage/releases/download/v9.0.0/GImage-9.0.0-win64.exe",
+            "assets": [{"name": asset,
+                "browser_download_url": format!("https://github.com/firmme/GImage/releases/download/v9.0.0/{asset}"),
                 "size": 1, "digest": format!("sha256:{}", "a".repeat(64))}]
         });
         let result = updater::release_from_json(&serde_json::to_vec(&release).unwrap(), "firmme/GImage", &semver::Version::new(0, 3, 4));

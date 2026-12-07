@@ -257,7 +257,7 @@ component SettingsPage inherits Rectangle {
                             }
                         }
 
-                        if root.advanced: SettingsCard {
+                        if root.advanced && App.windows: SettingsCard {
                             title: "文件右键菜单";
                             SettingRow {
                                 label: "添加到 Windows 资源管理器";
@@ -313,14 +313,14 @@ component SettingsPage inherits Rectangle {
                                 }
                                 if root.advanced && App.engine-detail != "": HelpMark { tip: App.engine-detail; }
                                 Rectangle { horizontal-stretch: 1; }
-                                AppButton {
+                                if App.updater-available: AppButton {
                                     text: App.update-busy ? App.update-status : "检查更新";
                                     icon: "refresh";
                                     enabled: !App.update-busy;
                                     clicked => { App.check-updates(); }
                                 }
                             }
-                            HorizontalLayout {
+                            if App.updater-available: HorizontalLayout {
                                 spacing: 8px;
                                 Text { text: "启动时检查更新"; color: Theme.text; vertical-alignment: center; }
                                 Rectangle { horizontal-stretch: 1; }
