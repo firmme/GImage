@@ -1511,8 +1511,10 @@ impl UiState {
         }
         self.browser.filter.query = text;
         self.browser.filter.search_all_text_fields = true;
-        if self.ui.global::<App>().get_search_active() {
-            self.ui.global::<App>().set_child_assets_collapsed(false);
+        let app = self.ui.global::<App>();
+        app.set_search_loading(app.get_search_active() && self.core.current_session().is_some());
+        if app.get_search_active() {
+            app.set_child_assets_collapsed(false);
         }
         self.clear_browser_selection();
         self.browser.pending_reload = Some(Instant::now() + Duration::from_millis(320));

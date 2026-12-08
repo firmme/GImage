@@ -53,6 +53,7 @@ fn expression(draft: &str, tokens: &[SearchToken]) -> String {
 fn publish(app: &App<'_>, draft: &str, tokens: Vec<SearchToken>) -> String {
     let text = expression(draft, &tokens);
     let query = SearchQuery::parse(&text);
+    app.set_search_expression(text.as_str().into());
     let mut values = vec![slint::SharedString::default(); OPTIONS.len()];
     for token in &tokens {
         if let Some(index) = OPTIONS.iter().position(|key| token.key == *key) {
@@ -85,6 +86,7 @@ pub(super) fn restore(app: &App<'_>, expression: &str) {
     let (draft, tokens) = extract(expression, true);
     publish(app, &draft, tokens);
     app.set_search_error("".into());
+    app.set_search_edit_key("".into());
     app.set_search_loading(false);
 }
 

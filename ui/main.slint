@@ -88,8 +88,7 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if (event.text == Key.Escape && App.search-open) {
-                App.search-changed(App.search-text, true);
-                App.search-open = false;
+                App.close-search-filters();
                 return accept;
             }
             if (event.text == Key.Escape && App.card-size-open) {
@@ -195,19 +194,6 @@ export component MainWindow inherits Window {
             y: 0;
             width: parent.width;
         }
-        if App.page == 0 && !App.fullscreen && App.search-open && App.has-browser-source: SearchFilterPanel {
-            x: clamp(App.search-x, 8px, app-root.width - self.width - 8px);
-            y: 40px;
-            function report-bounds() {
-                App.search-panel-x = self.x;
-                App.search-panel-width = self.width;
-                App.search-panel-height = self.height;
-            }
-            init => { self.report-bounds(); }
-            changed x => { self.report-bounds(); }
-            changed width => { self.report-bounds(); }
-            changed height => { self.report-bounds(); }
-        }
         if !App.fullscreen && ((App.toolbox-open && App.toolbox-pinned) || (App.card-size-open && App.card-size-pinned)): TouchArea {
             x: 0px;
             y: 40px;
@@ -222,6 +208,15 @@ export component MainWindow inherits Window {
         if App.page == 0 && !App.fullscreen && App.card-size-open: CardSizePanel {
             x: clamp(App.card-size-x - self.width + 32px, 4px, max(4px, app-root.width - self.width - 4px));
             y: App.card-size-y;
+        }
+        if App.page == 0 && !App.fullscreen && App.search-open && App.has-browser-source: TouchArea {
+            width: parent.width;
+            height: parent.height;
+            clicked => { App.close-search-filters(); }
+        }
+        if App.page == 0 && !App.fullscreen && App.search-open && App.has-browser-source: SearchFilterPanel {
+            x: clamp(App.search-x, 8px, app-root.width - self.width - 8px);
+            y: 40px;
         }
 
         if App.export-open: ExportDialog {

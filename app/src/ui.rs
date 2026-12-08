@@ -1195,7 +1195,7 @@ impl UiState {
                 if let Some(app) = self.app() {
                     app.set_total_images(total.min(i32::MAX as u64) as i32);
                     app.set_loaded_images(self.browser.loaded as i32);
-                    if offset == 0 { app.set_search_loading(false); }
+                    if offset == 0 { app.set_search_loading(app.get_search_active() && self.browser.pending_reload.is_some()); }
                     app.set_can_load_more((self.browser.loaded as u64) < total);
                     app.set_loading_more(false);
                 }

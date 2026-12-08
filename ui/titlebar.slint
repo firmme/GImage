@@ -301,10 +301,13 @@ export component TitleBar inherits Rectangle {
         }
 
         scope-title := Text {
-            property <string> path-tip: App.page == 0 ? (App.inbox-path != "" ? App.inbox-path : App.folder-path) : App.page < 3 ? App.sel-path : "";
+            property <bool> showing-search: root.browser-actions && App.search-active;
+            property <string> path-tip: self.showing-search ? self.text
+                : App.page == 0 ? (App.inbox-path != "" ? App.inbox-path : App.folder-path) : App.page < 3 ? App.sel-path : "";
             min-width: 65px;
             horizontal-stretch: 1;
-            text: App.page == 0 ? (App.has-browser-source ? App.folder-name : "素材库")
+            text: self.showing-search ? (App.search-loading || App.scanning ? "搜索中：[" : "搜索结果：[") + App.search-expression + "]"
+                : App.page == 0 ? (App.has-browser-source ? App.folder-name : "素材库")
                 : App.page == 1 ? App.preview-title
                 : App.page == 2 ? App.sel-name
                 : App.page == 3 ? "任务" : App.page == 5 ? "转换" : App.page == 6 ? "重命名" : "设置";

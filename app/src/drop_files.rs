@@ -122,6 +122,7 @@ impl BoxInput {
         // Native box selection runs before Slint dispatches clicks. Let popups
         // and dialogs handle both halves of a click over the grid.
         let overlay_open = app.get_toolbox_open()
+            || app.get_search_open()
             || app.get_card_size_open()
             || app.get_confirm_open()
             || app.get_export_open()
@@ -179,12 +180,7 @@ impl BoxInput {
                 button: MouseButton::Left,
                 ..
             } => {
-                let (x, y) = self.cursor;
-                let over_search_panel = app.get_search_open()
-                    && (app.get_search_panel_x()..app.get_search_panel_x() + app.get_search_panel_width()).contains(&x)
-                    && (40.0..40.0 + app.get_search_panel_height()).contains(&y);
                 if !overlay_open
-                    && !over_search_panel
                     && let Some(grid) = [GridGeometry::folder_pane(&app), GridGeometry::from_app(&app)]
                         .into_iter().flatten().find(|grid| grid.contains(self.cursor))
                     && !grid.card_at(self.cursor)

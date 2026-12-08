@@ -252,6 +252,8 @@ fn search_panel_keeps_focusable_filters_open_and_commits_inline_conditions() {
     };
     let app = window.global::<App>();
     app.set_folder_path("D:\\Media".into());
+    app.set_folder_name("Media".into());
+    window.window().set_size(PhysicalSize::new(940, 600));
     let element = |label| ElementHandle::find_by_accessible_label(&window, label).next().unwrap();
     let button = |label| ElementHandle::find_by_accessible_label(&window, label)
         .find(|item| item.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::Button)).unwrap();
@@ -264,20 +266,34 @@ fn search_panel_keeps_focusable_filters_open_and_commits_inline_conditions() {
         pump();
     }
     assert!(!app.get_search_open());
+    element("搜索结果：[travel format:png]");
+    app.set_search_loading(true);
+    element("搜索中：[travel format:png]");
+    app.set_search_loading(false);
     element("显示搜索筛选").mock_single_click(Button::Left);
     pump();
     assert!(app.get_search_open());
     assert_eq!(app.get_search_text().trim(), "travel");
     assert_eq!(app.get_search_tokens().row_data(0).unwrap().syntax, "format:png");
+    let format_width = element("格式筛选值").size().width;
+    assert!(format_width > 100.0);
+    assert_eq!(format_width, element("尺寸筛选值").size().width);
+
+    button("选择大小").mock_single_click(Button::Left);
+    let option = button(">=100MB");
+    assert!(option.size().width >= 120.0);
+    let outside = LogicalPosition::new(80.0, 480.0);
+    pointer(&window, Button::Left, outside, outside);
+    assert!(!app.get_search_open(), "one outside click closes the panel even with a menu open");
+    element("显示搜索筛选").mock_single_click(Button::Left);
+    pump();
 
     let path = button("路径");
     path.mock_single_click(Button::Left);
     pump();
     assert!(app.get_search_open());
     assert_eq!(app.get_search_fields().row_data(2), Some(false),
-        "field at {:?} ({:?}); panel at {}px; card size open {}; toolbox open {}; filter error {}",
-        path.absolute_position(), path.size(), app.get_search_panel_x(), app.get_card_size_open(),
-        app.get_toolbox_open(), app.get_search_error());
+        "field at {:?} ({:?}); filter error {}", path.absolute_position(), path.size(), app.get_search_error());
 
     let size = element("大小筛选值");
     size.mock_single_click(Button::Left);
@@ -296,6 +312,10 @@ fn search_panel_keeps_focusable_filters_open_and_commits_inline_conditions() {
     button("4 星").mock_single_click(Button::Left);
     pump();
     assert!(app.get_search_tokens().iter().any(|token| token.syntax == "rating:2,4"));
+    pointer(&window, Button::Left, outside, outside);
+    pump();
+    assert!(!app.get_search_open());
+    assert!(app.get_search_expression().contains("rating:2,4"));
 }
 
 #[test]

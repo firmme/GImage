@@ -179,11 +179,11 @@ export global App {
     in-out property <int> scan-depth-limit: 5;
     in-out property <int> scan-depth-found: -1;
     in-out property <string> search-text: "";
+    in-out property <string> search-expression: "";
     in-out property <bool> search-open: false;
     in-out property <length> search-x: 0px;
-    in-out property <length> search-panel-x: 0px;
-    in-out property <length> search-panel-width: 0px;
-    in-out property <length> search-panel-height: 0px;
+    in-out property <string> search-edit-key: "";
+    in-out property <string> search-edit-value: "";
     in-out property <bool> search-draft-condition: false;
     in-out property <string> search-error: "";
     in-out property <[SearchToken]> search-tokens: [];
@@ -496,6 +496,18 @@ export global App {
     callback search-hover(int);
     callback search-field(int);
     callback search-remove(int);
+    public function commit-search-filter() {
+        if (self.search-edit-key != "") {
+            let key = self.search-edit-key;
+            self.search-edit-key = "";
+            self.search-condition(key, self.search-edit-value);
+        }
+    }
+    public function close-search-filters() {
+        self.commit-search-filter();
+        self.search-changed(self.search-text, true);
+        self.search-open = false;
+    }
     callback sort-changed(int, bool);
     callback favorites-filter-changed(bool);
     callback columns-changed(int);
