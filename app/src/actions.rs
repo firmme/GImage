@@ -192,9 +192,10 @@ fn spawn_scan(
             filter.excluded_paths = if show_hidden_assets { Vec::new() } else {
                 settings.hidden_assets.iter().filter(|asset| asset.starts_with(&path)).cloned().collect()
             };
-            filter.max_directory_depth = Some(if descendants { scan_depth } else { 0 });
+            let searching = gimage_core::search::SearchQuery::parse(&filter.query).is_active();
+            filter.max_directory_depth = Some(if descendants || searching { scan_depth } else { 0 });
             filter.directory_prefix = filter.directory_prefix
-                .filter(|selected| descendants && children.contains(selected));
+                .filter(|selected| (descendants || searching) && children.contains(selected));
             {
                 let mut session = core.session.lock();
                 let Some(session) = session.as_mut().filter(|session| session.generation == generation) else { return };
@@ -209,6 +210,11 @@ fn spawn_scan(
             }).collect();
             if !core.is_current(generation) { return; }
             core.emit(AppEvent::DirectoryContents { generation, children, descendants, sort: folder_sort });
+            if let Some(session) = core.current_session().filter(|session| session.generation == generation)
+                && let Err(error) = crate::search_index::prepare(&core, &session) {
+                tracing::warn!(%error, "could not index search metadata");
+            }
+            if !core.is_current(generation) { return; }
             let page = {
                 let catalog = open_catalog(&core);
                 catalog.images_page(folder_id, &sort, &filter, 0, PAGE_SIZE)
@@ -270,10 +276,11 @@ pub fn load_page(core: &Arc<AppCore>, generation: u64, offset: u32) {
         .spawn(move || {
             let core = worker;
             if !core.is_current(generation) { return; }
-            let page = {
+            let page = (|| {
+                if offset == 0 { crate::search_index::prepare(&core, &session)?; }
                 let catalog = core.catalog_for(&session);
                 catalog.images_page(session.id, &session.sort, &session.filter, offset, PAGE_SIZE)
-            };
+            })();
             match page {
                 Ok(page) => {
                     if !core.is_current(generation) {
@@ -320,11 +327,7 @@ pub fn publish_library(core: &AppCore) {
                 .unwrap_or(0);
             folders.push(FolderSummary {
                 id: record.id,
-                name: record
-                    .path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| record.path.to_string_lossy().into_owned()),
+                name: folder_display_name(&record.path),
                 path: record.path.to_string_lossy().into_owned(),
                 count,
             });
@@ -864,7 +867,16 @@ pub fn missing_text(meta: &ImageMeta) -> String {
 }
 
 pub fn folder_display_name(path: &std::path::Path) -> String {
+    #[cfg(windows)]
+    if let Some(std::path::Component::Prefix(prefix)) = path.components().next() {
+        use std::path::Prefix;
+        if path.file_name().is_none() {
+            if let Prefix::UNC(_, share) | Prefix::VerbatimUNC(_, share) = prefix.kind() {
+                return share.to_string_lossy().into_owned();
+            }
+        }
+    }
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| crate::util::display_path(path))
 }

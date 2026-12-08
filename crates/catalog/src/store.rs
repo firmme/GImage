@@ -7,6 +7,7 @@ use gimage_core::{
     EditParams, EditSession, ImageFilter, ImageFormat, ImageInfo, ImageMeta, SortDirection,
     SortKey, SortSpec,
 };
+use gimage_core::search::{Condition, SearchQuery};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
@@ -14,7 +15,7 @@ use crate::CatalogError;
 use crate::scan::{ScanOutput, ScannedFile};
 
 /// Bumped whenever `SCHEMA_SQL` changes; stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 5;
 
 const IMAGE_COLUMNS: &str = "id, canonical_path, file_name, file_size, mtime_ns, width, height, \
                              format, orientation, favorite, missing";
@@ -79,6 +80,34 @@ CREATE INDEX IF NOT EXISTS idx_folder_images_image ON folder_images(image_id);
 INSERT OR IGNORE INTO folder_images (folder_id, image_id, missing)
     SELECT folder_id, id, missing FROM images;
 "#;
+
+const SEARCH_METADATA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS search_metadata (
+    image_id INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    file_size INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    fields INTEGER NOT NULL,
+    tags TEXT,
+    note TEXT,
+    rating INTEGER,
+    width INTEGER,
+    height INTEGER,
+    duration_ms INTEGER
+);
+"#;
+
+const CURRENT_METADATA: &str = "image_id = images.id AND search_metadata.file_size = images.file_size
+    AND search_metadata.mtime_ns = images.mtime_ns";
+
+#[derive(Default)]
+pub struct SearchMetadata {
+    pub tags: Option<String>,
+    pub note: Option<String>,
+    pub rating: Option<i64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration_ms: Option<i64>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FolderRecord {
@@ -493,6 +522,44 @@ impl Catalog {
         Ok(QueryPage { items, total })
     }
 
+    pub fn search_metadata_candidates(
+        &self, folder: i64, filter: &ImageFilter, after: i64, fields: i64, video_fields: i64,
+    ) -> Result<Vec<(ImageMeta, i64)>, CatalogError> {
+        let (predicate, mut args) = filter_predicate(folder, filter);
+        // The folder-depth predicate uses ?1 for the folder id. Put it before the mask bindings.
+        let sql = format!("WITH candidates AS (
+            SELECT {IMAGE_COLUMNS} FROM images WHERE {predicate} AND id > ?
+        ) SELECT {IMAGE_COLUMNS}, needed FROM (
+            SELECT {IMAGE_COLUMNS},
+                (CASE WHEN is_video(format) THEN ? ELSE ? END)
+                & ~coalesce((SELECT fields FROM search_metadata WHERE {CURRENT_METADATA}), 0) AS needed
+            FROM candidates AS images
+        ) WHERE needed != 0 ORDER BY id LIMIT 64");
+        args.extend([Value::Integer(after), Value::Integer(video_fields), Value::Integer(fields)]);
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(args), |row| Ok((map_image(row)?, row.get(11)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn save_search_metadata(&self, image: &ImageMeta, fields: i64, data: &SearchMetadata) -> Result<(), CatalogError> {
+        self.conn.execute(&format!(
+            "INSERT INTO search_metadata (image_id, file_size, mtime_ns, fields, tags, note, rating, width, height, duration_ms)
+             SELECT id, file_size, mtime_ns, ?5, ?6, ?7, ?8, ?9, ?10, ?11 FROM images
+             WHERE id = ?1 AND canonical_path = ?2 AND file_size = ?3 AND mtime_ns = ?4
+             ON CONFLICT(image_id) DO UPDATE SET
+             file_size = excluded.file_size, mtime_ns = excluded.mtime_ns, fields = excluded.fields |
+                 CASE WHEN {same_version} THEN search_metadata.fields ELSE 0 END,
+             {columns}",
+            same_version = "search_metadata.file_size = excluded.file_size AND search_metadata.mtime_ns = excluded.mtime_ns",
+            columns = ["tags", "note", "rating", "width", "height", "duration_ms"].into_iter()
+                .map(|col| format!("{col} = coalesce(excluded.{col}, CASE WHEN search_metadata.file_size = excluded.file_size
+                    AND search_metadata.mtime_ns = excluded.mtime_ns THEN search_metadata.{col} END)"))
+                .collect::<Vec<_>>().join(", ")
+        ), params![image.id, image.path.to_string_lossy(), image.size_bytes as i64, image.modified_ns,
+            fields, data.tags, data.note, data.rating, data.width, data.height, data.duration_ms])?;
+        Ok(())
+    }
+
     pub fn images_window(
         &self,
         folder_id: i64,
@@ -540,6 +607,26 @@ impl Catalog {
             .query_row(params![id], map_image)
             .optional()?;
         Ok(image)
+    }
+
+    pub fn search_hits(&self, id: i64, filter: &ImageFilter) -> Result<String, CatalogError> {
+        let query = SearchQuery::parse(&filter.query);
+        let mut lines = Vec::new();
+        for word in &query.keywords {
+            let mut fields = Vec::new();
+            for (label, predicate, mut parameters) in keyword_predicates(&query, word, filter.search_all_text_fields) {
+                parameters.push(Value::Integer(id));
+                let matched = self.conn.prepare_cached(&format!("SELECT EXISTS (SELECT 1 FROM images WHERE ({predicate}) AND id = ?)"))?
+                    .query_row(params_from_iter(parameters), |row| row.get::<_, bool>(0))?;
+                if matched { fields.push(label); }
+            }
+            if !fields.is_empty() { lines.push(format!("{word} · {}", fields.join("、"))); }
+        }
+        let conditions: Vec<_> = query.conditions.iter().filter_map(|(range, condition)| {
+            (!matches!(condition, Condition::Fields(_))).then(|| &filter.query[range.clone()])
+        }).collect();
+        if !conditions.is_empty() { lines.push(format!("筛选 · {}", conditions.join("　"))); }
+        Ok(lines.join("\n"))
     }
 
     pub fn image_at_path(&self, path: &Path) -> Result<Option<ImageMeta>, CatalogError> {
@@ -812,6 +899,16 @@ fn configure(conn: &Connection) -> Result<(), CatalogError> {
                 .unwrap_or_default().to_ascii_lowercase())
         },
     )?;
+    for (name, transform) in [
+        ("search_folder_name", search_folder_name as fn(&str) -> String),
+        ("search_path", search_path),
+        ("search_lower", str::to_lowercase),
+    ] {
+        conn.create_scalar_function(name, 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            move |context| Ok(transform(&context.get::<String>(0)?)))?;
+    }
+    conn.create_scalar_function("is_video", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |context| Ok(decode_format(&context.get::<String>(0)?).is_video()))?;
     // WAL keeps reads cheap while the background scanner writes. In-memory
     // databases answer "memory" here, which is fine.
     conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
@@ -839,10 +936,14 @@ fn migrate(conn: &mut Connection) -> Result<(), CatalogError> {
     if version < 2 {
         tx.execute_batch(FOLDER_MEMBERSHIP_SQL)?;
     }
-    tx.execute_batch(
-        "ALTER TABLE folders ADD COLUMN last_opened_at INTEGER;
-         UPDATE folders SET last_opened_at = last_scan_at;",
-    )?;
+    if version < 3 {
+        tx.execute_batch("ALTER TABLE folders ADD COLUMN last_opened_at INTEGER;
+             UPDATE folders SET last_opened_at = last_scan_at;")?;
+    }
+    tx.execute_batch(SEARCH_METADATA_SQL)?;
+    if version == 4 {
+        tx.execute("UPDATE search_metadata SET fields = fields & ~1, rating = NULL", [])?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
@@ -922,6 +1023,107 @@ fn escape_like(value: &str) -> String {
     escaped
 }
 
+fn search_path(value: &str) -> String {
+    let path = value.replace('\\', "/");
+    if path.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case("//?/unc/")) {
+        format!("//{}", &path[8..])
+    } else if path.get(..6).is_some_and(|prefix| prefix.eq_ignore_ascii_case("smb://")) {
+        format!("//{}", &path[6..])
+    } else if path.starts_with("//?/") && path.as_bytes().get(5) == Some(&b':') {
+        path[4..].to_owned()
+    } else {
+        path
+    }
+}
+
+fn search_folder_name(value: &str) -> String {
+    let path = search_path(value);
+    path.rsplit('/').nth(1).unwrap_or_default().to_owned()
+}
+
+fn search_metadata_column(field: &str) -> String {
+    format!("(SELECT {field} FROM search_metadata WHERE {CURRENT_METADATA})")
+}
+
+fn keyword_predicates(query: &SearchQuery, word: &str, all: bool) -> Vec<(&'static str, String, Vec<Value>)> {
+    let text_fields = [
+        "file_name".to_owned(),
+        "search_folder_name(canonical_path)".to_owned(),
+        "search_path(canonical_path)".to_owned(),
+        "file_extension(file_name)".to_owned(),
+        format!("coalesce({}, '')", search_metadata_column("tags")),
+        format!("coalesce({}, '')", search_metadata_column("note")),
+    ];
+    gimage_core::search::TEXT_FIELDS.into_iter().zip(text_fields).filter_map(|((field, label), expression)| {
+        if !query.has_field(field, all) { return None; }
+        let value = if field == "path" { search_path(word) } else { word.to_owned() };
+        let pattern = Value::Text(format!("%{}%", escape_like(&value.to_lowercase())));
+        let mut args = vec![pattern.clone()];
+        let mut predicate = format!("search_lower({expression}) LIKE ? ESCAPE '\\'");
+        if field == "tag" {
+            predicate.push_str(" OR EXISTS (SELECT 1 FROM image_tags JOIN tags ON tags.id = tag_id
+                WHERE image_id = images.id AND search_lower(tags.name) LIKE ? ESCAPE '\\')");
+            args.push(pattern);
+        }
+        Some((label, format!("({predicate})"), args))
+    }).collect()
+}
+
+fn append_search(query: SearchQuery, all_by_default: bool, clauses: &mut Vec<String>, params: &mut Vec<Value>) {
+    let metadata = search_metadata_column;
+    for keyword in &query.keywords {
+        let mut alternatives = Vec::new();
+        for (_, predicate, args) in keyword_predicates(&query, keyword, all_by_default) {
+            alternatives.push(predicate);
+            params.extend(args);
+        }
+        clauses.push(format!("({})", alternatives.join(" OR ")));
+    }
+
+    for (_, condition) in query.conditions {
+        match condition {
+            Condition::Fields(_) => {}
+            Condition::Format(formats) => {
+                clauses.push(format!("format IN ({})", vec!["?"; formats.len()].join(", ")));
+                params.extend(formats.iter().map(|format| Value::Text(format.as_str().to_owned())));
+            }
+            Condition::Dimensions(values) => {
+                let width = format!("coalesce({}, CASE WHEN orientation BETWEEN 5 AND 8 THEN height ELSE width END)", metadata("width"));
+                let height = format!("coalesce({}, CASE WHEN orientation BETWEEN 5 AND 8 THEN width ELSE height END)", metadata("height"));
+                let dimensions = serde_json::to_string(&values).expect("dimensions are JSON serializable");
+                clauses.push(format!("EXISTS (SELECT 1 FROM json_each(?) AS sizes
+                    WHERE json_extract(sizes.value, '$[0]') = {width} AND json_extract(sizes.value, '$[1]') = {height})"));
+                params.push(Value::Text(dimensions));
+            }
+            Condition::Size(op, value) => {
+                clauses.push(format!("file_size {} ?", op.sql()));
+                params.push(Value::Integer(value));
+            }
+            Condition::Date(op, value) => {
+                clauses.push(format!("date(mtime_ns / 1000000000.0, 'unixepoch', 'localtime') {} ?", op.sql()));
+                params.push(Value::Text(value));
+            }
+            Condition::Duration(op, value) => {
+                clauses.push(format!("{} {} ?", metadata("duration_ms"), op.sql()));
+                params.push(Value::Integer(value));
+            }
+            Condition::Rating(op, values) => {
+                let rating = format!("coalesce({}, 0)", metadata("rating"));
+                if values.len() == 1 {
+                    clauses.push(format!("{rating} {} ?", op.sql()));
+                } else {
+                    clauses.push(format!("{rating} IN ({})", vec!["?"; values.len()].join(", ")));
+                }
+                params.extend(values.into_iter().map(Value::Integer));
+            }
+            Condition::Favorite(value) => {
+                clauses.push("favorite = ?".into());
+                params.push(Value::Integer(value.into()));
+            }
+        }
+    }
+}
+
 /// Build the shared WHERE clause. Every user value is bound, never interpolated.
 fn filter_predicate(folder_id: i64, filter: &ImageFilter) -> (String, Vec<Value>) {
     let member_status = if filter.include_missing { "" } else { " AND missing = 0" };
@@ -951,10 +1153,15 @@ fn filter_predicate(folder_id: i64, filter: &ImageFilter) -> (String, Vec<Value>
         params.push(Value::Text(excluded));
     }
 
-    let query = filter.query.trim();
-    if !query.is_empty() {
-        clauses.push("file_name LIKE ? ESCAPE '\\'".to_string());
-        params.push(Value::Text(format!("%{}%", escape_like(query))));
+    let text = filter.query.trim();
+    if !text.is_empty() {
+        let query = SearchQuery::parse(text);
+        if !filter.search_all_text_fields && query.conditions.is_empty() {
+            clauses.push("search_lower(file_name) LIKE ? ESCAPE '\\'".into());
+            params.push(Value::Text(format!("%{}%", escape_like(&text.to_lowercase()))));
+        } else {
+            append_search(query, filter.search_all_text_fields, &mut clauses, &mut params);
+        }
     }
 
     if !filter.formats.is_empty() {
@@ -1633,6 +1840,53 @@ mod tests {
             .total,
             1
         );
+    }
+
+    #[test]
+    fn structured_search_combines_scoped_keywords_with_versioned_metadata() {
+        let (tmp, mut catalog) = new_catalog();
+        let root = tmp.path().join("assets");
+        let clip = write_file(&root.join("旅行").join("clip.mp4"), 2048);
+        write_file(&root.join("outside.png"), 90);
+        let (folder, _) = index_folder(&mut catalog, &root);
+        let scope = ImageFilter { max_directory_depth: Some(1), ..Default::default() };
+        let rows = catalog.search_metadata_candidates(folder, &scope, 0, 1, 3).unwrap();
+        assert_eq!(rows.len(), 2);
+        let (video, mask) = rows.iter().find(|(item, _)| item.format.is_video()).unwrap();
+        assert_eq!(*mask, 3);
+        catalog.save_search_metadata(video, 1, &SearchMetadata {
+            note: Some("已审核".into()),
+            tags: Some("海岸".into()),
+            rating: Some(4),
+            ..Default::default()
+        }).unwrap();
+        catalog.save_search_metadata(video, 2, &SearchMetadata {
+            width: Some(1920), height: Some(1080), duration_ms: Some(2900),
+            ..Default::default()
+        }).unwrap();
+        catalog.set_favorite(video.id, true).unwrap();
+        assert_eq!(catalog.search_metadata_candidates(folder, &scope, 0, 1, 3).unwrap().len(), 1);
+        let search = |query: &str| ImageFilter { query: query.into(), ..scope.clone() };
+        let matching = "旅行 海岸 已审核 in:folder,tag,note format:mp4 dimensions:1920x1080 size:>=2KB date:>=2000-01-01 duration:<3s rating:>=4 favorite:yes";
+        assert_eq!(catalog.count_images(folder, &search(matching)).unwrap(), 1);
+        let hits = catalog.search_hits(video.id, &search(matching)).unwrap();
+        assert!(hits.contains("旅行 · 文件夹名"));
+        assert!(hits.contains("海岸 · 标签"));
+        assert!(hits.contains("已审核 · 备注"));
+        assert!(hits.contains("rating:>=4"));
+        assert_eq!(catalog.count_images(folder, &search("rating:2,4 dimensions:1280x720,1920x1080")).unwrap(), 1);
+        assert_eq!(catalog.count_images(folder, &search("rating:2,5")).unwrap(), 0);
+        assert_eq!(catalog.count_images(folder, &search("rating:0")).unwrap(), 1);
+        assert_eq!(catalog.count_images(folder, &search("旅行 in:name")).unwrap(), 0);
+        assert_eq!(catalog.count_images(folder, &search("已审核 favorite:no")).unwrap(), 0);
+        assert_eq!(catalog.count_images(folder, &search("MP4 in:ext")).unwrap(), 1);
+
+        write_file(&clip, 4096);
+        index_folder(&mut catalog, &root);
+        assert_eq!(catalog.count_images(folder, &search(matching)).unwrap(), 0);
+        catalog.save_search_metadata(video, 3, &SearchMetadata { rating: Some(5), ..Default::default() }).unwrap();
+        assert_eq!(catalog.count_images(folder, &search("rating:5")).unwrap(), 0);
+        assert_eq!(catalog.search_metadata_candidates(folder, &scope, 0, 0, 3).unwrap().len(), 1);
     }
 
     #[test]

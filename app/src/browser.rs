@@ -86,6 +86,12 @@ impl SelectionMode {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum GridItem {
+    Folder(String),
+    Asset(i64),
+}
+
 pub(super) struct BrowserState {
     pub(super) rows: Rc<VecModel<GridRow>>,
     pub(super) folder_covers: Vec<FolderCovers>,
@@ -107,8 +113,9 @@ pub(super) struct BrowserState {
     details_request: Option<(u64, ImageMeta)>,
     details_active: bool,
     pub(super) marked: HashSet<i64>,
+    pub(super) marked_folders: HashSet<String>,
     pub(super) mark_request: u64,
-    pub(super) selection_anchor: Option<i64>,
+    pub(super) selection_anchor: Option<GridItem>,
     pub(super) sort: SortSpec,
     pub(super) filter: ImageFilter,
     pub(super) preview: PreviewState,
@@ -141,6 +148,7 @@ impl BrowserState {
             details_request: None,
             details_active: false,
             marked: HashSet::new(),
+            marked_folders: HashSet::new(),
             mark_request: 0,
             selection_anchor: None,
             sort: sort,
@@ -258,7 +266,7 @@ impl UiState {
     pub(super) fn rebuild_rows(&mut self) {
         let columns = self.browser.columns.max(1);
         let app = self.ui.global::<App>();
-        let folder_count = if self.browser.entries.is_empty() || app.get_show_descendants() {
+        let folder_count = if self.browser.entries.is_empty() || app.get_show_descendants() || app.get_search_active() {
             0
         } else {
             app.get_child_folders().row_count()
@@ -671,6 +679,7 @@ impl UiState {
         self.set_marked(HashSet::new());
         self.browser.selection_anchor = None;
         self.clear_selection();
+        self.ui.global::<App>().set_selected_child_folder("".into());
     }
 
     pub(super) fn clear_selection(&mut self) {
@@ -684,6 +693,10 @@ impl UiState {
     }
 
     pub(super) fn set_marked(&mut self, marked: HashSet<i64>) {
+        self.set_grid_marks(marked, HashSet::new());
+    }
+
+    pub(super) fn set_grid_marks(&mut self, marked: HashSet<i64>, folders: HashSet<String>) {
         self.browser.mark_request = self.browser.mark_request.wrapping_add(1);
         let changed: HashSet<_> = self
             .browser
@@ -700,10 +713,19 @@ impl UiState {
             }
         }
         let app = self.ui.global::<App>();
-        if !self.browser.marked.is_empty() {
-            app.set_selected_child_folder("".into());
+        if self.browser.marked_folders != folders {
+            for index in 0..self.browser.child_folder_model.row_count() {
+                if let Some(mut row) = self.browser.child_folder_model.row_data(index) {
+                    let marked = folders.contains(row.path.as_str());
+                    if marked != row.marked {
+                        row.marked = marked;
+                        self.browser.child_folder_model.set_row_data(index, row);
+                    }
+                }
+            }
+            self.browser.marked_folders = folders;
         }
-        app.set_marked_count(self.browser.marked.len() as i32);
+        app.set_marked_count((self.browser.marked.len() + self.browser.marked_folders.len()) as i32);
     }
 
     pub(super) fn select_all_browser(&mut self) {
@@ -712,6 +734,14 @@ impl UiState {
             || self.browser.pending_reload.is_some()
             || self.ui.global::<App>().get_scanning()
         {
+            return;
+        }
+        let app = self.ui.global::<App>();
+        if !app.get_search_active() && app.get_file_grid_prefix() == 0
+            && (self.focused_folder().is_some() || self.browser.entries.is_empty() || app.get_child_assets_collapsed())
+        {
+            let folders = self.browser.folder_covers.iter().map(|folder| folder.path.clone()).collect();
+            self.set_grid_marks(HashSet::new(), folders);
             return;
         }
         let Some(session) = self.core.current_session().filter(|session| session.id > 0) else {
@@ -739,82 +769,187 @@ impl UiState {
         }
     }
 
-    pub(super) fn select_browser_box(&mut self, indices: Vec<usize>, mode: SelectionMode) {
-        if self.page != 0
-            || self.browser.query_pending
-            || self.browser.pending_reload.is_some()
-            || self.pending_confirm.is_some()
-        {
-            return;
-        }
-        let mut marked = if mode == SelectionMode::Replace {
-            HashSet::new()
+    fn grid_folder_count(&self, folder_pane: bool) -> usize {
+        if folder_pane { self.browser.folder_covers.len() }
+        else { self.ui.global::<App>().get_file_grid_prefix().max(0) as usize }
+    }
+
+    fn grid_item(&self, index: usize, folder_pane: bool) -> Option<GridItem> {
+        let folders = self.grid_folder_count(folder_pane);
+        if index < folders {
+            self.browser.folder_covers.get(index).map(|folder| GridItem::Folder(folder.path.clone()))
+        } else if folder_pane {
+            None
         } else {
-            self.browser.marked.clone()
-        };
-        if mode != SelectionMode::Replace && marked.is_empty() {
-            marked.extend(self.browser.selected);
+            self.browser.entries.get(index - folders).map(|entry| GridItem::Asset(entry.meta.id))
         }
-        let mut first = None;
-        for index in indices {
-            if let Some(entry) = self.browser.entries.get(index) {
-                let id = entry.meta.id;
-                if mode != SelectionMode::Toggle || !marked.remove(&id) {
-                    marked.insert(id);
-                    first.get_or_insert(id);
+    }
+
+    fn grid_index(&self, item: &GridItem, folder_pane: bool) -> Option<usize> {
+        let folders = self.grid_folder_count(folder_pane);
+        match item {
+            GridItem::Folder(path) => self.browser.folder_covers.iter().take(folders).position(|folder| folder.path == *path),
+            GridItem::Asset(id) if !folder_pane => self.entry_index(*id).map(|index| index + folders),
+            _ => None,
+        }
+    }
+
+    pub(super) fn focused_folder(&self) -> Option<String> {
+        let path = self.ui.global::<App>().get_selected_child_folder();
+        (!path.is_empty()).then(|| path.to_string())
+    }
+
+    fn focused_item(&self) -> Option<GridItem> {
+        self.focused_folder().map(GridItem::Folder).or(self.browser.selected.map(GridItem::Asset))
+    }
+
+    fn focus_grid_item(&mut self, item: GridItem) {
+        match item {
+            GridItem::Folder(path) => {
+                self.clear_selection();
+                self.ui.global::<App>().set_selected_child_folder(path.into());
+            }
+            GridItem::Asset(id) => self.select(id),
+        }
+    }
+
+    fn grid_selection_available(&self) -> bool {
+        self.page == 0 && !self.browser.query_pending && self.browser.pending_reload.is_none()
+            && self.pending_confirm.is_none() && !self.ui.global::<App>().get_scanning()
+    }
+
+    fn is_marked(&self, item: &GridItem) -> bool {
+        match item {
+            GridItem::Folder(path) => self.browser.marked_folders.contains(path),
+            GridItem::Asset(id) => self.browser.marked.contains(id),
+        }
+    }
+
+    fn apply_grid_selection(&mut self, items: impl IntoIterator<Item = GridItem>, mode: SelectionMode, folder_pane: bool) {
+        let app = self.ui.global::<App>();
+        let mixed = app.get_file_grid_prefix() > 0;
+        let mut marked = if mode != SelectionMode::Replace && !folder_pane { self.browser.marked.clone() } else { HashSet::new() };
+        let mut folders = if mode != SelectionMode::Replace && (folder_pane || mixed) { self.browser.marked_folders.clone() } else { HashSet::new() };
+        if matches!(mode, SelectionMode::Toggle | SelectionMode::Add) && marked.is_empty() && folders.is_empty() {
+            match self.focused_item() {
+                Some(GridItem::Folder(path)) if folder_pane || mixed => { folders.insert(path); }
+                Some(GridItem::Asset(id)) if !folder_pane => { marked.insert(id); }
+                _ => {}
+            }
+        }
+        for item in items {
+            match item {
+                GridItem::Folder(path) => {
+                    if mode != SelectionMode::Toggle || !folders.remove(&path) { folders.insert(path); }
+                }
+                GridItem::Asset(id) => {
+                    if mode != SelectionMode::Toggle || !marked.remove(&id) { marked.insert(id); }
                 }
             }
         }
-        self.set_marked(marked);
-        if let Some(id) = first {
-            self.browser.selection_anchor = Some(id);
-            self.select(id);
+        self.set_grid_marks(marked, folders);
+    }
+
+    pub(super) fn select_browser_box(&mut self, indices: Vec<usize>, mode: SelectionMode, folder_pane: bool) {
+        if !self.grid_selection_available() { return; }
+        let items: Vec<_> = indices.into_iter().filter_map(|index| self.grid_item(index, folder_pane)).collect();
+        let first = items.first().cloned();
+        self.apply_grid_selection(items, mode, folder_pane);
+        if let Some(item) = first {
+            self.browser.selection_anchor = Some(item.clone());
+            self.focus_grid_item(item);
         } else if mode == SelectionMode::Replace {
-            self.browser.selection_anchor = None;
-            self.clear_selection();
+            self.clear_browser_selection();
         }
     }
 
     pub(super) fn select_browser_cell(&mut self, id: i64, mode: SelectionMode) {
-        if self.page != 0 || self.browser.query_pending || self.browser.pending_reload.is_some() {
-            return;
+        self.select_grid_item(GridItem::Asset(id), mode, false);
+    }
+
+    pub(super) fn click_folder_card(&mut self, path: &str, mode: SelectionMode) {
+        let app = self.ui.global::<App>();
+        if !self.grid_selection_available() { return; }
+        if mode == SelectionMode::Replace && app.get_show_descendants() {
+            self.select_child_folder(path);
+        } else {
+            let folder_pane = app.get_file_grid_prefix() == 0;
+            self.select_grid_item(GridItem::Folder(path.to_owned()), mode, folder_pane);
         }
-        let mut marked = self.browser.marked.clone();
+    }
+
+    fn select_grid_item(&mut self, item: GridItem, mode: SelectionMode, folder_pane: bool) {
+        if !self.grid_selection_available() { return; }
         match mode {
             SelectionMode::Toggle => {
-                if marked.is_empty() && self.browser.selected != Some(id) {
-                    marked.extend(self.browser.selected);
-                }
-                if !marked.insert(id) {
-                    marked.remove(&id);
-                }
-                self.browser.selection_anchor = Some(id);
+                let mode = if self.browser.marked.is_empty() && self.browser.marked_folders.is_empty()
+                    && self.focused_item().as_ref() == Some(&item) { SelectionMode::Replace } else { mode };
+                self.apply_grid_selection([item.clone()], mode, folder_pane);
+                self.browser.selection_anchor = Some(item.clone());
             }
             SelectionMode::Range => {
-                let anchor = self
-                    .browser
-                    .selection_anchor
-                    .or(self.browser.selected)
-                    .and_then(|anchor| self.entry_index(anchor));
-                if let (Some(anchor), Some(current)) = (anchor, self.entry_index(id)) {
-                    marked.extend(
-                        self.browser.entries[anchor.min(current)..=anchor.max(current)]
-                            .iter()
-                            .map(|entry| entry.meta.id),
-                    );
-                } else {
-                    marked.insert(id);
-                    self.browser.selection_anchor = Some(id);
+                let anchor = self.browser.selection_anchor.clone().or_else(|| self.focused_item());
+                let current = self.grid_index(&item, folder_pane);
+                let first = anchor.and_then(|anchor| self.grid_index(&anchor, folder_pane));
+                if let Some(current) = current {
+                    let first = first.unwrap_or(current);
+                    self.browser.selection_anchor = self.grid_item(first, folder_pane);
+                    // Shift navigation can shrink the range back towards its anchor.
+                    let items: Vec<_> = (first.min(current)..=first.max(current))
+                        .filter_map(|index| self.grid_item(index, folder_pane)).collect();
+                    self.apply_grid_selection(items, SelectionMode::Replace, folder_pane);
                 }
             }
-            SelectionMode::Context if marked.contains(&id) => {}
+            SelectionMode::Context if self.is_marked(&item) => {}
             _ => {
-                marked.clear();
-                self.browser.selection_anchor = Some(id);
+                self.set_marked(HashSet::new());
+                self.browser.selection_anchor = Some(item.clone());
             }
         }
-        self.set_marked(marked);
-        self.select(id);
+        self.focus_grid_item(item);
+    }
+
+    pub(super) fn step_browser_grid(&mut self, delta: i32, range: bool) {
+        if !self.grid_selection_available() { return; }
+        let app = self.ui.global::<App>();
+        let mixed = app.get_file_grid_prefix() > 0;
+        let folders_visible = !app.get_search_active() && !self.browser.folder_covers.is_empty();
+        let files_visible = !self.browser.entries.is_empty()
+            && (!app.get_show_descendants() || !app.get_child_assets_collapsed());
+        let current = self.focused_item();
+        let mut folder_pane = !mixed && folders_visible
+            && (matches!(current, Some(GridItem::Folder(_))) || !files_visible);
+        let folder_count = self.browser.folder_covers.len();
+        let asset_count = self.browser.entries.len();
+        let mixed_grid_count = asset_count + self.grid_folder_count(false);
+        let Some(last) = (if folder_pane { folder_count } else { mixed_grid_count }).checked_sub(1) else { return; };
+        let columns = self.browser.columns;
+        let direction = delta as isize;
+        let index = current.as_ref().and_then(|item| self.grid_index(item, folder_pane));
+        let mut target = index.map_or(0, |index| index.saturating_add_signed(direction).min(last));
+        if !range && !mixed && folders_visible && files_visible && direction.unsigned_abs() >= columns
+            && let Some(index) = index {
+            if folder_pane && direction > 0 && index + columns > last {
+                folder_pane = false;
+                target = (index % columns).min(asset_count - 1);
+            } else if !folder_pane && direction < 0 && index < columns {
+                folder_pane = true;
+                let last_row = (folder_count - 1) / columns * columns;
+                target = (last_row + index).min(folder_count - 1);
+            }
+        }
+        if let Some(item) = self.grid_item(target, folder_pane) && current.as_ref() != Some(&item) {
+            self.select_grid_item(item, if range { SelectionMode::Range } else { SelectionMode::Replace }, folder_pane);
+            let app = self.ui.global::<App>();
+            if folder_pane {
+                app.set_reveal_grid_index(-1);
+                app.set_reveal_folder_index(target as i32);
+            } else {
+                app.set_reveal_folder_index(-1);
+                app.set_reveal_grid_index(target as i32);
+            }
+        }
+        if !folder_pane && target + columns >= mixed_grid_count { self.load_more(); }
     }
 
     pub(super) fn set_preview_window(&self, id: i64, path: PathBuf) {
@@ -1113,6 +1248,7 @@ impl UiState {
             return;
         }
         self.query_view();
+        self.ui.global::<App>().set_selected_child_folder(display.into());
     }
 
     pub(super) fn refresh(&mut self) {
@@ -1160,7 +1296,7 @@ impl UiState {
         self.browser.pending_reload = None;
         let generation = self.core.next_generation();
         let temporary = session.temporary_catalog.is_some();
-        let descendants = !temporary && app.get_show_descendants();
+        let descendants = !temporary && (app.get_show_descendants() || app.get_search_active());
         let mut filter = self.browser.filter.clone();
         filter
             .excluded_paths
@@ -1184,6 +1320,7 @@ impl UiState {
         }
         self.generation = generation;
         self.browser.query_pending = true;
+        app.set_search_loading(app.get_search_active());
         self.browser.loading_more = false;
         self.browser.requested.clear();
         app.set_loading_more(false);
@@ -1202,6 +1339,7 @@ impl UiState {
         self.browser.rows.set_vec(Vec::new());
         if let Some(app) = self.app() {
             app.set_grid_rows(ModelRc::new(self.browser.rows.clone()));
+            app.set_search_loading(false);
             app.set_file_grid_prefix(0);
             app.set_loaded_images(0);
             app.set_total_images(0);
@@ -1372,6 +1510,10 @@ impl UiState {
             return;
         }
         self.browser.filter.query = text;
+        self.browser.filter.search_all_text_fields = true;
+        if self.ui.global::<App>().get_search_active() {
+            self.ui.global::<App>().set_child_assets_collapsed(false);
+        }
         self.clear_browser_selection();
         self.browser.pending_reload = Some(Instant::now() + Duration::from_millis(320));
     }

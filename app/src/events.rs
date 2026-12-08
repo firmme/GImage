@@ -68,6 +68,7 @@ pub struct DirectoryStats {
 #[derive(Debug)]
 pub enum AppEvent {
     LibraryTreeReady { serial: u64, rows: Vec<crate::LibraryRow>, paths: Vec<PathBuf>, libraries: Vec<crate::LibraryRow> },
+    LibraryValidated { smb: bool, result: Result<PathBuf, String> },
     FolderMetadataReady { revision: u64, folders: Vec<ChildFolderInfo> },
     TreeBranchesReady { serial: u64, branches: Vec<PathBuf> },
     FileOperationFinished {

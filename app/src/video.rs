@@ -2,6 +2,8 @@
 pub struct VideoMetadata {
     pub encoding: String,
     pub summary: String,
+    pub dimensions: Option<(u32, u32)>,
+    pub duration_ms: Option<i64>,
 }
 
 #[cfg(windows)]
@@ -150,14 +152,15 @@ mod win {
                 .map(|packed| ((packed >> 32) as u32, packed as u32))
                 .filter(|(a, b)| *a > 0 && *b > 0)
         };
-        let duration = unsafe {
+        let duration_ms = unsafe {
             source.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
         }
         .ok()
         .map(seconds)
         .filter(|seconds| *seconds > 0.0)
-        .map(|seconds| {
-            let millis = (f64::from(seconds) * 1000.0).round() as u64;
+        .map(|seconds| (f64::from(seconds) * 1000.0).round() as i64);
+        let dimensions = pair(&MF_MT_FRAME_SIZE);
+        let duration = duration_ms.map(|millis| {
             format!(
                 "{:02}:{:02}:{:02}.{:03}",
                 millis / 3_600_000,
@@ -176,7 +179,7 @@ mod win {
             ("时长", duration),
             (
                 "分辨率",
-                pair(&MF_MT_FRAME_SIZE).map(|(width, height)| format!("{width} × {height}")),
+                dimensions.map(|(width, height)| format!("{width} × {height}")),
             ),
             (
                 "帧率",
@@ -217,7 +220,7 @@ mod win {
             .filter_map(|(label, value)| value.map(|value| format!("{label}  {value}")))
             .collect::<Vec<_>>()
             .join("\n");
-        Some(super::VideoMetadata { encoding, summary })
+        Some(super::VideoMetadata { encoding, summary, dimensions, duration_ms })
     }
 
     #[implement(IMFPMediaPlayerCallback)]
@@ -592,6 +595,8 @@ mod tests {
         std::fs::write(&path, include_bytes!("../tests/fixtures/probe-av.mp4")).unwrap();
         let details = super::metadata(&path).expect("Media Foundation must read the test MP4");
         assert_eq!(details.encoding, "H.264 / AVC");
+        assert_eq!(details.dimensions, Some((64, 32)));
+        assert!(details.duration_ms.is_some_and(|duration| duration > 0));
         for text in ["MP4", "64 × 32", "25.00 fps", "AAC", "44100 Hz"] {
             assert!(details.summary.contains(text), "missing {text}: {}", details.summary);
         }

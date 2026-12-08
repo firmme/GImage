@@ -178,8 +178,8 @@ fn exif_text(data: &exif::Exif) -> String {
 
 pub fn display_path(path: &Path) -> String {
     let text = path.to_string_lossy();
-    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{share}")
+    if let Some(share) = text.get(8..).filter(|_| text[..8].eq_ignore_ascii_case(r"\\?\UNC\")) {
+        format!(r"\\{share}").trim_end_matches('\\').to_owned()
     } else if let Some(drive) = text.strip_prefix(r"\\?\").filter(|path| path.as_bytes().get(1) == Some(&b':')) {
         drive.to_owned()
     } else {
@@ -187,9 +187,128 @@ pub fn display_path(path: &Path) -> String {
     }
 }
 
+#[cfg(windows)]
+pub fn smb_path(address: &str) -> Option<PathBuf> {
+    let address = address.trim();
+    let windows_path = address.replace('/', "\\");
+    let unc = if address.get(..6).is_some_and(|prefix| prefix.eq_ignore_ascii_case("smb://")) {
+        format!(r"\\{}", &windows_path[6..])
+    } else if windows_path.starts_with(r"\\") {
+        display_path(Path::new(&windows_path))
+    } else {
+        return None;
+    };
+    let parts: Vec<_> = unc.split('\\').filter(|part| !part.is_empty()).collect();
+    if parts.len() < 2 || parts.iter().any(|part| {
+        matches!(*part, "." | "..") || part.contains(['?', '*', ':', '@', '"', '<', '>', '|'])
+    }) {
+        return None;
+    }
+    Some(PathBuf::from(format!(r"\\{}", parts.join("\\"))))
+}
+
+pub fn library_icon(path: &Path) -> &'static str {
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use std::path::{Component, Prefix};
+        use windows_sys::Win32::{
+            Storage::FileSystem::{BusTypeUsb, GetDriveTypeW},
+            System::{
+                IO::DeviceIoControl,
+                Ioctl::{IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+                    STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY, StorageDeviceProperty},
+            },
+        };
+        let Some(Component::Prefix(prefix)) = path.components().next() else { return "library"; };
+        let letter = match prefix.kind() {
+            Prefix::UNC(..) | Prefix::VerbatimUNC(..) => return "network-drive",
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter,
+            _ => return "library",
+        };
+        let drive = char::from(letter);
+        let root = crate::transfer::wide_path(Path::new(&format!("{drive}:\\")));
+        match unsafe { GetDriveTypeW(root.as_ptr()) } {
+            4 => return "network-drive",
+            2 => return "usb-drive",
+            3 => {}
+            _ => return "library",
+        }
+        let volume = format!(r"\\.\{drive}:");
+        let Ok(handle) = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .open(volume)
+        else { return "library"; };
+        let query = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceProperty, QueryType: PropertyStandardQuery, AdditionalParameters: [0],
+        };
+        let mut descriptor = [0u32; 256];
+        let mut bytes = 0;
+        let result = unsafe {
+            DeviceIoControl(handle.as_raw_handle(), IOCTL_STORAGE_QUERY_PROPERTY, (&raw const query).cast(),
+                std::mem::size_of_val(&query) as u32, descriptor.as_mut_ptr().cast(),
+                std::mem::size_of_val(&descriptor) as u32, &mut bytes, std::ptr::null_mut())
+        };
+        if result != 0 && bytes as usize >= std::mem::offset_of!(STORAGE_DEVICE_DESCRIPTOR, RawPropertiesLength) {
+            let descriptor = unsafe { &*descriptor.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>() };
+            if descriptor.BusType == BusTypeUsb {
+                return if descriptor.RemovableMedia { "usb-drive" } else { "external-drive" };
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    match crate::macos::library_volume(path) {
+        1 => return "network-drive",
+        2 => return "usb-drive",
+        3 => return "external-drive",
+        _ => {}
+    }
+    let _ = path;
+    "library"
+}
+
+pub fn is_remote_directory(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+        match path.components().next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
+                Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                    let root = format!("{}:\\", char::from(letter));
+                    let root = crate::transfer::wide_path(Path::new(&root));
+                    unsafe { GetDriveTypeW(root.as_ptr()) == 4 }
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    #[cfg(target_os = "macos")]
+    { crate::macos::library_volume(path) == 1 }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    { let _ = path; false }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn smb_share_has_a_friendly_name_and_preserves_its_address() {
+        let unc = r"\\server\固态盘";
+        let extended = Path::new(r"\\?\UNC\server\固态盘\");
+        assert_eq!(display_path(extended), unc);
+        assert_eq!(crate::actions::folder_display_name(extended), "固态盘");
+        assert_eq!(library_icon(extended), "network-drive");
+        for input in [unc, r"\\\server\固态盘", "smb://server/固态盘", r"\\?\unc\server\固态盘\"] {
+            assert_eq!(smb_path(input).as_deref(), Some(Path::new(unc)));
+        }
+        assert!(smb_path("smb://server").is_none());
+        assert!(smb_path("smb://server/资源/../其他共享").is_none());
+    }
 
     #[test]
     fn exif_turns_camera_values_into_readable_units() {

@@ -322,6 +322,35 @@ mod windows {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn reads_a_real_windows_rating_as_stars() {
+            use ::windows::Win32::{
+                Foundation::PROPERTYKEY,
+                System::Com::StructuredStorage::PROPVARIANT,
+                UI::Shell::PropertiesSystem::{GPS_READWRITE, IPropertyStore, PSGetPropertyKeyFromName, SHGetPropertyStoreFromParsingName},
+            };
+            use ::windows::core::{PCWSTR, w};
+            use gimage_core::{EngineOptions, ExportFormat, ImageEngine, RgbaImage};
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("rated.jpg");
+            gimage_engine::RustImageEngine::new(EngineOptions::default())
+                .encode(&RgbaImage::new(8, 8, [80, 80, 80, 255].repeat(64)), ExportFormat::Jpeg, 90, &path)
+                .unwrap();
+            let _apartment = UiApartment::new().unwrap();
+            let wide = crate::transfer::wide_path(&path);
+            let store: IPropertyStore = unsafe { SHGetPropertyStoreFromParsingName(PCWSTR(wide.as_ptr()), None, GPS_READWRITE) }.unwrap();
+            let mut key = PROPERTYKEY::default();
+            unsafe {
+                PSGetPropertyKeyFromName(w!("System.Rating"), &mut key).unwrap();
+                store.SetValue(&key, &PROPVARIANT::from(75u32)).unwrap();
+                store.Commit().unwrap();
+            }
+            drop(store);
+            let mut metadata = gimage_catalog::SearchMetadata::default();
+            search_properties(&path, &mut metadata);
+            assert_eq!(metadata.rating, Some(4));
+        }
         use windows_sys::Win32::System::Registry::{RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW};
 
         const VERBS: [&str; 5] = ["01Browse", "02Convert", "03Rename", "Tools", "ToolsMenu"];
@@ -465,15 +494,50 @@ mod windows {
     }
 
     pub fn image_description(path: &Path) -> Vec<crate::ImageDescription> {
+        use ::windows::core::w;
+        image_properties(path, &[
+            ("标题", w!("System.Title")),
+            ("主题", w!("System.Subject")),
+            ("标记", w!("System.Keywords")),
+            ("分级", w!("System.Rating")),
+            ("备注", w!("System.Comment")),
+            ("作者", w!("System.Author")),
+            ("版权", w!("System.Copyright")),
+        ], false)
+    }
+
+    pub fn search_properties(path: &Path, metadata: &mut gimage_catalog::SearchMetadata) {
+        use ::windows::core::w;
+        for value in image_properties(path, &[
+            ("tags", w!("System.Keywords")),
+            ("stars", w!("System.SimpleRating")),
+            ("rating", w!("System.Rating")),
+            ("note", w!("System.Comment")),
+        ], true) {
+            match value.label.as_str() {
+                "tags" => metadata.tags = Some(value.value.into()),
+                "note" => metadata.note = Some(value.value.into()),
+                "stars" => metadata.rating = value.value.parse::<i64>().ok().filter(|rating| (1..=5).contains(rating)),
+                "rating" if metadata.rating.is_none() => {
+                    metadata.rating = value.value.parse::<i64>().ok().map(|value| match value {
+                        0 => 0, 1..=12 => 1, 13..=37 => 2, 38..=62 => 3, 63..=87 => 4, _ => 5,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn image_properties(path: &Path, fields: &[(&str, ::windows::core::PCWSTR)], numeric_rating: bool) -> Vec<crate::ImageDescription> {
         use ::windows::Win32::{
             Foundation::PROPERTYKEY,
-            System::Com::{CoTaskMemFree, StructuredStorage::PropVariantClear},
+            System::Com::{CoTaskMemFree, StructuredStorage::{PropVariantClear, PropVariantToUInt32}},
             UI::Shell::PropertiesSystem::{
                 GPS_DEFAULT, IPropertyStore, PDFF_DEFAULT, PSFormatForDisplayAlloc,
                 PSGetPropertyKeyFromName, SHGetPropertyStoreFromParsingName,
             },
         };
-        use ::windows::core::{PCWSTR, w};
+        use ::windows::core::PCWSTR;
 
         let Ok(_apartment) = UiApartment::new() else { return Vec::new() };
         let path = crate::transfer::wide_path(path);
@@ -483,19 +547,15 @@ mod windows {
             Ok(store) => store,
             Err(_) => return Vec::new(),
         };
-        let fields = [
-            ("标题", w!("System.Title")),
-            ("主题", w!("System.Subject")),
-            ("标记", w!("System.Keywords")),
-            ("分级", w!("System.Rating")),
-            ("备注", w!("System.Comment")),
-            ("作者", w!("System.Author")),
-            ("版权", w!("System.Copyright")),
-        ];
-        fields.into_iter().filter_map(|(label, name)| unsafe {
+        fields.iter().copied().filter_map(|(label, name)| unsafe {
             let mut key = PROPERTYKEY::default();
             PSGetPropertyKeyFromName(name, &mut key).ok()?;
             let mut value = store.GetValue(&key).ok()?;
+            if numeric_rating && matches!(label, "rating" | "stars") {
+                let rating = PropVariantToUInt32(&value);
+                let _ = PropVariantClear(&mut value);
+                return Some(crate::ImageDescription { label: label.into(), value: rating.ok()?.to_string().into() });
+            }
             let formatted = PSFormatForDisplayAlloc(&key, &value, PDFF_DEFAULT);
             let _ = PropVariantClear(&mut value);
             let formatted = formatted.ok()?;

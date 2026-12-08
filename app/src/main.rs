@@ -11,6 +11,7 @@ mod native;
 #[cfg(target_os = "macos")]
 mod macos;
 mod preview_buffer;
+mod search_index;
 mod task_journal;
 mod thumbnails;
 mod updater;

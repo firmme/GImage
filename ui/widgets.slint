@@ -290,59 +290,14 @@ export component Segmented inherits Rectangle {
 // ---------------------------------------------------------------------------
 // Inputs
 // ---------------------------------------------------------------------------
-export component SearchBox inherits Rectangle {
-    in-out property <string> text <=> input.text;
-    in property <string> placeholder: "搜索文件名";
-    callback edited(string);
-
-    height: 32px;
-    border-radius: 7px;
-    background: Theme.surface;
-    border-width: 1px;
-    border-color: input.has-focus ? Theme.accent : Theme.border;
-
-    Icon {
-        x: 10px;
-        y: (parent.height - self.height) / 2;
-        name: "search";
-        size: 15px;
-    }
-
-    ContextMenuArea {
-        Menu {
-            MenuItem { title: "剪切"; activated => { input.cut(); } }
-            MenuItem { title: "复制"; activated => { input.copy(); } }
-            MenuItem { title: "粘贴"; activated => { input.paste(); } }
-            MenuSeparator {}
-            MenuItem { title: "全选"; activated => { input.select-all(); } }
-        }
-        input := TextInput {
-            x: 28px;
-            width: parent.width - 36px;
-            height: parent.height;
-            font-size: 13px;
-            color: Theme.text;
-            selection-background-color: Theme.accent;
-            selection-foreground-color: Theme.on-accent;
-            vertical-alignment: center;
-            single-line: true;
-            edited => { root.edited(self.text); }
-        }
-    }
-    if input.text == "" && !input.has-focus: Text {
-        x: 28px;
-        width: parent.width - 36px;
-        height: parent.height;
-        text: root.placeholder;
-        color: Theme.text-dim;
-        font-size: 13px;
-        vertical-alignment: center;
-    }
-}
-
 export component TextField inherits Rectangle {
     in-out property <string> text <=> input.text;
+    out property <bool> editing: input.has-focus;
     in property <string> placeholder: "";
+    in property <string> field-label: "";
+    callback accepted();
+    callback edited();
+    forward-focus: input;
     height: 32px;
     border-radius: 6px;
     background: Theme.bg;
@@ -367,6 +322,9 @@ export component TextField inherits Rectangle {
             selection-foreground-color: Theme.on-accent;
             vertical-alignment: center;
             single-line: true;
+            accessible-label: root.field-label;
+            accepted => { root.accepted(); }
+            edited => { root.edited(); }
         }
     }
     if text == "" && !input.has-focus: Text {
@@ -577,8 +535,9 @@ export component Divider inherits Rectangle {
 }
 
 export component FullName inherits Text {
+    in property <string> full-path: "";
     overflow: elide;
-    if root.preferred-width > root.width: Tooltip { text: @markdown("\{root.text}"); }
+    if root.full-path != "" || root.preferred-width > root.width: Tooltip { text: @markdown("\{root.full-path == "" ? root.text : root.full-path}"); }
 }
 
 export component MetaRow inherits Rectangle {
@@ -686,6 +645,8 @@ export component FolderDragArea inherits TouchArea {
     in property <string> directory;
     in property <bool> inbox: false;
     out property <bool> drag-started: false;
+    out property <int> click-mode: 0;
+    in property <bool> browser-card: false;
     property <length> press-x;
     property <length> press-y;
     callback context-requested(length, length);
@@ -696,16 +657,18 @@ export component FolderDragArea inherits TouchArea {
                 self.press-x = self.mouse-x;
                 self.press-y = self.mouse-y;
                 self.drag-started = false;
+                self.click-mode = root.browser-card ? (event.modifiers.shift ? 2 : event.modifiers.control ? 1 : 0) : 0;
             } else if (event.button == PointerEventButton.right) {
                 root.context-requested(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
             }
         }
     }
     moved => {
-        if (self.pressed && !self.drag-started &&
+        if (self.pressed && self.click-mode == 0 && !self.drag-started &&
             (abs(self.mouse-x - self.press-x) > 6px || abs(self.mouse-y - self.press-y) > 6px)) {
             self.drag-started = true;
-            App.drag-folder(root.directory, root.inbox);
+            if (root.browser-card) { App.drag-folder-selection(root.directory); }
+            else { App.drag-folder(root.directory, root.inbox); }
         }
     }
 }

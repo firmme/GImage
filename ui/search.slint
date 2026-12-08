@@ -1,0 +1,263 @@
+import { ComboBox, ScrollView } from "std-widgets.slint";
+import { App } from "state.slint";
+import { Theme } from "theme.slint";
+import { Icon } from "icons.slint";
+import { AppButton, IconButton, TextField } from "widgets.slint";
+
+component SearchChoice inherits AppButton {
+    in property <bool> chosen: false;
+    compact: true;
+    primary: chosen;
+    ghost: !chosen;
+    accessible-checkable: true;
+    accessible-checked: chosen;
+}
+
+export component SearchBox inherits Rectangle {
+    height: 32px;
+    border-radius: 7px;
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: input.has-focus || App.search-open ? Theme.accent : Theme.border;
+    forward-focus: input;
+
+    function open-filters() {
+        App.toolbox-open = false;
+        App.card-size-open = false;
+        App.search-x = root.absolute-position.x;
+        App.search-open = true;
+    }
+
+    function close-filters() {
+        App.search-changed(input.text, true);
+        App.search-open = false;
+    }
+
+    Icon { x: 8px; y: 8px; name: "search"; size: 15px; }
+    pills := ScrollView {
+        x: 28px;
+        width: min(146px, tokens.preferred-width);
+        height: root.height;
+        content-width: tokens.preferred-width;
+        content-height: self.height;
+        horizontal-scrollbar-policy: always-off;
+        vertical-scrollbar-policy: always-off;
+        visible: App.search-tokens.length > 0;
+        tokens := HorizontalLayout {
+            height: parent.height;
+            width: self.preferred-width;
+            spacing: 3px;
+            padding-right: 4px;
+            for token[index] in App.search-tokens: Rectangle {
+                min-width: min(140px, value.preferred-width + 20px);
+                max-width: self.min-width;
+                background: Theme.accent-soft;
+                border-radius: 4px;
+                y: 5px;
+                height: 22px;
+                accessible-role: button;
+                accessible-label: "移除 " + token.syntax;
+                accessible-action-default => { App.search-remove(index); }
+                value := Text {
+                    x: 5px; width: parent.width - 19px; height: parent.height;
+                    text: token.syntax; color: Theme.accent; font-size: 11px; overflow: elide;
+                    vertical-alignment: center;
+                }
+                Icon { name: "close"; size: 9px; x: parent.width - 13px; y: 7px; tint: Theme.accent; }
+                TouchArea { mouse-cursor: pointer; clicked => { App.search-remove(index); } }
+                Tooltip { text: @markdown("\{token.syntax}"); }
+            }
+        }
+    }
+
+    FocusScope {
+        x: 28px + pills.width;
+        width: root.width - self.x - 30px;
+        height: root.height;
+        forward-focus: input;
+        key-pressed(event) => {
+            if (event.text == Key.Escape && App.search-open) { root.close-filters(); return accept; }
+            return reject;
+        }
+        ContextMenuArea {
+            Menu {
+                MenuItem { title: "剪切"; activated => { input.cut(); } }
+                MenuItem { title: "复制"; activated => { input.copy(); } }
+                MenuItem { title: "粘贴"; activated => { input.paste(); } }
+                MenuSeparator {}
+                MenuItem { title: "全选"; activated => { input.select-all(); } }
+            }
+            input := TextInput {
+                text <=> App.search-text;
+                width: parent.width;
+                height: parent.height;
+                font-size: 13px;
+                color: App.search-draft-condition ? Theme.accent : Theme.text;
+                selection-background-color: Theme.accent;
+                selection-foreground-color: Theme.on-accent;
+                vertical-alignment: center;
+                single-line: true;
+                accessible-label: "搜索素材";
+                changed has-focus => { if (!self.has-focus) { App.search-changed(self.text, true); } }
+                edited => { App.search-changed(self.text, false); }
+                accepted => { App.search-changed(self.text, true); }
+            }
+        }
+        if input.text == "" && !input.has-focus: Text {
+            text: App.search-tokens.length == 0 ? "搜索素材" : "搜索";
+            color: Theme.text-dim;
+            font-size: 13px;
+            vertical-alignment: center;
+        }
+    }
+    IconButton {
+        x: parent.width - 28px; y: 4px;
+        side: 24px;
+        icon: "filter"; active: App.search-open;
+        tip: App.search-open ? "关闭搜索筛选" : "显示搜索筛选";
+        clicked => {
+            if (App.search-open) { root.close-filters(); }
+            else { root.open-filters(); }
+        }
+    }
+}
+
+component SearchFilterControl inherits VerticalLayout {
+    in property <string> label;
+    in property <string> key;
+    in property <string> example;
+    in property <string> value;
+    in property <[string]> presets;
+    in property <[string]> preset-labels: root.presets;
+    in property <bool> multi: false;
+    property <bool> dirty: false;
+    spacing: 4px;
+    changed value => { field.text = self.value; root.dirty = false; }
+    function commit() {
+        if (root.dirty) {
+            root.dirty = false;
+            App.search-condition(root.key, field.text);
+        }
+    }
+    Text { text: root.label; color: Theme.text-muted; font-size: 11px; }
+    HorizontalLayout {
+        spacing: 4px;
+        field := TextField {
+            horizontal-stretch: 1;
+            text: root.value;
+            placeholder: root.example;
+            field-label: root.label + "筛选值";
+            edited => { root.dirty = true; }
+            accepted => { root.commit(); }
+            changed editing => { if (!self.editing) { root.commit(); } }
+        }
+        if !root.multi && root.presets.length > 0: ComboBox {
+            width: 84px;
+            model: root.presets;
+            current-index: 0;
+            current-value: "预设";
+            selected(value) => { if (value != "预设") { App.search-condition(root.key, value); } }
+        }
+        if root.multi: Rectangle {
+            width: 78px;
+            AppButton {
+                text: "多选"; icon: "chevron-down"; compact: true;
+                tip: "选择" + root.label;
+                accessible-label: "选择" + root.label;
+                active: list.is-open;
+                clicked => { if (list.is-open) { list.close(); } else { root.commit(); list.show(); } }
+            }
+            list := PopupWindow {
+                width: 116px;
+                height: root.presets.length * 30px + 10px;
+                x: parent.width - self.width;
+                y: min(parent.height + 2px, App.window-height - parent.absolute-position.y - self.height - 5px);
+                close-policy: close-on-click-outside;
+                forward-focus: keys;
+                keys := FocusScope {
+                    width: parent.width;
+                    height: parent.height;
+                    key-pressed(event) => {
+                        if (event.text == Key.Escape) { list.close(); return accept; }
+                        return reject;
+                    }
+                    Rectangle {
+                        width: parent.width;
+                        height: parent.height;
+                        background: Theme.elevated;
+                        border-radius: Theme.radius-sm;
+                        border-width: 1px;
+                        border-color: Theme.border-strong;
+                        VerticalLayout {
+                            padding: 5px;
+                            for preset[index] in root.presets: SearchChoice {
+                                text: root.preset-labels[index];
+                                chosen: App.search-preset-active(root.key, preset, root.value);
+                                clicked => { App.search-toggle-preset(root.key, preset); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component SearchFilterPanel inherits Rectangle {
+    width: min(570px, App.window-width - 16px);
+    height: panel.preferred-height;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.border-strong;
+    background: Theme.elevated;
+    drop-shadow-color: #00000055;
+    drop-shadow-blur: 8px;
+    drop-shadow-offset-y: 3px;
+    TouchArea {}
+    panel := VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 6px;
+            Text { text: "关键词匹配范围"; font-size: 12px; color: Theme.text; font-weight: 600; vertical-alignment: center; }
+            Rectangle { horizontal-stretch: 1; }
+            AppButton { text: "清除条件"; ghost: true; compact: true; enabled: App.search-tokens.length > 0 || App.search-draft-condition; clicked => { App.search-remove(-1); } }
+            IconButton {
+                side: 24px; icon: "close"; tip: "关闭筛选面板";
+                clicked => { App.search-changed(App.search-text, true); App.search-open = false; }
+            }
+        }
+        HorizontalLayout {
+            spacing: 5px;
+            alignment: start;
+            for label[index] in ["文件名", "文件夹名", "路径", "扩展名", "标签", "备注"]: SearchChoice {
+                text: label; chosen: App.search-fields[index];
+                clicked => { App.search-field(index); }
+            }
+        }
+        Rectangle { height: 1px; background: Theme.border; }
+        GridLayout {
+            spacing: 8px;
+            Row {
+                SearchFilterControl { label: "格式"; key: "format"; example: "png,jpeg"; value: App.search-values[0]; multi: true; presets: ["png", "jpeg", "webp", "gif", "mp4", "mov"]; }
+                SearchFilterControl { label: "尺寸"; key: "dimensions"; example: "1920x1080"; value: App.search-values[1]; multi: true; presets: ["1280x720", "1920x1080", "3840x2160"]; }
+            }
+            Row {
+                SearchFilterControl { label: "大小"; key: "size"; example: ">=10MB"; value: App.search-values[2]; presets: ["预设", "<1MB", ">=10MB", ">=100MB"]; }
+                SearchFilterControl { label: "修改日期"; key: "date"; example: ">=YYYY-MM-DD"; value: App.search-values[3]; presets: ["预设", "今天", "最近 7 天", "最近 30 天"]; }
+            }
+            Row {
+                SearchFilterControl { label: "视频时长"; key: "duration"; example: "<30s"; value: App.search-values[4]; presets: ["预设", "<30s", ">=1m", ">=10m"]; }
+                SearchFilterControl { label: "星级"; key: "rating"; example: "3,5 或 >=3"; value: App.search-values[5]; multi: true; presets: ["0", "1", "2", "3", "4", "5"]; preset-labels: ["未评级", "1 星", "2 星", "3 星", "4 星", "5 星"]; }
+            }
+            Row {
+                SearchFilterControl { label: "收藏"; key: "favorite"; example: "yes / no"; value: App.search-values[6]; presets: ["预设", "yes", "no"]; }
+                Text {
+                    text: "在搜索框输入 size:>=10MB 等条件，按空格或回车确认。";
+                    wrap: word-wrap; color: Theme.text-muted; font-size: 11px; vertical-alignment: center;
+                }
+            }
+        }
+        if App.search-error != "": Text { text: App.search-error; color: Theme.danger; font-size: 12px; }
+    }
+}

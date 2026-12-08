@@ -143,6 +143,7 @@ fn row(
     LibraryRow {
         name: actions::folder_display_name(path).into(),
         path: display_path(path).into(),
+        icon: if depth == 0 { crate::util::library_icon(path) } else { "folder" }.into(),
         depth,
         expanded,
         has_children,
@@ -320,10 +321,31 @@ impl UiState {
         let Some(path) = rfd::FileDialog::new().set_title("添加资源库").pick_folder() else {
             return;
         };
-        let path = match path.canonicalize() {
-            Ok(path) if path.is_dir() => path,
-            _ => {
-                self.toast("无法访问所选目录。".into(), true);
+        self.validate_library(path, false);
+    }
+
+    fn validate_library(&mut self, path: PathBuf, smb: bool) {
+        let core = Arc::clone(&self.core);
+        if let Err(error) = std::thread::Builder::new().name("gimage-library-access".into()).spawn(move || {
+            let address = display_path(&path);
+            let result = match path.canonicalize() {
+                Ok(path) if path.is_dir() => Ok(path),
+                _ => Err(format!("无法访问目录：{address}")),
+            };
+            core.emit(AppEvent::LibraryValidated { smb, result });
+        }) {
+            self.finish_library_validation(smb, Err(error.to_string()));
+        }
+    }
+
+    pub(super) fn finish_library_validation(&mut self, smb: bool, result: Result<PathBuf, String>) {
+        let app = self.ui.global::<App>();
+        if smb { app.set_smb_pending(false); }
+        let path = match result {
+            Ok(path) => path,
+            Err(message) => {
+                if smb { app.set_smb_error(message.into()); }
+                else { self.toast(message, true); }
                 return;
             }
         };
@@ -335,6 +357,7 @@ impl UiState {
             }
         }
         self.library.expanded.insert(path.clone());
+        if smb { self.ui.global::<App>().set_smb_open(false); }
         self.rebuild_library();
         if self.page == 0 {
             self.open_folder_at(path, true);
@@ -915,7 +938,8 @@ impl UiState {
             return Vec::new();
         }
         let ids: Vec<_> =
-            if !self.browser.marked.is_empty() && id.is_none_or(|id| self.browser.marked.contains(&id)) {
+            if (!self.browser.marked.is_empty() || !self.browser.marked_folders.is_empty())
+                && id.is_none_or(|id| self.browser.marked.contains(&id)) {
                 self.browser.marked.iter().copied().collect()
             } else {
                 id.or(self.browser.selected).into_iter().collect()
@@ -924,10 +948,18 @@ impl UiState {
             let Some(session) = self.core.current_session() else { return Vec::new(); };
             let mut filter = session.filter.clone();
             filter.include_missing = false;
-            return self.core.catalog_for(&session).selected_paths(session.id, &filter, &ids).unwrap_or_else(|error| {
+            let mut paths = self.core.catalog_for(&session).selected_paths(session.id, &filter, &ids).unwrap_or_else(|error| {
                 tracing::warn!(%error, "could not resolve selected paths");
                 Vec::new()
             });
+            let focused_folder = self.focused_folder();
+            let use_marks = id.is_none_or(|id| self.browser.marked.contains(&id))
+                && (!self.browser.marked.is_empty() || !self.browser.marked_folders.is_empty());
+            paths.extend(self.browser.folder_covers.iter().filter(|folder| {
+                if use_marks { self.browser.marked_folders.contains(&folder.path) }
+                else { id.is_none() && focused_folder.as_deref() == Some(folder.path.as_str()) }
+            }).map(|folder| folder.source_path.clone()));
+            return paths;
         }
         ids.into_iter()
             .filter_map(|id| actions::image_meta_for(&self.core, id))
@@ -942,29 +974,13 @@ impl UiState {
         }
         match key {
             "preview" => {
-                if let Some(id) = self.browser.selected {
+                if let Some(path) = self.focused_folder() {
+                    self.ui.global::<App>().invoke_open_folder_path(path.into());
+                } else if let Some(id) = self.browser.selected {
                     self.open_preview(id);
                 }
             }
-            "step" | "extend" => {
-                if self.browser.entries.is_empty() {
-                    return;
-                }
-                let target = self.browser.selected
-                    .and_then(|id| self.entry_index(id))
-                    .map_or(0, |i| {
-                        i.saturating_add_signed(delta as isize)
-                            .min(self.browser.entries.len() - 1)
-                    });
-                let id = self.browser.entries[target].meta.id;
-                self.select_browser_cell(id, if key == "extend" { SelectionMode::Range } else { SelectionMode::Replace });
-                if let Some(app) = self.app() {
-                    app.set_reveal_grid_index(target as i32);
-                }
-                if target + self.browser.columns >= self.browser.entries.len() {
-                    self.load_more();
-                }
-            }
+            "step" | "extend" => self.step_browser_grid(delta, key == "extend"),
             "copy" | "cut" => {
                 let paths = self.selection_paths(None);
                 if paths.is_empty() {
@@ -998,7 +1014,9 @@ impl UiState {
             }
             "delete" => self.confirm_recycle(self.selection_paths(None)),
             "rename" => {
-                if let Some(meta) = self.browser.selected
+                if let Some(path) = self.focused_folder() {
+                    self.directory_action(&path, "rename");
+                } else if let Some(meta) = self.browser.selected
                     .and_then(|id| actions::image_meta_for(&self.core, id))
                     .filter(|meta| !meta.missing)
                 {
@@ -1006,12 +1024,16 @@ impl UiState {
                 }
             }
             "reveal" => {
-                if let Some(id) = self.browser.selected {
+                if let Some(path) = self.focused_folder() {
+                    self.directory_action(&path, "open");
+                } else if let Some(id) = self.browser.selected {
                     self.file_action(id, "reveal");
                 }
             }
             "new-child" => {
-                if let Some(session) = self
+                if let Some(path) = self.focused_folder() {
+                    self.directory_action(&path, "new-child");
+                } else if let Some(session) = self
                     .core
                     .current_session()
                     .filter(|session| session.temporary_catalog.is_none())
@@ -1291,6 +1313,23 @@ pub(super) fn wire(ui: &MainWindow, queue: ActionQueue) {
         let queue = Rc::clone(&queue);
         app.on_add_library(move || push(&queue, UiState::add_library));
     }
+    #[cfg(windows)]
+    {
+        let queue = Rc::clone(&queue);
+        app.on_add_smb_library(move |address| {
+            push(&queue, move |s| {
+                let app = s.ui.global::<App>();
+                if app.get_smb_pending() { return; }
+                let Some(path) = crate::util::smb_path(address.as_str()) else {
+                    app.set_smb_error("请输入共享地址，例如 \\\\服务器\\共享名 或 smb://服务器/共享名。".into());
+                    return;
+                };
+                app.set_smb_error("".into());
+                app.set_smb_pending(true);
+                s.validate_library(path, true);
+            });
+        });
+    }
     action!(on_remove_library, |path| |s: &mut UiState| {
         let mut settings = s.core.settings_snapshot();
         settings
@@ -1324,6 +1363,16 @@ pub(super) fn wire(ui: &MainWindow, queue: ActionQueue) {
             s.library.drag = vec![source];
             s.library.drag_inbox = inbox;
         }
+    });
+    action!(on_drag_folder_selection, |path| |s: &mut UiState| {
+        if s.page != 0 || s.pending_confirm.is_some() || s.browser.query_pending || s.browser.pending_reload.is_some() { return; }
+        s.library.drag = if s.browser.marked_folders.contains(path.as_str()) {
+            s.selection_paths(None)
+        } else {
+            s.browser.folder_covers.iter().filter(|folder| folder.path == path.as_str())
+                .map(|folder| folder.source_path.clone()).collect()
+        };
+        s.library.drag_inbox = s.browsing_inbox();
     });
     action!(on_file_rename_accepted, |name| |s: &mut UiState| s
         .accept_name(name.as_str()));

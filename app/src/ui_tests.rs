@@ -211,8 +211,91 @@ fn card_size_hover_panel_exposes_nine_distinct_card_widths() {
         position: LogicalPosition::new(400.0, 350.0),
     });
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(250));
     assert!(!app.get_card_size_open());
+    trigger.mock_single_click(Button::Left);
+    assert!(app.get_card_size_pinned());
+    let slider = ElementHandle::find_by_element_id(&window, "CardSizePanel::slider").next().unwrap();
+    let start = slider.absolute_position();
+    let at = LogicalPosition::new(start.x + 2.0, start.y + slider.size().height / 2.0);
+    let outside = LogicalPosition::new(start.x + slider.size().width + 20.0, at.y + 80.0);
+    window.window().dispatch_event(WindowEvent::PointerPressed { position: at, button: Button::Left });
+    window.window().dispatch_event(WindowEvent::PointerMoved { position: outside });
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
+    assert!(app.get_card_size_open());
+    window.window().dispatch_event(WindowEvent::PointerReleased { position: outside, button: Button::Left });
+    assert_eq!(app.get_card_size_level(), 8);
+    trigger.mock_single_click(Button::Left);
+    assert!(!app.get_card_size_open());
+}
+
+#[test]
+fn search_panel_keeps_focusable_filters_open_and_commits_inline_conditions() {
+    let temp = tempfile::tempdir().unwrap();
+    let (events, event_rx) = crossbeam_channel::unbounded();
+    let (thumbs, _thumb_rx) = crossbeam_channel::unbounded();
+    let (renders, _render_rx) = crossbeam_channel::unbounded();
+    let (probes, _probe_rx) = crossbeam_channel::unbounded();
+    let core = Arc::new(AppCore::new(
+        Arc::new(RustImageEngine::new(EngineOptions::default())),
+        Arc::new(ThumbnailCache::new(temp.path().to_owned(), 1024 * 1024).unwrap()),
+        Catalog::open_in_memory().unwrap(), Settings::default(),
+        events, event_rx, thumbs, renders, probes, temp.path().to_owned(),
+    ));
+    let window = window();
+    let mut state = ui::UiState::new(core, &window);
+    let queue: ui::ActionQueue = Rc::new(RefCell::new(Default::default()));
+    ui::wire(&window, Rc::clone(&queue));
+    let mut pump = || {
+        while let Some(action) = queue.borrow_mut().pop_front() { action(&mut state); }
+        state.tick();
+    };
+    let app = window.global::<App>();
+    app.set_folder_path("D:\\Media".into());
+    let element = |label| ElementHandle::find_by_accessible_label(&window, label).next().unwrap();
+    let button = |label| ElementHandle::find_by_accessible_label(&window, label)
+        .find(|item| item.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::Button)).unwrap();
+    element("搜索素材").mock_single_click(Button::Left);
+    assert!(!app.get_search_open());
+    for ch in "travel format:png".chars() {
+        let text: slint::SharedString = ch.to_string().into();
+        window.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        window.window().dispatch_event(WindowEvent::KeyReleased { text });
+        pump();
+    }
+    assert!(!app.get_search_open());
+    element("显示搜索筛选").mock_single_click(Button::Left);
+    pump();
+    assert!(app.get_search_open());
+    assert_eq!(app.get_search_text().trim(), "travel");
+    assert_eq!(app.get_search_tokens().row_data(0).unwrap().syntax, "format:png");
+
+    let path = button("路径");
+    path.mock_single_click(Button::Left);
+    pump();
+    assert!(app.get_search_open());
+    assert_eq!(app.get_search_fields().row_data(2), Some(false),
+        "field at {:?} ({:?}); panel at {}px; card size open {}; toolbox open {}; filter error {}",
+        path.absolute_position(), path.size(), app.get_search_panel_x(), app.get_card_size_open(),
+        app.get_toolbox_open(), app.get_search_error());
+
+    let size = element("大小筛选值");
+    size.mock_single_click(Button::Left);
+    for ch in ">=1MB".chars() {
+        let text: slint::SharedString = ch.to_string().into();
+        window.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        window.window().dispatch_event(WindowEvent::KeyReleased { text });
+    }
+    element("视频时长筛选值").mock_single_click(Button::Left);
+    pump();
+    assert!(app.get_search_open());
+    assert!(app.get_search_tokens().iter().any(|token| token.syntax == "size:>=1MB"));
+    button("选择星级").mock_single_click(Button::Left);
+    button("2 星").mock_single_click(Button::Left);
+    pump();
+    button("4 星").mock_single_click(Button::Left);
+    pump();
+    assert!(app.get_search_tokens().iter().any(|token| token.syntax == "rating:2,4"));
 }
 
 #[test]
@@ -327,7 +410,7 @@ fn titlebar_toolbox_opens_on_hover_without_taking_focus_from_search_or_the_menu(
         i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
     };
     assert!(find("批量转换").is_none());
-    let placeholder = ElementHandle::find_by_accessible_label(&window, "搜索文件名").next().unwrap();
+    let placeholder = ElementHandle::find_by_accessible_label(&window, "搜索素材").next().unwrap();
     let at = placeholder.absolute_position();
     let search = LogicalPosition::new(at.x + 20.0, at.y + placeholder.size().height / 2.0);
     // Focusing the search field removes its placeholder before the pointer is released.
@@ -354,6 +437,13 @@ fn titlebar_toolbox_opens_on_hover_without_taking_focus_from_search_or_the_menu(
     move_to(&trigger);
     find("批量重命名").unwrap().mock_single_click(Button::Left);
     assert_eq!(*tool.borrow(), Some("rename"));
+    trigger.mock_single_click(Button::Left);
+    assert!(app.get_toolbox_pinned());
+    window.window().dispatch_event(WindowEvent::PointerMoved { position: away });
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
+    assert!(find("批量重命名").is_some());
+    trigger.mock_single_click(Button::Left);
+    assert!(!app.get_toolbox_open());
     find("功能菜单").unwrap().mock_single_click(Button::Left);
     move_to(&trigger);
     assert!(find("设置").is_some());
@@ -613,7 +703,7 @@ fn folder_cards_select_once_and_open_on_double_click() {
     let opened = Rc::new(RefCell::new(None));
     let selected_copy = Rc::clone(&selected);
     let opened_copy = Rc::clone(&opened);
-    app.on_select_child_folder(move |path| *selected_copy.borrow_mut() = Some(path));
+    app.on_folder_card_clicked(move |path, mode| { assert_eq!(mode, 0); *selected_copy.borrow_mut() = Some(path); });
     app.on_open_folder_path(move |path| *opened_copy.borrow_mut() = Some(path));
     let card = ElementHandle::find_by_accessible_label(&window, "Destination").next().unwrap();
     card.mock_single_click(Button::Left);
@@ -847,7 +937,16 @@ fn browser_shares_a_grid_and_selection_for_folders_and_files() {
     pump(&mut state);
     assert!(app.get_selected_child_folder().is_empty());
     assert_eq!(app.get_selected_id(), 42);
-    assert_eq!(app.get_marked_count(), 1);
+    assert_eq!(app.get_marked_count(), 2);
+    assert!(app.get_child_folders().row_data(0).unwrap().marked);
+    app.invoke_browser_key("step".into(), -1);
+    pump(&mut state);
+    assert_eq!(app.get_selected_child_folder(), child_path);
+    assert_eq!(app.get_marked_count(), 0);
+    app.invoke_browser_key("extend".into(), 1);
+    pump(&mut state);
+    assert_eq!(app.get_selected_id(), 42);
+    assert_eq!(app.get_marked_count(), 2);
     app.invoke_select_child_folder(child_path.clone());
     pump(&mut state);
     assert_eq!(app.get_selected_child_folder(), child_path);
@@ -868,6 +967,15 @@ fn browser_shares_a_grid_and_selection_for_folders_and_files() {
     assert!(app.get_selected_child_folder().is_empty());
     assert_eq!(app.get_child_folder_scope(), child_path);
     assert_eq!(app.get_loaded_images(), 1);
+    app.invoke_browser_key("step".into(), -app.get_columns());
+    pump(&mut state);
+    assert_eq!(app.get_selected_child_folder(), child_path);
+    app.invoke_browser_key("extend".into(), app.get_columns());
+    pump(&mut state);
+    assert_eq!(app.get_selected_id(), -1, "shift cannot select across the two panes");
+    app.invoke_browser_key("step".into(), app.get_columns());
+    pump(&mut state);
+    assert_eq!(app.get_selected_id(), 42);
 
     app.set_db_stats("".into());
     app.invoke_page_requested(4);
@@ -1160,6 +1268,7 @@ fn preview_zoom_field_accepts_manual_input_wheel_and_fit_menu() {
 
 #[test]
 fn filtering_invalidates_old_selection_before_delete() {
+    use slint::private_unstable_api::re_exports::{WindowInner, WindowKind};
     let temp = tempfile::tempdir().unwrap();
     let selected = temp.path().join("selected.png");
     std::fs::write(&selected, b"test").unwrap();
@@ -1184,7 +1293,11 @@ fn filtering_invalidates_old_selection_before_delete() {
         path: temp.path().to_path_buf(),
         generation: 0,
         sort: Default::default(),
-        filter: Default::default(),
+        filter: gimage_core::ImageFilter {
+            query: "selected in:name".into(),
+            search_all_text_fields: true,
+            ..Default::default()
+        },
         total: page.total,
         temporary_catalog: None,
     }));
@@ -1205,6 +1318,16 @@ fn filtering_invalidates_old_selection_before_delete() {
     });
     let app = window.global::<App>();
     pump(&mut state);
+    app.set_search_active(true);
+    let card = ElementHandle::find_by_accessible_label(&window, "selected.png").next().unwrap();
+    let at = card.absolute_position();
+    let position = LogicalPosition::new(at.x + 50.0, at.y + 45.0);
+    window.window().dispatch_event(WindowEvent::PointerMoved { position });
+    pump(&mut state);
+    assert_eq!(app.get_search_hit_text(), "selected · 文件名");
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(900));
+    assert!(WindowInner::from_pub(window.window()).active_popups().iter()
+        .any(|popup| matches!(popup.window_kind, WindowKind::ToolTip)));
     app.invoke_cell_clicked(selected, 1);
     pump(&mut state);
     assert_eq!(app.get_marked_count(), 1);
@@ -1398,12 +1521,12 @@ fn folder_cards_offer_drag_and_sub_assets_splitter_resizes() {
     }])));
     let recorded = Rc::new(RefCell::new(None));
     let received = Rc::clone(&recorded);
-    app.on_drag_folder(move |path, inbox| *received.borrow_mut() = Some((path, inbox)));
+    app.on_drag_folder_selection(move |path| *received.borrow_mut() = Some(path));
     let folder = ElementHandle::find_by_accessible_label(&window, "Folder to move").next().unwrap();
     let at = folder.absolute_position();
     let from = LogicalPosition::new(at.x + 30.0, at.y + 30.0);
     pointer(&window, Button::Left, from, LogicalPosition::new(from.x + 12.0, from.y));
-    assert_eq!(*recorded.borrow(), Some(("D:/Media/child".into(), false)));
+    assert_eq!(*recorded.borrow(), Some("D:/Media/child".into()));
 
     let fold = || ElementHandle::find_by_accessible_label(&window, "折叠子素材").next().unwrap();
     let at = fold().absolute_position();

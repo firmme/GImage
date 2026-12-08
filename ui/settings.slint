@@ -1,6 +1,7 @@
 import { AboutSlint, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { App } from "state.slint";
+import { Icon } from "icons.slint";
 import { ConfirmDialog } from "dialogs.slint";
 import {
     AppButton, AppToggle, HelpMark, IconButton, Segmented, Stepper, WindowOutline,
@@ -29,7 +30,12 @@ component SettingsCard inherits Rectangle {
 component SettingRow inherits HorizontalLayout {
     in property <string> label;
     in property <string> hint: "";
+    in property <string> icon: "";
     spacing: 12px;
+    if root.icon != "": VerticalLayout {
+        alignment: center;
+        Icon { name: root.icon; }
+    }
     VerticalLayout {
         horizontal-stretch: 1;
         Text {
@@ -38,6 +44,7 @@ component SettingRow inherits HorizontalLayout {
             font-size: 12px;
             if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
         }
+        if root.icon != "" && root.hint != "": Text { text: root.hint; color: Theme.text-muted; font-size: 11px; overflow: elide; }
     }
     @children
 }
@@ -110,6 +117,7 @@ component SettingsPage inherits Rectangle {
                             for library in App.libraries: SettingRow {
                                 label: library.name;
                                 hint: library.path;
+                                icon: library.icon;
                                 AppButton {
                                     text: "打开位置"; icon: "external"; ghost: true; compact: true;
                                     enabled: library.available;

@@ -10,7 +10,8 @@ import { RenamePage } from "rename.slint";
 import { ConfirmDialog, ExportDialog, InboxFolderMoveDialog } from "dialogs.slint";
 
 import { TitleBar, ToolboxPanel, CardSizePanel } from "titlebar.slint";
-import { AppButton, WindowOutline } from "widgets.slint";
+import { SearchFilterPanel } from "search.slint";
+import { AppButton, TextField, WindowOutline } from "widgets.slint";
 
 component Toast inherits Rectangle {
     in property <string> message;
@@ -66,6 +67,7 @@ export component MainWindow inherits Window {
         changed grid-focus-request => { self.focus(); }
         changed active-page => {
             App.toolbox-open = false;
+            App.search-open = false;
             App.card-size-open = false;
             App.card-size-hovered = false;
             if (self.active-page <= 1) { self.focus(); }
@@ -77,8 +79,17 @@ export component MainWindow inherits Window {
             }
             if (App.inbox-move-open && event.text == Key.Escape) { App.inbox-folder-move-choice(0); return accept; }
             if (App.confirm-open || App.export-open || App.inbox-move-open) { return reject; }
+            if (App.smb-open && event.text == Key.Escape) {
+                if (!App.smb-pending) { App.smb-open = false; }
+                return accept;
+            }
             if (event.text == Key.Escape && App.toolbox-open) {
                 App.toolbox-open = false;
+                return accept;
+            }
+            if (event.text == Key.Escape && App.search-open) {
+                App.search-changed(App.search-text, true);
+                App.search-open = false;
                 return accept;
             }
             if (event.text == Key.Escape && App.card-size-open) {
@@ -184,10 +195,25 @@ export component MainWindow inherits Window {
             y: 0;
             width: parent.width;
         }
-        if !App.fullscreen && App.toolbox-open && App.toolbox-pinned: TouchArea {
+        if App.page == 0 && !App.fullscreen && App.search-open && App.has-browser-source: SearchFilterPanel {
+            x: clamp(App.search-x, 8px, app-root.width - self.width - 8px);
             y: 40px;
+            function report-bounds() {
+                App.search-panel-x = self.x;
+                App.search-panel-width = self.width;
+                App.search-panel-height = self.height;
+            }
+            init => { self.report-bounds(); }
+            changed x => { self.report-bounds(); }
+            changed width => { self.report-bounds(); }
+            changed height => { self.report-bounds(); }
+        }
+        if !App.fullscreen && ((App.toolbox-open && App.toolbox-pinned) || (App.card-size-open && App.card-size-pinned)): TouchArea {
+            x: 0px;
+            y: 40px;
+            width: parent.width;
             height: parent.height - self.y;
-            clicked => { App.toolbox-open = false; }
+            clicked => { App.toolbox-open = false; App.card-size-open = false; }
         }
         if !App.fullscreen && App.toolbox-open: ToolboxPanel {
             x: App.page == 1 && App.preview-video && App.browser-left-open ? 8px : App.toolbox-x;
@@ -207,6 +233,45 @@ export component MainWindow inherits Window {
             height: app-root.height;
         }
         if App.inbox-move-open: InboxFolderMoveDialog { width: app-root.width; height: app-root.height; }
+        if App.smb-open: Rectangle {
+            background: #00000065;
+            TouchArea {}
+            Rectangle {
+                width: 460px;
+                height: body.preferred-height;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: Theme.radius;
+                border-width: 1px;
+                border-color: Theme.border-strong;
+                background: Theme.elevated;
+                VerticalLayout {
+                    body := VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+                        Text { text: "添加 SMB 资源库"; color: Theme.text; font-weight: 600; }
+                        address := TextField {
+                            placeholder: "smb://服务器/共享名";
+                            field-label: "SMB 地址";
+                            init => { self.focus(); }
+                            accepted => { if (!App.smb-pending && self.text != "") { App.add-smb-library(self.text); } }
+                        }
+                        if App.smb-error != "": Text { text: App.smb-error; color: Theme.danger; wrap: word-wrap; }
+                        HorizontalLayout {
+                            alignment: end;
+                            spacing: 6px;
+                            AppButton { text: "取消"; enabled: !App.smb-pending; clicked => { App.smb-open = false; } }
+                            AppButton {
+                                text: App.smb-pending ? "正在连接…" : "添加";
+                                primary: true;
+                                enabled: !App.smb-pending && address.text != "";
+                                clicked => { App.add-smb-library(address.text); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if App.file-rename != "": Rectangle {
             width: parent.width;
             height: parent.height;

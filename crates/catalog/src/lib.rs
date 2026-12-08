@@ -8,7 +8,7 @@ pub mod scan;
 pub mod store;
 
 pub use scan::{ScanOptions, ScanOutput, ScanProgress, ScannedFile, scan_folder};
-pub use store::{Catalog, DbStats, FolderRecord, QueryPage, SyncSummary};
+pub use store::{Catalog, DbStats, FolderRecord, QueryPage, SearchMetadata, SyncSummary};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CatalogError {

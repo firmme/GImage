@@ -36,6 +36,8 @@ mod library;
 pub(crate) mod inbox;
 #[path = "browser.rs"]
 mod browser;
+#[path = "search_ui.rs"]
+mod search_ui;
 use browser::{BrowserState, Entry, FolderCovers, PreviewState, SelectionMode};
 
 #[derive(Clone)]
@@ -839,12 +841,7 @@ impl UiState {
             app.set_preview_id(-1);
             app.set_preview_w(0);
             app.set_preview_h(0);
-            app.set_folder_name(
-                path.file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.to_string_lossy().into_owned())
-                    .into(),
-            );
+            app.set_folder_name(actions::folder_display_name(&path).into());
             app.set_folder_path(display_path(&path).into());
             app.set_directory_stats(Default::default());
             app.set_directory_types(ModelRc::default());
@@ -859,7 +856,8 @@ impl UiState {
             app.set_inbox_path("".into());
             app.set_scanning(true);
             app.set_scan_status("正在扫描文件夹…".into());
-            app.set_search_text("".into());
+            search_ui::restore(&app, "");
+            app.set_search_open(false);
             app.set_favorites_only(false);
             app.set_selected_id(-1);
             app.set_loaded_images(0);
@@ -938,6 +936,7 @@ impl UiState {
             | AppEvent::LibraryUpdated { .. } | AppEvent::Toast { .. } | AppEvent::UpdateChecked { .. }
             | AppEvent::UpdateDownloaded(_));
         match event {
+            AppEvent::LibraryValidated { smb, result } => self.finish_library_validation(smb, result),
             AppEvent::LibraryTreeReady { serial, rows, paths, libraries } => {
                 self.finish_library_tree(serial, rows, paths, libraries);
                 self.sync_settings_window();
@@ -1003,7 +1002,11 @@ impl UiState {
             AppEvent::BrowserAllSelected { generation, request, ids } => {
                 if self.page == 0 && !self.browser.query_pending && self.browser.pending_reload.is_none() && generation == self.generation && request == self.browser.mark_request {
                     match ids {
-                        Ok(ids) => self.set_marked(ids.into_iter().collect()),
+                        Ok(ids) => {
+                            let count = self.ui.global::<App>().get_file_grid_prefix().max(0) as usize;
+                            let folders = self.browser.folder_covers.iter().take(count).map(|folder| folder.path.clone()).collect();
+                            self.set_grid_marks(ids.into_iter().collect(), folders);
+                        }
                         Err(error) => self.toast(format!("无法全选：{error}"), true),
                     }
                 }
@@ -1112,10 +1115,11 @@ impl UiState {
                         .unwrap_or_else(|| FolderCovers::new(child.path.clone(), child.media, child.covers));
                     folders.push(ChildFolder {
                         name: actions::folder_display_name(&child.path).into(),
-                        path: path.into(),
+                        path: path.as_str().into(),
                         media: cover.media,
                         color_index: child.color_index,
                         pinned: child.pinned,
+                        marked: self.browser.marked_folders.contains(&path),
                         covers: ModelRc::new(cover.images.clone()),
                     });
                     self.browser.folder_covers.push(cover);
@@ -1191,10 +1195,15 @@ impl UiState {
                 if let Some(app) = self.app() {
                     app.set_total_images(total.min(i32::MAX as u64) as i32);
                     app.set_loaded_images(self.browser.loaded as i32);
+                    if offset == 0 { app.set_search_loading(false); }
                     app.set_can_load_more((self.browser.loaded as u64) < total);
                     app.set_loading_more(false);
                 }
-                if offset == 0 { self.restore_navigation_preview(generation); }
+                if offset == 0 {
+                    let id = self.ui.global::<App>().get_search_hit_id();
+                    if id >= 0 { self.show_search_hits(id); }
+                    self.restore_navigation_preview(generation);
+                }
             }
             AppEvent::PageFailed { generation, error } => {
                 if generation != self.generation {
@@ -2496,11 +2505,7 @@ pub fn wire(ui: &MainWindow, queue: ActionQueue) {
     simple!(on_open_export, |s| s.open_export_copy());
     simple!(on_open_batch_export, |s| s.set_page(5));
     simple!(on_select_all, |s| s.select_all_browser());
-    simple!(on_clear_marked, |s| {
-        s.set_marked(HashSet::new());
-        s.browser.selection_anchor = None;
-        s.clear_selection();
-    });
+    simple!(on_clear_marked, |s| s.clear_browser_selection());
     {
         let queue = Rc::clone(&queue);
         app.on_scan_depth_changed(move |depth| push(&queue, move |s| s.change_scan_depth(depth)));
@@ -2571,6 +2576,12 @@ pub fn wire(ui: &MainWindow, queue: ActionQueue) {
     }
     {
         let queue = Rc::clone(&queue);
+        app.on_folder_card_clicked(move |path, mode| {
+            push(&queue, move |s| s.click_folder_card(path.as_str(), SelectionMode::card(mode)));
+        });
+    }
+    {
+        let queue = Rc::clone(&queue);
         app.on_open_folder_path(move |path| {
             let queue = Rc::clone(&queue);
             let path = PathBuf::from(path.to_string());
@@ -2581,14 +2592,7 @@ pub fn wire(ui: &MainWindow, queue: ActionQueue) {
             });
         });
     }
-    {
-        let queue = Rc::clone(&queue);
-        app.on_search_changed(move |text| {
-            let queue = Rc::clone(&queue);
-            let text = text.to_string();
-            push(&queue, move |s| s.set_search(text));
-        });
-    }
+    search_ui::wire(ui, Rc::clone(&queue));
     {
         let queue = Rc::clone(&queue);
         app.on_sort_changed(move |index, descending| {

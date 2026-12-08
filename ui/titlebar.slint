@@ -1,6 +1,7 @@
 import { Theme } from "theme.slint";
 import { App } from "state.slint";
-import { AppButton, AppSlider, IconButton, SearchBox, Segmented } from "widgets.slint";
+import { AppButton, AppSlider, IconButton, Segmented } from "widgets.slint";
+import { SearchBox } from "search.slint";
 import { IconMenu } from "context.slint";
 import { Icon } from "icons.slint";
 
@@ -42,49 +43,75 @@ component ToolTile inherits Rectangle {
     }
 }
 
-component ToolboxTrigger inherits Rectangle {
-    width: 90px;
-    property <bool> trigger-hovered: trigger.hovered;
-    property <bool> panel-hovered: App.toolbox-panel-hovered;
+component ToolbarPopover inherits Rectangle {
+    in property <bool> trigger-hovered;
+    in-out property <bool> panel-hovered;
+    in-out property <bool> open;
+    in-out property <bool> pinned;
+    in-out property <length> panel-x;
+    in-out property <length> panel-y;
+    in property <bool> allow-hover: true;
+    callback opening();
 
-    function open(pin: bool) {
-        if (App.toolbar-menu-open) { return; }
-        if (!App.toolbox-open) {
-            App.toolbox-x = root.absolute-position.x;
-            App.toolbox-y = root.absolute-position.y + root.height;
-            App.toolbox-panel-hovered = false;
-            App.toolbox-pinned = pin;
-            App.toolbox-open = true;
+    function show-panel(pin: bool) {
+        if (App.toolbar-menu-open || (!pin && !root.allow-hover)) { return; }
+        if (!root.open) {
+            root.opening();
+            root.panel-x = root.absolute-position.x;
+            root.panel-y = root.absolute-position.y + root.height + 4px;
+            root.pinned = pin;
+            root.open = true;
         } else if (pin) {
-            App.toolbox-pinned = true;
+            root.pinned = true;
         }
         hide-delay.stop();
     }
 
+    public function toggle-pin() {
+        if (root.open && root.pinned) { root.open = false; }
+        else { root.show-panel(true); }
+    }
+
     function update-hover() {
-        if (root.trigger-hovered || root.panel-hovered || App.toolbox-pinned) { hide-delay.stop(); }
-        else if (App.toolbox-open) { hide-delay.start(); hide-delay.restart(); }
+        if (!root.open || root.trigger-hovered || root.panel-hovered || root.pinned) { hide-delay.stop(); }
+        else { hide-delay.start(); hide-delay.restart(); }
     }
 
     changed trigger-hovered => {
-        if (root.trigger-hovered) { root.open(false); }
+        if (root.trigger-hovered) { root.show-panel(false); }
         root.update-hover();
     }
     changed panel-hovered => { root.update-hover(); }
+    changed open => {
+        if (!root.open) { root.pinned = false; root.panel-hovered = false; }
+        root.update-hover();
+    }
+
+    hide-delay := Timer {
+        interval: 220ms;
+        running: false;
+        triggered => {
+            self.stop();
+            if (!root.trigger-hovered && !root.panel-hovered && !root.pinned) { root.open = false; }
+        }
+    }
+}
+
+component ToolboxTrigger inherits ToolbarPopover {
+    width: 90px;
+    trigger-hovered: trigger.hovered;
+    panel-hovered <=> App.toolbox-panel-hovered;
+    open <=> App.toolbox-open;
+    pinned <=> App.toolbox-pinned;
+    panel-x <=> App.toolbox-x;
+    panel-y <=> App.toolbox-y;
+    allow-hover: !App.card-size-pinned;
+    opening => { App.card-size-open = false; }
 
     trigger := AppButton {
         compact: true; text: "工具箱"; icon: "grid"; ghost: true;
         active: App.page == 5 || App.page == 6 || App.toolbox-open;
-        clicked => {
-            if (App.toolbox-open && App.toolbox-pinned) { App.toolbox-open = false; }
-            else { root.open(true); }
-        }
-    }
-
-    hide-delay := Timer {
-        interval: 180ms;
-        running: false;
-        triggered => { self.stop(); App.toolbox-open = false; }
+        clicked => { root.toggle-pin(); }
     }
 }
 
@@ -120,40 +147,22 @@ export component ToolboxPanel inherits Rectangle {
     }
 }
 
-component CardSizeTrigger inherits Rectangle {
+component CardSizeTrigger inherits ToolbarPopover {
     width: 32px;
-    property <bool> panel-hovered: App.card-size-hovered;
-    property <bool> trigger-hovered: trigger.hovered;
-
-    function open() {
-        if (App.toolbar-menu-open) { return; }
-        App.card-size-x = root.absolute-position.x;
-        App.card-size-y = root.absolute-position.y + root.height;
-        App.card-size-open = true;
-        hide-delay.stop();
-    }
-
-    function update-hover() {
-        if (root.trigger-hovered || root.panel-hovered) { hide-delay.stop(); }
-        else if (App.card-size-open) { hide-delay.start(); hide-delay.restart(); }
-    }
-
-    changed trigger-hovered => {
-        if (root.trigger-hovered) { root.open(); }
-        root.update-hover();
-    }
-    changed panel-hovered => { root.update-hover(); }
+    trigger-hovered: trigger.hovered;
+    panel-hovered <=> App.card-size-hovered;
+    open <=> App.card-size-open;
+    pinned <=> App.card-size-pinned;
+    panel-x <=> App.card-size-x;
+    panel-y <=> App.card-size-y;
+    allow-hover: !App.toolbox-pinned;
+    opening => { App.toolbox-open = false; }
 
     trigger := IconButton {
         icon: App.card-size-level < 3 ? "tiles-small" : App.card-size-level < 6 ? "tiles-medium" : "tiles-large";
         accessible-label: "素材显示大小";
         active: App.card-size-open;
-        clicked => { root.open(); }
-    }
-    hide-delay := Timer {
-        interval: 180ms;
-        running: false;
-        triggered => { self.stop(); App.card-size-open = false; }
+        clicked => { root.toggle-pin(); }
     }
 }
 
@@ -165,7 +174,20 @@ export component CardSizePanel inherits Rectangle {
     border-color: Theme.border-strong;
     background: Theme.elevated;
     property <bool> hovered: surface.has-hover || slider.hovered || slider.dragging;
+    property <bool> pinned: App.card-size-pinned;
     changed hovered => { App.card-size-hovered = self.hovered; }
+    changed pinned => { if (self.pinned) { keys.focus(); } }
+    init => { if (self.pinned) { keys.focus(); } }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) { App.card-size-open = false; return accept; }
+            if (event.text == Key.LeftArrow || event.text == Key.RightArrow) {
+                App.card-size-level = clamp(App.card-size-level + (event.text == Key.LeftArrow ? -1 : 1), 0, 8);
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     surface := TouchArea {}
     VerticalLayout {
@@ -296,10 +318,7 @@ export component TitleBar inherits Rectangle {
         }
 
         if root.browser-actions: SearchBox {
-            width: 156px;
-            text <=> App.search-text;
-            placeholder: "搜索文件名";
-            edited(t) => { App.search-changed(t); }
+            width: 266px;
         }
         if root.browser-actions: Segmented {
             width: 136px;
@@ -372,6 +391,7 @@ export component TitleBar inherits Rectangle {
                 tip: "功能菜单";
                 clicked => {
                     App.toolbox-open = false;
+                    App.card-size-open = false;
                     menu-anchor.show-at(-184px, root.height - 4px);
                 }
             }

@@ -70,7 +70,7 @@ component TreeEntry inherits Rectangle {
         }
     }
     Icon {
-        name: root.item.shortcut ? "pin" : "folder";
+        name: root.item.shortcut ? "pin" : root.item.icon == "" ? "folder" : root.item.icon;
         x: root.symbol-x + 18px;
         y: 7px;
         size: 16px;
@@ -94,6 +94,7 @@ component TreeEntry inherits Rectangle {
         font-size: 13px;
         vertical-alignment: center;
         visible: !root.editing;
+        full-path: root.item.depth == 0 && !root.item.shortcut ? root.item.path : "";
     }
     if root.drop-targeted: Text {
         width: 76px;
@@ -458,6 +459,7 @@ export component LibrarySidebar inherits Rectangle {
             bottom-section: App.format-chips.length == 0;
             toggle => { App.library-collapsed = !App.library-collapsed; }
             IconButton { icon: "plus"; side: 24px; tip: "添加资源库"; clicked => { App.library-collapsed = false; App.add-library(); } }
+            if App.windows: IconButton { icon: "network-drive"; side: 24px; tip: "输入 SMB 地址"; clicked => { App.library-collapsed = false; App.smb-error = ""; App.smb-open = true; } }
             IconButton { icon: "locate"; side: 24px; tip: "定位当前目录"; enabled: App.folder-path != ""; clicked => { App.library-collapsed = false; App.library-header-action("locate"); } }
             IconButton { icon: "expand-tree"; side: 24px; tip: "展开全部目录"; enabled: App.library-tree.length > 0; clicked => { App.library-collapsed = false; App.library-header-action("expand"); } }
             IconButton { icon: "collapse-tree"; side: 24px; tip: "折叠全部目录"; enabled: App.library-tree.length > 0; clicked => { App.library-header-action("collapse"); } }

@@ -41,6 +41,19 @@ impl GridGeometry {
             .then_some(geometry)
     }
 
+    fn folder_pane(app: &App<'_>) -> Option<Self> {
+        let geometry = Self {
+            x: app.get_child_left(), y: app.get_child_top(),
+            width: app.get_child_width(), height: app.get_child_height(),
+            scroll: app.get_child_scroll(), card: app.get_child_card_width(),
+            row: app.get_child_row_height(), columns: app.get_child_columns().max(1) as usize,
+            folder_count: app.get_child_folders().row_count(), count: 0,
+        };
+        (app.get_page() == 0 && !app.get_search_active() && app.get_file_grid_prefix() == 0
+            && geometry.folder_count > 0 && geometry.card > 0.0 && geometry.row > 8.0 && geometry.height > 0.0)
+            .then_some(geometry)
+    }
+
     fn contains(self, (x, y): (f32, f32)) -> bool {
         x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
     }
@@ -79,14 +92,12 @@ impl GridGeometry {
     fn intersecting(self, [left, top, right, bottom]: [f32; 4]) -> Vec<usize> {
         let first_row = ((top - self.y - self.scroll) / self.row).floor().max(0.0) as usize;
         let end_row = ((bottom - self.y - self.scroll) / self.row).ceil().max(0.0) as usize;
-        ((first_row * self.columns).max(self.folder_count)
-            ..(end_row * self.columns).min(self.folder_count + self.count))
+        (first_row * self.columns..(end_row * self.columns).min(self.folder_count + self.count))
             .filter(|index| {
                 let x = self.x + (index % self.columns) as f32 * (self.card + 8.0);
                 let y = self.y + self.scroll + (index / self.columns) as f32 * self.row;
                 x < right && x + self.card > left && y < bottom && y + self.row - 8.0 > top
             })
-            .map(|index| index - self.folder_count)
             .collect()
     }
 }
@@ -115,6 +126,7 @@ impl BoxInput {
             || app.get_confirm_open()
             || app.get_export_open()
             || app.get_inbox_move_open()
+            || app.get_smb_open()
             || !app.get_file_rename().is_empty()
             || WindowInner::from_pub(window.window())
                 .active_popups()
@@ -167,9 +179,14 @@ impl BoxInput {
                 button: MouseButton::Left,
                 ..
             } => {
+                let (x, y) = self.cursor;
+                let over_search_panel = app.get_search_open()
+                    && (app.get_search_panel_x()..app.get_search_panel_x() + app.get_search_panel_width()).contains(&x)
+                    && (40.0..40.0 + app.get_search_panel_height()).contains(&y);
                 if !overlay_open
-                    && let Some(grid) = GridGeometry::from_app(&app)
-                    && grid.contains(self.cursor)
+                    && !over_search_panel
+                    && let Some(grid) = [GridGeometry::folder_pane(&app), GridGeometry::from_app(&app)]
+                        .into_iter().flatten().find(|grid| grid.contains(self.cursor))
                     && !grid.card_at(self.cursor)
                 {
                     self.start = Some((grid, self.cursor, self.mode));
@@ -185,7 +202,7 @@ impl BoxInput {
                 if let Some((grid, anchor, mode)) = self.start.take() {
                     app.set_box_visible(false);
                     let indices = grid.intersecting(grid.box_rect(anchor, self.cursor));
-                    push(queue, move |state| state.select_browser_box(indices, SelectionMode::frame(mode)));
+                    push(queue, move |state| state.select_browser_box(indices, SelectionMode::frame(mode), grid.count == 0));
                     return true;
                 }
             }
@@ -817,7 +834,8 @@ impl UiState {
         app.set_directory_slices(ModelRc::default());
         app.set_scan_depth_found(-1);
         app.set_scanning(false);
-        app.set_search_text(self.browser.filter.query.clone().into());
+        super::search_ui::restore(&app, &self.browser.filter.query);
+        app.set_search_open(false);
         app.set_favorites_only(self.browser.filter.favorites_only);
         self.rebuild_formats();
         self.handle_event(AppEvent::PageReady {
@@ -981,6 +999,6 @@ mod tests {
         let mixed = GridGeometry { folder_count: 2, ..grid };
         assert_eq!(mixed.slot_at((110.0, 85.0)), Some(0));
         assert_eq!(mixed.slot_at((330.0, 85.0)), Some(2));
-        assert_eq!(mixed.intersecting([105.0, 83.0, 415.0, 110.0]), vec![0]);
+        assert_eq!(mixed.intersecting([105.0, 83.0, 415.0, 110.0]), vec![0, 1, 2]);
     }
 }

@@ -175,8 +175,10 @@ impl Default for SortSpec {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImageFilter {
-    /// Case-insensitive substring match on the file name.
+    /// Keywords and optional structured conditions parsed by the search module.
     pub query: String,
+    /// Use every text field when the browser hasn't specified a narrower scope.
+    pub search_all_text_fields: bool,
     pub formats: Vec<ImageFormat>,
     /// Exact filename extensions, in lowercase without the dot.
     pub extensions: Vec<String>,

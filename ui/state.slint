@@ -74,6 +74,7 @@ export struct FormatChip {
 export struct LibraryRow {
     name: string,
     path: string,
+    icon: string,
     depth: int,
     expanded: bool,
     has-children: bool,
@@ -81,6 +82,11 @@ export struct LibraryRow {
     pinned: bool,
     available: bool,
     shortcut: bool,
+}
+
+export struct SearchToken {
+    key: string,
+    syntax: string,
 }
 
 export struct WatchDirectoryRow {
@@ -95,6 +101,7 @@ export struct ChildFolder {
     media: int,
     color-index: int,
     pinned: bool,
+    marked: bool,
     covers: [image],
 }
 
@@ -172,11 +179,26 @@ export global App {
     in-out property <int> scan-depth-limit: 5;
     in-out property <int> scan-depth-found: -1;
     in-out property <string> search-text: "";
+    in-out property <bool> search-open: false;
+    in-out property <length> search-x: 0px;
+    in-out property <length> search-panel-x: 0px;
+    in-out property <length> search-panel-width: 0px;
+    in-out property <length> search-panel-height: 0px;
+    in-out property <bool> search-draft-condition: false;
+    in-out property <string> search-error: "";
+    in-out property <[SearchToken]> search-tokens: [];
+    in-out property <[bool]> search-fields: [true, true, true, true, true, true];
+    in-out property <[string]> search-values: ["", "", "", "", "", "", ""];
+    in-out property <bool> search-active: false;
+    in-out property <bool> search-loading: false;
+    in-out property <int> search-hit-id: -1;
+    in-out property <string> search-hit-text: "";
     in-out property <int> sort-index: 0;
     in-out property <bool> sort-descending: false;
     in-out property <int> card-size-level: 4;
     out property <length> card-size: (108 + clamp(card-size-level, 0, 8) * 17) * 1px;
     in-out property <bool> card-size-open: false;
+    in-out property <bool> card-size-pinned: false;
     in-out property <bool> card-size-hovered: false;
     in-out property <length> card-size-x: 0px;
     in-out property <length> card-size-y: 0px;
@@ -189,6 +211,9 @@ export global App {
     in-out property <int> file-grid-prefix: 0;
     in-out property <[ChildFolder]> child-folders: [];
     in-out property <string> selected-child-folder: "";
+    in-out property <int> reveal-folder-index: -1;
+    callback folder-card-clicked(string, int);
+    callback drag-folder-selection(string);
     in-out property <string> child-folder-scope: "";
     callback select-child-folder(string);
     callback directory-action(string, string);
@@ -234,6 +259,9 @@ export global App {
     in-out property <[FolderRow]> recent-folders: [];
     in-out property <[LibraryRow]> libraries: [];
     in-out property <[LibraryRow]> library-tree: [];
+    in-out property <bool> smb-open: false;
+    in-out property <bool> smb-pending: false;
+    in-out property <string> smb-error: "";
     in-out property <string> tree-focus: "";
     in-out property <string> tree-rename: "";
     in-out property <string> drop-highlight: "";
@@ -250,6 +278,7 @@ export global App {
     in-out property <length> media-grid-bottom: 0px;
     in-out property <int> reveal-grid-index: -1;
     callback add-library();
+    callback add-smb-library(string);
     callback remove-library(string);
     callback tree-action(string, string);
     callback tree-rename-accepted(string, string);
@@ -460,7 +489,13 @@ export global App {
     callback open-image();
     callback open-folder-path(string);
     callback refresh();
-    callback search-changed(string);
+    callback search-changed(string, bool);
+    callback search-condition(string, string);
+    callback search-toggle-preset(string, string);
+    pure callback search-preset-active(string, string, string) -> bool;
+    callback search-hover(int);
+    callback search-field(int);
+    callback search-remove(int);
     callback sort-changed(int, bool);
     callback favorites-filter-changed(bool);
     callback columns-changed(int);

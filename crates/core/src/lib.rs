@@ -10,6 +10,7 @@ pub mod errors;
 pub mod export;
 pub mod paths;
 pub mod rename;
+pub mod search;
 pub mod settings;
 pub mod traits;
 pub mod types;

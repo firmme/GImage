@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
+#import <CoreServices/CoreServices.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/runtime.h>
@@ -7,6 +8,44 @@
 
 static NSURL *url(const char *path) {
     return [NSURL fileURLWithFileSystemRepresentation:path isDirectory:NO relativeToURL:nil];
+}
+
+int gi_library_volume(const char *path) {
+    @autoreleasepool {
+        NSDictionary *volume = [url(path) resourceValuesForKeys:@[
+            NSURLVolumeIsLocalKey, NSURLVolumeIsInternalKey, NSURLVolumeIsRemovableKey
+        ] error:NULL];
+        if ([volume[NSURLVolumeIsLocalKey] isEqual:@NO]) return 1;
+        if ([volume[NSURLVolumeIsInternalKey] isEqual:@NO]) {
+            return [volume[NSURLVolumeIsRemovableKey] boolValue] ? 2 : 3;
+        }
+        return 0;
+    }
+}
+
+void gi_search_properties(const char *path, void (*receive)(void *, const char *, const char *, int), void *ctx) {
+    @autoreleasepool {
+        NSURL *file = url(path);
+        NSArray *finderTags = [file resourceValuesForKeys:@[NSURLTagNamesKey] error:NULL][NSURLTagNamesKey];
+        NSMutableArray *tags = [NSMutableArray array];
+        if ([finderTags isKindOfClass:NSArray.class]) [tags addObjectsFromArray:finderTags];
+        NSMutableArray *notes = [NSMutableArray array];
+        int rating = 0;
+        MDItemRef item = MDItemCreateWithURL(kCFAllocatorDefault, (__bridge CFURLRef)file);
+        if (item) {
+            id keywords = CFBridgingRelease(MDItemCopyAttribute(item, CFSTR("kMDItemKeywords")));
+            if ([keywords isKindOfClass:NSArray.class]) [tags addObjectsFromArray:keywords];
+            for (NSString *key in @[@"kMDItemComment", @"kMDItemFinderComment"]) {
+                id note = CFBridgingRelease(MDItemCopyAttribute(item, (__bridge CFStringRef)key));
+                if ([note isKindOfClass:NSString.class] && [note length]) [notes addObject:note];
+            }
+            id stars = CFBridgingRelease(MDItemCopyAttribute(item, CFSTR("kMDItemStarRating")));
+            if ([stars isKindOfClass:NSNumber.class]) rating = [stars intValue];
+            CFRelease(item);
+        }
+        receive(ctx, [tags componentsJoinedByString:@"; "].UTF8String,
+            [notes componentsJoinedByString:@"\n"].UTF8String, rating);
+    }
 }
 
 static NSAlert *alert(NSString *title, NSString *detail) {
@@ -293,7 +332,7 @@ void gi_video_seek(void *handle, float time) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 // These synchronous AVFoundation calls run on the existing probe/thumbnail workers.
-void gi_video_metadata(const char *path, void (*receive)(void *, const char *, const char *), void *ctx) {
+void gi_video_metadata(const char *path, void (*receive)(void *, const char *, const char *, unsigned int, unsigned int, double), void *ctx) {
     @autoreleasepool {
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url(path) options:nil];
         AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
@@ -316,7 +355,8 @@ void gi_video_metadata(const char *path, void (*receive)(void *, const char *, c
             @(strrchr(path, '.') ? strrchr(path, '.') + 1 : "video").uppercaseString,
             fabs(size.width), fabs(size.height), track.nominalFrameRate, audioDetail];
         if (isfinite(duration)) summary = [summary stringByAppendingFormat:@" · %.2f s", duration];
-        receive(ctx, encoding.UTF8String, summary.UTF8String);
+        receive(ctx, encoding.UTF8String, summary.UTF8String,
+            (unsigned int)round(fabs(size.width)), (unsigned int)round(fabs(size.height)), duration);
     }
 }
 

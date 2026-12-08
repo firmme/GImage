@@ -22,6 +22,9 @@ unsafe extern "C" {
     fn gi_wallpaper(pixels: *const u8, width: i32, height: i32, path: *const c_char) -> bool;
     fn gi_drag(view: *mut c_void, paths: *const *const c_char, len: usize) -> bool;
     fn gi_video_open(view: *mut c_void, path: *const c_char) -> *mut c_void;
+    fn gi_library_volume(path: *const c_char) -> i32;
+    fn gi_search_properties(path: *const c_char,
+        receive: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, i32), ctx: *mut c_void);
     fn gi_video_close(view: *mut c_void);
     fn gi_video_update(
         view: *mut c_void,
@@ -35,7 +38,7 @@ unsafe extern "C" {
     fn gi_video_seek(view: *mut c_void, time: f32);
     fn gi_video_metadata(
         path: *const c_char,
-        receive: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char),
+        receive: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, u32, u32, f64),
         ctx: *mut c_void,
     );
     fn gi_video_thumbnail(
@@ -235,12 +238,34 @@ impl Drop for Player {
     }
 }
 
+pub fn library_volume(path: &Path) -> i32 {
+    file_path(path).map_or(0, |path| unsafe { gi_library_volume(path.as_ptr()) })
+}
+
+pub fn search_properties(path: &Path, metadata: &mut gimage_catalog::SearchMetadata) {
+    unsafe extern "C" fn receive(ctx: *mut c_void, tags: *const c_char, note: *const c_char, rating: i32) {
+        let text = |value: *const c_char| {
+            (!value.is_null()).then(|| unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned())
+        };
+        let metadata = unsafe { &mut *ctx.cast::<gimage_catalog::SearchMetadata>() };
+        metadata.tags = text(tags);
+        metadata.note = text(note);
+        metadata.rating = (1..=5).contains(&rating).then_some(i64::from(rating));
+    }
+    if let Ok(path) = file_path(path) {
+        unsafe { gi_search_properties(path.as_ptr(), receive, std::ptr::from_mut(metadata).cast()); }
+    }
+}
+
 pub fn metadata(path: &Path) -> Option<crate::video::VideoMetadata> {
     use crate::video::VideoMetadata;
     unsafe extern "C" fn receive(
         ctx: *mut c_void,
         encoding: *const c_char,
         summary: *const c_char,
+        width: u32,
+        height: u32,
+        duration: f64,
     ) {
         let encoding = unsafe { CStr::from_ptr(encoding) }
             .to_string_lossy()
@@ -248,7 +273,9 @@ pub fn metadata(path: &Path) -> Option<crate::video::VideoMetadata> {
         let summary = unsafe { CStr::from_ptr(summary) }
             .to_string_lossy()
             .into_owned();
-        unsafe { *ctx.cast::<Option<VideoMetadata>>() = Some(VideoMetadata { encoding, summary }) };
+        let dimensions = (width > 0 && height > 0).then_some((width, height));
+        let duration_ms = (duration.is_finite() && duration > 0.0).then(|| (duration * 1000.0).round() as i64);
+        unsafe { *ctx.cast::<Option<VideoMetadata>>() = Some(VideoMetadata { encoding, summary, dimensions, duration_ms }) };
     }
     let path = file_path(path).ok()?;
     let mut output = None;
