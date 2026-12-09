@@ -1406,6 +1406,7 @@ mod tests {
             let root = tmp.path();
             write_file(&root.join("one.jpg"), 1);
             let other = write_file(&root.join("two.png"), 1);
+            let other_canonical = other.canonicalize().unwrap();
             let mut catalog = Catalog::open_in_memory().unwrap();
             let (folder_id, _) = index_folder(&mut catalog, root);
             let other_id = image_id(&catalog, folder_id, "two.png");
@@ -1429,7 +1430,10 @@ mod tests {
                 "canceled" => output.canceled = true,
                 "truncated" => output.truncated = true,
                 // An unreadable entry is named by path now, not by a bare counter.
-                _ => { output.errors = 1; output.unreadable.push(root.join("two.png")); }
+                _ => {
+                    output.errors = 1;
+                    output.unreadable.push(other_canonical);
+                }
             }
             let summary = catalog.sync_scan(folder_id, &output).unwrap();
             assert_eq!(summary.added, 1, "{reason}");
