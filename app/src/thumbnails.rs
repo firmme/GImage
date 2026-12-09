@@ -142,11 +142,15 @@ pub fn spawn_render_worker(core: Arc<AppCore>, rx: Receiver<Option<RenderRequest
                         });
                     }
                     Err(error) => {
+                        let missing = request.path.metadata().is_err_and(|error| {
+                            error.kind() == std::io::ErrorKind::NotFound
+                        });
                         core.emit(AppEvent::RenderFailed {
                             seq: request.seq,
                             kind: request.kind,
-                            id: request.id,
+                            path: request.path,
                             error: error.user_message(),
+                            missing,
                         });
                     }
                 }

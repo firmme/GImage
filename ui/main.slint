@@ -1,17 +1,17 @@
 import { Icon } from "icons.slint";
 import { Theme } from "theme.slint";
 import { App, ChildFolder, ConvertRow, FolderRow, FormatChip, GridRow, ImageCell, InboxFolderRow, LibraryRow, RenameRow, TaskRow } from "state.slint";
-import { BrowserPage } from "browser.slint";
+import { BrowserPage, BrowserStatusBar } from "browser.slint";
 import { EditorPage } from "editor.slint";
-import { TasksPage } from "tasks.slint";
+import { TasksPage, TaskNotice } from "tasks.slint";
 export { SettingsWindow } from "settings.slint";
 import { ConvertPage } from "convert.slint";
 import { RenamePage } from "rename.slint";
-import { ConfirmDialog, ExportDialog, InboxFolderMoveDialog } from "dialogs.slint";
+import { ConfirmDialog, ExportDialog, InboxFolderMoveDialog, TransferDialog } from "dialogs.slint";
 
 import { TitleBar, ToolboxPanel, CardSizePanel } from "titlebar.slint";
 import { SearchFilterPanel } from "search.slint";
-import { AppButton, TextField, WindowOutline } from "widgets.slint";
+import { AppButton, IconButton, TextField, WindowOutline } from "widgets.slint";
 
 component Toast inherits Rectangle {
     in property <string> message;
@@ -25,7 +25,7 @@ component Toast inherits Rectangle {
 
     toast-text := Text {
         x: 14px;
-        width: parent.width - 28px;
+        width: parent.width - 46px;
         height: parent.height;
         text: root.message;
         color: root.error ? #ffb4b4 : Theme.text;
@@ -34,8 +34,12 @@ component Toast inherits Rectangle {
         wrap: word-wrap;
     }
 
-    ta := TouchArea {
-        mouse-cursor: pointer;
+    IconButton {
+        x: parent.width - 28px;
+        y: (parent.height - self.height) / 2;
+        side: 24px;
+        icon: "close";
+        tip: "关闭提示";
         clicked => { App.toast-message = ""; }
     }
 }
@@ -75,6 +79,10 @@ export component MainWindow inherits Window {
         key-pressed(event) => {
             if (App.file-rename != "") {
                 if (event.text == Key.Escape) { App.file-rename = ""; return accept; }
+                return reject;
+            }
+            if (App.transfer-open) {
+                if (event.text == Key.Escape) { App.transfer-choice(0, false); return accept; }
                 return reject;
             }
             if (App.inbox-move-open && event.text == Key.Escape) { App.inbox-folder-move-choice(0); return accept; }
@@ -184,6 +192,7 @@ export component MainWindow inherits Window {
                 vertical-stretch: 1;
                 fullscreen-requested => { root.toggle-fullscreen(); }
             }
+            if App.page == 0 && !App.fullscreen: BrowserStatusBar { width: app-root.width; }
             if App.page == 2: EditorPage { vertical-stretch: 1; }
             if App.page == 3: TasksPage { vertical-stretch: 1; }
             if App.page == 5: ConvertPage { vertical-stretch: 1; }
@@ -227,6 +236,7 @@ export component MainWindow inherits Window {
             width: app-root.width;
             height: app-root.height;
         }
+        if App.transfer-open: TransferDialog { width: app-root.width; height: app-root.height; }
         if App.inbox-move-open: InboxFolderMoveDialog { width: app-root.width; height: app-root.height; }
         if App.smb-open: Rectangle {
             background: #00000065;
@@ -246,8 +256,9 @@ export component MainWindow inherits Window {
                         spacing: 10px;
                         Text { text: "添加 SMB 资源库"; color: Theme.text; font-weight: 600; }
                         address := TextField {
-                            placeholder: "smb://服务器/共享名";
+                            placeholder: App.macos ? "smb://服务器/共享名/子目录" : "smb://服务器/共享名";
                             field-label: "SMB 地址";
+                            show-placeholder-on-focus: true;
                             init => { self.focus(); }
                             accepted => { if (!App.smb-pending && self.text != "") { App.add-smb-library(self.text); } }
                         }
@@ -331,10 +342,16 @@ export component MainWindow inherits Window {
             }
         }
         if !root.window-maximized && !App.fullscreen: WindowOutline { width: parent.width; height: parent.height; }
+        notice := TaskNotice {
+            visible: App.task-notice-open;
+            x: app-root.width - self.width - 18px;
+            y: app-root.height - self.height - (App.page == 0 && !App.fullscreen ? 40px : 18px);
+        }
         if App.toast-message != "" && !App.toast-in-settings: Toast {
-            width: min(self.error ? 760px : 560px, app-root.width - 48px);
-            x: (app-root.width - self.width) / 2;
-            y: app-root.height - self.height - 18px;
+            width: min(self.error ? 560px : 360px, app-root.width - 48px);
+            x: app-root.width - self.width - 18px;
+            y: App.task-notice-open ? notice.y - self.height - 8px
+                : app-root.height - self.height - (App.page == 0 && !App.fullscreen ? 40px : 18px);
             message: App.toast-message;
             error: App.toast-error;
         }

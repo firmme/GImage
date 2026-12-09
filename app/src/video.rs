@@ -478,6 +478,7 @@ mod win {
             .map(|value| (value * scale).round() as i32);
             let hidden = rect[2] <= 1
                 || rect[3] <= 1
+                || app.get_transfer_open()
                 || app.get_confirm_open()
                 || app.get_export_open()
                 || app.get_toolbar_menu_open()

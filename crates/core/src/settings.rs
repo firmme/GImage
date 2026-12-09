@@ -49,6 +49,32 @@ pub enum FolderSort {
     ModifiedAscending,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExternalDropAction {
+    #[default]
+    Ask,
+    Copy,
+    Move,
+}
+
+impl ExternalDropAction {
+    pub fn from_index(index: i32) -> Self {
+        match index {
+            1 => Self::Copy,
+            2 => Self::Move,
+            _ => Self::Ask,
+        }
+    }
+
+    pub fn index(self) -> i32 {
+        match self {
+            Self::Ask => 0,
+            Self::Copy => 1,
+            Self::Move => 2,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchDirectory {
     pub path: PathBuf,
@@ -88,6 +114,7 @@ pub struct Settings {
     pub hidden_assets: BTreeSet<PathBuf>,
     pub file_menu_positions: [u8; 3],
     pub explorer_menu_enabled: bool,
+    pub external_drop_action: ExternalDropAction,
     pub favorite_formats: Vec<String>,
 }
 
@@ -118,6 +145,7 @@ impl Default for Settings {
             hidden_assets: BTreeSet::new(),
             file_menu_positions: [0, 0, 1],
             explorer_menu_enabled: false,
+            external_drop_action: ExternalDropAction::Ask,
             favorite_formats: Vec::new(),
         }
     }

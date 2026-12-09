@@ -2,12 +2,125 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreServices/CoreServices.h>
 #import <ImageIO/ImageIO.h>
+#import <NetFS/NetFS.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/runtime.h>
+#include <netdb.h>
 #include <stdbool.h>
 
 static NSURL *url(const char *path) {
     return [NSURL fileURLWithFileSystemRepresentation:path isDirectory:NO relativeToURL:nil];
+}
+
+static NSSet<NSString *> *smb_host_addresses(NSString *host) {
+    if ([host hasPrefix:@"["] && [host hasSuffix:@"]"]) {
+        host = [host substringWithRange:NSMakeRange(1, host.length - 2)];
+    }
+    struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM };
+    struct addrinfo *addresses = NULL;
+    if (getaddrinfo(host.UTF8String, NULL, &hints, &addresses) != 0) return [NSSet set];
+
+    NSMutableSet<NSString *> *result = [NSMutableSet set];
+    for (struct addrinfo *entry = addresses; entry; entry = entry->ai_next) {
+        char address[NI_MAXHOST];
+        if (getnameinfo(entry->ai_addr, entry->ai_addrlen, address, sizeof(address),
+                        NULL, 0, NI_NUMERICHOST) == 0) {
+            [result addObject:[NSString stringWithUTF8String:address]];
+        }
+    }
+    freeaddrinfo(addresses);
+    return result;
+}
+
+static NSString *mounted_smb_path(NSURL *share, NSString *name) {
+    NSMutableArray<NSURL *> *aliases = [NSMutableArray array];
+    NSMutableArray<NSString *> *aliasPaths = [NSMutableArray array];
+    for (NSURL *volume in [NSFileManager.defaultManager mountedVolumeURLsIncludingResourceValuesForKeys:
+        @[NSURLVolumeURLForRemountingKey] options:0]) {
+        NSURL *remote = [volume resourceValuesForKeys:@[NSURLVolumeURLForRemountingKey]
+            error:NULL][NSURLVolumeURLForRemountingKey];
+        if (![remote isKindOfClass:NSURL.class] || ![remote.scheme.lowercaseString isEqualToString:@"smb"] ||
+            !remote.host || (remote.port ?: @445).intValue != (share.port ?: @445).intValue ||
+            remote.pathComponents.count < 2 ||
+            [remote.pathComponents[1] caseInsensitiveCompare:name] != NSOrderedSame) continue;
+
+        if ([remote.host caseInsensitiveCompare:share.host] == NSOrderedSame) return volume.path;
+        [aliases addObject:remote];
+        [aliasPaths addObject:volume.path];
+    }
+
+    if (aliases.count == 0) return nil;
+    NSSet<NSString *> *requested = smb_host_addresses(share.host);
+    if (requested.count == 0) return nil;
+
+    NSString *matched = nil;
+    for (NSUInteger index = 0; index < aliases.count; ++index) {
+        if (![requested intersectsSet:smb_host_addresses(aliases[index].host)]) continue;
+        // Leave account selection to NetFS when several mounted sessions match an alias.
+        if (matched) return nil;
+        matched = aliasPaths[index];
+    }
+    return matched;
+}
+
+int gi_mount_smb(const char *address, void (*receive)(void *, const char *), void *context) {
+    @autoreleasepool {
+        NSString *text = [NSString stringWithUTF8String:address];
+        NSMutableCharacterSet *allowed = [NSCharacterSet.URLFragmentAllowedCharacterSet mutableCopy];
+        [allowed addCharactersInString:@"%[]"];
+        NSURLComponents *components = [NSURLComponents componentsWithString:
+            [text stringByAddingPercentEncodingWithAllowedCharacters:allowed]];
+        if (![components.scheme.lowercaseString isEqualToString:@"smb"] ||
+            components.host.length == 0 || components.user || components.password ||
+            components.query || components.fragment) return -EINVAL;
+
+        NSMutableArray<NSString *> *parts = [NSMutableArray array];
+        for (NSString *encoded in [components.percentEncodedPath componentsSeparatedByString:@"/"]) {
+            if (encoded.length == 0) continue;
+            NSString *part = encoded.stringByRemovingPercentEncoding;
+            if (!part || [part isEqualToString:@"."] || [part isEqualToString:@".."] ||
+                !part.fileSystemRepresentation ||
+                [part rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/\\"]].location != NSNotFound ||
+                [part rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound) return -EINVAL;
+            [parts addObject:part];
+        }
+        if (parts.count == 0) return -EINVAL;
+        components.path = [@"/" stringByAppendingString:parts.firstObject];
+        NSURL *share = components.URL;
+        if (!share) return -EINVAL;
+
+        NSString *mounted = mounted_smb_path(share, parts.firstObject);
+        if (!mounted) {
+            CFArrayRef mountpoints = NULL;
+            NSMutableDictionary *options = [@{(__bridge NSString *)kNAUIOptionKey:
+                (__bridge NSString *)kNAUIOptionAllowUI} mutableCopy];
+            int status = NetFSMountURLSync((__bridge CFURLRef)share, NULL, NULL, NULL,
+                (__bridge CFMutableDictionaryRef)options, NULL, &mountpoints);
+            NSArray<NSString *> *paths = CFBridgingRelease(mountpoints);
+            if (status != 0 && status != EEXIST) return status;
+            mounted = paths.firstObject ?: mounted_smb_path(share, parts.firstObject);
+            if (!mounted) return status ?: ENOENT;
+        }
+        for (NSUInteger i = 1; i < parts.count; ++i) {
+            mounted = [mounted stringByAppendingPathComponent:parts[i]];
+        }
+        const char *path = mounted.fileSystemRepresentation;
+        if (!path) return -EINVAL;
+        receive(context, path);
+        return 0;
+    }
+}
+
+bool gi_drop_point(void *native_view, float *x, float *y) {
+    NSView *view = (__bridge NSView *)native_view;
+    NSWindow *window = view.window;
+    if (!window) return false;
+    NSPoint point = [view convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil];
+    NSRect bounds = view.bounds;
+    if (!NSPointInRect(point, bounds)) return false;
+    *x = point.x - NSMinX(bounds);
+    *y = view.isFlipped ? point.y - NSMinY(bounds) : NSMaxY(bounds) - point.y;
+    return true;
 }
 
 int gi_library_volume(const char *path) {
@@ -16,6 +129,7 @@ int gi_library_volume(const char *path) {
             NSURLVolumeIsLocalKey, NSURLVolumeIsInternalKey, NSURLVolumeIsRemovableKey
         ] error:NULL];
         if ([volume[NSURLVolumeIsLocalKey] isEqual:@NO]) return 1;
+        if (!volume[NSURLVolumeIsLocalKey] || !volume[NSURLVolumeIsInternalKey]) return -1;
         if ([volume[NSURLVolumeIsInternalKey] isEqual:@NO]) {
             return [volume[NSURLVolumeIsRemovableKey] boolValue] ? 2 : 3;
         }

@@ -22,6 +22,12 @@ unsafe extern "C" {
     fn gi_wallpaper(pixels: *const u8, width: i32, height: i32, path: *const c_char) -> bool;
     fn gi_drag(view: *mut c_void, paths: *const *const c_char, len: usize) -> bool;
     fn gi_video_open(view: *mut c_void, path: *const c_char) -> *mut c_void;
+    fn gi_mount_smb(
+        address: *const c_char,
+        receive: unsafe extern "C" fn(*mut c_void, *const c_char),
+        context: *mut c_void,
+    ) -> i32;
+    fn gi_drop_point(view: *mut c_void, x: *mut f32, y: *mut f32) -> bool;
     fn gi_library_volume(path: *const c_char) -> i32;
     fn gi_search_properties(path: *const c_char,
         receive: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, i32), ctx: *mut c_void);
@@ -189,6 +195,7 @@ impl Player {
         ];
         let hidden = rect[2] <= 1.0
             || rect[3] <= 1.0
+            || app.get_transfer_open()
             || app.get_confirm_open()
             || app.get_export_open()
             || app.get_toolbar_menu_open()
@@ -238,8 +245,39 @@ impl Drop for Player {
     }
 }
 
+pub fn drop_point(window: &slint::Window) -> Option<(f32, f32)> {
+    let view = ns_view(window)?;
+    let (mut x, mut y) = (0.0, 0.0);
+    unsafe { gi_drop_point(view, &mut x, &mut y) }.then_some((x, y))
+}
+
+pub fn mount_smb(address: &str) -> Result<PathBuf, String> {
+    unsafe extern "C" fn receive(context: *mut c_void, path: *const c_char) {
+        let path = unsafe { CStr::from_ptr(path) };
+        let result = unsafe { &mut *context.cast::<PathBuf>() };
+        *result = PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes()));
+    }
+    let address = CString::new(address.trim()).map_err(|_| "SMB 地址无效。")?;
+    let mut path = PathBuf::new();
+    let status = unsafe { gi_mount_smb(address.as_ptr(), receive, (&raw mut path).cast()) };
+    match status {
+        0 => path.canonicalize().ok().filter(|path| path.is_dir())
+            .ok_or_else(|| "共享已连接，但无法访问指定目录。".into()),
+        code if code == -libc::EINVAL =>
+            Err("请输入 smb://服务器/共享名，也可以在共享名后加子目录。".into()),
+        -128 => Err("已取消 SMB 连接。".into()),
+        libc::EACCES | libc::EAUTH =>
+            Err(format!("SMB 登录失败（系统错误 {status}）。请检查共享账号和访问权限。")),
+        libc::ETIMEDOUT | libc::EHOSTUNREACH | libc::ENETUNREACH | libc::ECONNREFUSED =>
+            Err(format!("无法连接 SMB 服务器（系统错误 {status}）。请检查局域网连接和服务器地址。")),
+        libc::EEXIST =>
+            Err("系统报告该 SMB 共享已挂载。可以在资源库中选择 Finder 已挂载的共享目录。".into()),
+        code => Err(format!("无法连接 SMB 共享（系统错误 {code}）。请检查地址、网络和访问权限。")),
+    }
+}
+
 pub fn library_volume(path: &Path) -> i32 {
-    file_path(path).map_or(0, |path| unsafe { gi_library_volume(path.as_ptr()) })
+    file_path(path).map_or(-1, |path| unsafe { gi_library_volume(path.as_ptr()) })
 }
 
 pub fn search_properties(path: &Path, metadata: &mut gimage_catalog::SearchMetadata) {

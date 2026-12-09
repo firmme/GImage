@@ -69,7 +69,6 @@ pub struct DirectoryStats {
 pub enum AppEvent {
     LibraryTreeReady { serial: u64, rows: Vec<crate::LibraryRow>, paths: Vec<PathBuf>, libraries: Vec<crate::LibraryRow> },
     LibraryValidated { smb: bool, result: Result<PathBuf, String> },
-    FolderMetadataReady { revision: u64, folders: Vec<ChildFolderInfo> },
     TreeBranchesReady { serial: u64, branches: Vec<PathBuf> },
     FileOperationFinished {
         generation: u64,
@@ -98,6 +97,7 @@ pub enum AppEvent {
         token: u64,
         items: Result<Vec<crate::core::TaskItem>, String>,
     },
+    OpenFileFailed { generation: u64, path: PathBuf, error: String, missing: bool },
     CopyImage(Result<RgbaImage, String>),
     EditSaved { id: i64, result: Result<(), String> },
     AssetDetailsReady { revision: u64, details: crate::util::AssetDetails },
@@ -151,8 +151,9 @@ pub enum AppEvent {
     RenderFailed {
         seq: u64,
         kind: RenderKind,
-        id: i64,
+        path: PathBuf,
         error: String,
+        missing: bool,
     },
     Task(TaskSnapshot),
     Toast {

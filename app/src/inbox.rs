@@ -1,4 +1,5 @@
 use super::*;
+use crate::events::ChildFolderInfo;
 use crate::core::FolderSession;
 use crate::intake_watch::{self, Asset, Configure, WatchSnapshot, WatchStatus};
 use crate::transfer::FileOperationResult;
@@ -751,6 +752,8 @@ fn build_inbox_session(
     filter.directory_prefix = filter.directory_prefix
         .filter(|prefix| show_descendants && children.contains_key(prefix));
     for file in &files {
+        // Hidden assets count toward neither the badge nor the covers, as in the library browser.
+        if filter.excluded_paths.contains(&file.path) { continue; }
         let Some(child) = file.path.strip_prefix(&path).ok().and_then(|relative| {
             (relative.components().count() > 1)
                 .then(|| path.join(relative.components().next().unwrap()))
@@ -759,7 +762,7 @@ fn build_inbox_session(
         };
         if let Some((count, covers)) = children.get_mut(&child) {
             *count = count.saturating_add(1);
-            if covers.len() < 4 && !filter.excluded_paths.contains(&file.path) {
+            if covers.len() < 4 {
                 covers.push(file.clone());
             }
         }
@@ -1361,5 +1364,43 @@ mod tests {
         );
         assert_eq!(std::fs::read(&result.moves[0].1).unwrap(), b"incoming");
         assert!(!collision.exists());
+    }
+}
+
+#[cfg(test)]
+mod child_folder_tests {
+    use super::*;
+
+    #[test]
+    fn hidden_inbox_assets_are_left_out_of_child_folder_counts() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let day = root.join("day");
+        std::fs::create_dir(&day).unwrap();
+        let (event_tx, event_rx) = crossbeam_channel::unbounded();
+        let (thumb_tx, _thumb_rx) = crossbeam_channel::unbounded();
+        let (render_tx, _render_rx) = crossbeam_channel::unbounded();
+        let (probe_tx, _probe_rx) = crossbeam_channel::unbounded();
+        let core = AppCore::new(
+            Arc::new(gimage_engine::RustImageEngine::new(Default::default())),
+            Arc::new(gimage_cache::ThumbnailCache::new(data.path().join("cache"), 1024 * 1024).unwrap()),
+            Catalog::open_in_memory().unwrap(), Settings::default(),
+            event_tx, event_rx, thumb_tx, render_tx, probe_tx, data.path().to_owned(),
+        );
+        let asset = |name: &str| Asset {
+            path: day.join(name),
+            source: root.clone(),
+            version: (1, std::time::UNIX_EPOCH),
+        };
+        let filter = ImageFilter { excluded_paths: vec![day.join("hidden.png")], ..Default::default() };
+        let (_, _, children, _) = build_inbox_session(
+            &core, root.clone(), vec![asset("shown.png"), asset("hidden.png")],
+            SortSpec::default(), filter, true, false,
+        ).unwrap();
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].media, 1);
+        assert_eq!(children[0].covers.len(), 1);
+        assert!(children[0].covers[0].path.ends_with("shown.png"));
     }
 }

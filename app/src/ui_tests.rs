@@ -752,7 +752,7 @@ fn right_click_on_folder_dispatches_directory_actions() {
 }
 
 #[test]
-fn directory_scan_combines_children_at_configured_depth_without_recording_navigation() {
+fn full_directory_scan_counts_all_children_and_limits_only_the_browser_view() {
     use crate::events::AppEvent;
     use std::time::Duration;
 
@@ -760,10 +760,11 @@ fn directory_scan_combines_children_at_configured_depth_without_recording_naviga
     let root = temp.path().join("gallery");
     let first = root.join("first");
     let second = root.join("second");
-    std::fs::create_dir_all(first.join("nested").join("too-deep")).unwrap();
+    let deep = (0..35).fold(first.join("nested"), |path, _| path.join("level"));
+    std::fs::create_dir_all(&deep).unwrap();
     std::fs::create_dir_all(&second).unwrap();
     std::fs::write(first.join("nested").join("photo.png"), b"image").unwrap();
-    std::fs::write(first.join("nested").join("too-deep").join("excluded.png"), b"image").unwrap();
+    std::fs::write(deep.join("deep.png"), b"image").unwrap();
     std::fs::write(second.join("clip.mp4"), b"video").unwrap();
     let root = root.canonicalize().unwrap();
     let (event_tx, event_rx) = crossbeam_channel::unbounded();
@@ -778,27 +779,75 @@ fn directory_scan_combines_children_at_configured_depth_without_recording_naviga
         temp.path().to_owned(),
     ));
 
-    let scan_names = |path, record_recent| {
+    let scan_names = |path, record_recent, query: &str| {
         let generation = actions::begin_scan(
-            &core, path, Default::default(), Default::default(), false, record_recent,
+            &core, path, Default::default(), gimage_core::ImageFilter {
+                query: query.into(), ..Default::default()
+            }, false, record_recent, 0,
         );
+        let mut children = Vec::new();
+        let mut names = Vec::new();
         loop {
             match event_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
-                AppEvent::PageReady { generation: ready, items, .. } if ready == generation => {
-                    let mut names: Vec<_> = items.into_iter().map(|item| item.file_name).collect();
-                    names.sort();
-                    break names;
+                AppEvent::DirectoryContents { generation: ready, children: found, .. } if ready == generation => {
+                    children = found;
                 }
-                AppEvent::ScanFinished { report: Err(error), .. } => panic!("{error}"),
+                AppEvent::PageReady { generation: ready, items, .. } if ready == generation => {
+                    names = items.into_iter().map(|item| item.file_name).collect();
+                    names.sort();
+                }
+                AppEvent::ScanFinished { generation: ready, report } if ready == generation => {
+                    break (names, children, report.unwrap());
+                }
                 _ => {}
             }
         }
     };
-    assert_eq!(scan_names(root.clone(), true), ["clip.mp4", "photo.png"]);
-    assert_eq!(scan_names(root.join("second"), false), ["clip.mp4"]);
+    let (visible, children, report) = scan_names(root.clone(), true, "");
+    assert_eq!(visible, ["clip.mp4", "photo.png"]);
+    assert_eq!(report.total, 3);
+    assert!(report.max_image_depth > 32);
+    assert_eq!(children[0].media, 2);
+    assert!(children[0].covers.iter().any(|file| file.path.ends_with("deep.png")));
+    assert_eq!(scan_names(root.clone(), false, "deep").0, ["deep.png"]);
+    assert_eq!(scan_names(root.join("second"), false, "").0, ["clip.mp4"]);
     let recent = core.catalog.lock().recent_folders().unwrap();
     assert_eq!(recent.len(), 1);
     assert_eq!(recent[0].path, root);
+
+    // The display level only filters the child assets; counts and covers keep
+    // covering every level, so a hidden-depth view still describes the folders.
+    let (events, events_rx) = crossbeam_channel::unbounded();
+    let (thumbs, _thumb_rx) = crossbeam_channel::unbounded();
+    let (renders, _render_rx) = crossbeam_channel::unbounded();
+    let (probes, _probe_rx) = crossbeam_channel::unbounded();
+    let flat = Arc::new(AppCore::new(
+        Arc::new(RustImageEngine::new(EngineOptions::default())),
+        Arc::new(ThumbnailCache::new(temp.path().join("cache-flat"), 1024 * 1024).unwrap()),
+        Catalog::open_in_memory().unwrap(), Settings { recursive_scan: false, ..Default::default() },
+        events, events_rx.clone(), thumbs, renders, probes, temp.path().to_owned(),
+    ));
+    let generation = actions::begin_scan(
+        &flat, root.clone(), Default::default(), Default::default(), false, false, 0,
+    );
+    let mut flat_children = Vec::new();
+    let mut flat_names = Vec::new();
+    loop {
+        match events_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            AppEvent::DirectoryContents { generation: ready, children: found, .. } if ready == generation => {
+                flat_children = found;
+            }
+            AppEvent::PageReady { generation: ready, items, .. } if ready == generation => {
+                flat_names = items.into_iter().map(|item| item.file_name).collect();
+            }
+            AppEvent::ScanFinished { generation: ready, .. } if ready == generation => break,
+            _ => {}
+        }
+    }
+    assert!(flat_names.is_empty(), "{flat_names:?}");
+    assert_eq!(flat_children.len(), 2);
+    assert_eq!(flat_children[0].media, 2);
+    assert!(flat_children[0].covers.iter().any(|file| file.path.ends_with("deep.png")));
 }
 
 #[test]
@@ -845,7 +894,7 @@ fn browser_shares_a_grid_and_selection_for_folders_and_files() {
     });
     core.emit(crate::events::AppEvent::DirectoryContents {
         generation: 0,
-        children: vec![crate::util::child_folder_info(folder.clone(), &Settings::default(), false, &Default::default())],
+        children: vec![crate::util::scan_child_folder_info(folder.clone(), &Settings::default(), false)],
         descendants: false,
         sort: gimage_core::FolderSort::default(),
     });
@@ -975,7 +1024,7 @@ fn browser_shares_a_grid_and_selection_for_folders_and_files() {
 
     core.emit(crate::events::AppEvent::DirectoryContents {
         generation: 0,
-        children: vec![crate::util::child_folder_info(folder.clone(), &Settings::default(), false, &Default::default())],
+        children: vec![crate::util::scan_child_folder_info(folder.clone(), &Settings::default(), false)],
         descendants: true,
         sort: gimage_core::FolderSort::default(),
     });
@@ -1562,4 +1611,155 @@ fn folder_cards_offer_drag_and_sub_assets_splitter_resizes() {
     assert_eq!(app.get_media_grid_bottom() - app.get_media_grid_top(), browser_height);
     ElementHandle::find_by_accessible_label(&window, "展开子素材").next().unwrap().mock_single_click(Button::Left);
     assert!(!app.get_child_assets_collapsed());
+}
+
+#[test]
+fn task_status_opens_its_popover_and_links_to_the_tasks_page() {
+    let window = window();
+    let app = window.global::<App>();
+    app.set_active_tasks(2);
+    app.set_task_progress(0.5);
+    let page = Rc::new(RefCell::new(None));
+    let received = Rc::clone(&page);
+    app.on_page_requested(move |value| *received.borrow_mut() = Some(value));
+    ElementHandle::find_by_accessible_label(&window, "2 个任务进行中")
+        .next().unwrap().mock_single_click(Button::Left);
+    ElementHandle::find_by_accessible_label(&window, "查看全部")
+        .next().unwrap().mock_single_click(Button::Left);
+    assert_eq!(*page.borrow(), Some(3));
+}
+
+#[test]
+fn transfer_dialog_passes_copy_move_and_cancel_to_the_drop_handler() {
+    let window = window();
+    let app = window.global::<App>();
+    app.set_transfer_destination("/local/gallery".into());
+    app.set_transfer_count(2);
+    let choice = Rc::new(RefCell::new(None));
+    let received = Rc::clone(&choice);
+    app.on_transfer_choice(move |mode, remember| *received.borrow_mut() = Some((mode, remember)));
+
+    for (label, mode) in [("复制", 1), ("移动", 2), ("取消", 0)] {
+        app.set_transfer_open(true);
+        ElementHandle::find_by_accessible_label(&window, label)
+            .next().unwrap().mock_single_click(Button::Left);
+        assert_eq!(*choice.borrow(), Some((mode, false)));
+        app.set_transfer_open(false);
+    }
+
+    app.set_transfer_open(true);
+    ElementHandle::find_by_accessible_label(&window, "以后都不询问")
+        .find(|element| element.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::Checkbox))
+        .unwrap().mock_single_click(Button::Left);
+    ElementHandle::find_by_accessible_label(&window, "复制")
+        .next().unwrap().mock_single_click(Button::Left);
+    assert_eq!(*choice.borrow(), Some((1, true)));
+}
+
+#[test]
+fn refresh_keeps_the_visible_grid_and_replaces_external_renames() {
+    use std::time::{Duration, Instant};
+
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("gallery");
+    std::fs::create_dir(&folder).unwrap();
+    let folder = folder.canonicalize().unwrap();
+    let old = folder.join("old.png");
+    std::fs::write(&old, b"test asset").unwrap();
+    let mut catalog = Catalog::open_in_memory().unwrap();
+    let id = catalog.upsert_folder(&folder).unwrap();
+    let scan = scan_folder(&folder, &ScanOptions::default(), &CancellationToken::new(), |_| {}).unwrap();
+    catalog.sync_scan(id, &scan).unwrap();
+    let items = catalog.images_page(id, &Default::default(), &Default::default(), 0, 10).unwrap().items;
+    let (event_tx, event_rx) = crossbeam_channel::unbounded();
+    let (thumb_tx, _thumb_rx) = crossbeam_channel::unbounded();
+    let (render_tx, _render_rx) = crossbeam_channel::unbounded();
+    let (probe_tx, _probe_rx) = crossbeam_channel::unbounded();
+    let core = Arc::new(AppCore::new(
+        Arc::new(RustImageEngine::new(EngineOptions::default())),
+        Arc::new(ThumbnailCache::new(temp.path().join("cache"), 1024 * 1024).unwrap()),
+        catalog, Settings::default(), event_tx, event_rx, thumb_tx, render_tx, probe_tx,
+        temp.path().to_owned(),
+    ));
+    core.set_session(Some(crate::core::FolderSession {
+        id, generation: 0, path: folder.clone(), sort: Default::default(),
+        filter: Default::default(), total: 1, temporary_catalog: None,
+    }));
+    let window = window();
+    let mut state = ui::UiState::new(Arc::clone(&core), &window);
+    let app = window.global::<App>();
+    app.set_folder_path(folder.to_string_lossy().as_ref().into());
+    core.emit(crate::events::AppEvent::PageReady { generation: 0, offset: 0, total: 1, items });
+    state.tick();
+
+    let queue: ui::ActionQueue = Rc::new(RefCell::new(Default::default()));
+    ui::wire(&window, Rc::clone(&queue));
+    let cell = || app.get_grid_rows().row_data(0).unwrap().cells;
+    let old_cells = cell();
+    let refresh = |state: &mut ui::UiState| {
+        app.invoke_refresh();
+        loop {
+            let Some(action) = queue.borrow_mut().pop_front() else { break };
+            action(state);
+        }
+        assert!(app.get_scanning());
+        assert_eq!(cell().row_data(0).unwrap().name, "old.png");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.get_scanning() {
+            assert!(Instant::now() < deadline, "rescan did not finish");
+            state.tick();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    refresh(&mut state);
+    assert_eq!(cell(), old_cells, "unchanged assets should keep their grid model");
+
+    std::fs::rename(&old, folder.join("new.png")).unwrap();
+    refresh(&mut state);
+    assert_eq!(app.get_total_images(), 1);
+    assert_eq!(cell().row_data(0).unwrap().name, "new.png");
+}
+
+#[test]
+fn browser_status_bar_spans_the_window_below_both_sidebars() {
+    let window = window();
+    let app = window.global::<App>();
+    app.set_folder_path("/素材".into());
+    app.set_total_images(3);
+    app.set_marked_count(2);
+    for macos in [true, false] {
+        app.set_macos(macos);
+        app.set_windows(!macos);
+        for (left, right) in [(true, true), (false, true), (true, false), (false, false)] {
+            app.set_browser_left_open(left);
+            app.set_browser_right_open(right);
+            let status = ElementHandle::find_by_accessible_label(&window, "状态栏")
+                .next().expect("browsing should show a status bar");
+            let position = status.absolute_position();
+            let size = status.size();
+            assert_eq!(position.x, 0.0);
+            assert_eq!(size.width, 1360.0);
+            assert_eq!(size.height, 26.0);
+            assert_eq!(position.y + size.height, 860.0);
+            assert_eq!(app.get_media_grid_bottom(), position.y);
+        }
+    }
+    let task = ElementHandle::find_by_accessible_label(&window, "任务状态").next().unwrap();
+    let sidebar = ElementHandle::find_by_accessible_label(&window, "显示右侧信息栏").next().unwrap();
+    assert_eq!(task.size(), sidebar.size());
+    let ring = ElementHandle::find_by_element_id(&window, "TaskStatus::ring").next().unwrap();
+    assert_eq!(ring.size().width, 17.0);
+    app.set_page(1);
+    assert!(ElementHandle::find_by_accessible_label(&window, "状态栏").next().is_none());
+}
+
+#[test]
+fn empty_sidebar_shows_section_names_without_resize_handles() {
+    let window = window();
+    let app = window.global::<App>();
+    app.set_browser_left_open(true);
+    for label in ["最近打开", "待收录", "资源库", "暂无资源库"] {
+        assert!(ElementHandle::find_by_accessible_label(&window, label).next().is_some(), "{label}");
+    }
+    assert!(ElementHandle::find_by_element_id(&window, "SectionResize::grab").next().is_none());
 }

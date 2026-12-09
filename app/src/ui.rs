@@ -14,7 +14,7 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use crate::actions;
 use crate::core::{AppCore, ExportEdits, TaskItem, ThumbRequest, ThumbTarget};
-use crate::events::{AppEvent, ChildFolderInfo, RenderKind, TaskSnapshot};
+use crate::events::{AppEvent, RenderKind, TaskSnapshot};
 use crate::folder_watch::FolderChanges;
 use crate::marks::{self, Draft};
 use crate::preview_buffer::PREVIEW_EDGE;
@@ -97,6 +97,11 @@ enum EditorDestination {
     Exit,
 }
 
+const SCAN_TASK: u64 = u64::MAX;
+const THUMBNAIL_TASK: u64 = u64::MAX - 1;
+const UPDATE_CHECK_TASK: u64 = u64::MAX - 2;
+const UPDATE_DOWNLOAD_TASK: u64 = u64::MAX - 3;
+
 pub struct UiState {
     pub core: Arc<AppCore>,
     ui: MainWindow,
@@ -119,6 +124,10 @@ pub struct UiState {
     saving: Option<i64>,
     save_destination: Option<EditorDestination>,
     tasks: Vec<TaskSnapshot>,
+    thumbnail_progress: Option<crate::core::ThumbnailProgress>,
+    task_check_until: Option<Instant>,
+    important_task: Option<u64>,
+    task_notice_until: Option<Instant>,
     pending_confirm: Option<PendingConfirm>,
     toast_until: Option<Instant>,
     pending_edit_render: Option<Instant>,
@@ -167,6 +176,10 @@ impl UiState {
             saving: None,
             save_destination: None,
             tasks: Vec::new(),
+            thumbnail_progress: None,
+            task_check_until: None,
+            important_task: None,
+            task_notice_until: None,
             pending_confirm: None,
             toast_until: None,
             pending_edit_render: None,
@@ -221,6 +234,7 @@ impl UiState {
         app.set_settings_concurrency(settings.concurrency as i32);
         app.set_settings_mem_mb(settings.memory_cache_mb as i32);
         app.set_settings_disk_mb(settings.disk_cache_mb as i32);
+        app.set_settings_external_drop(settings.external_drop_action.index());
         app.set_settings_recursive(settings.recursive_scan);
         app.set_scan_depth_limit(i32::from(settings.effective_scan_depth()));
         let [browse, convert, rename] = settings.file_menu_positions.map(i32::from);
@@ -835,7 +849,6 @@ impl UiState {
 
         self.browser.folder_covers.clear();
         self.browser.child_folder_model.set_vec(Vec::new());
-        self.cancel_folder_metadata();
         self.browser.visible_folders = 0..0;
         if let Some(app) = self.app() {
             app.set_preview_id(-1);
@@ -854,6 +867,7 @@ impl UiState {
             app.set_child_assets_collapsed(false);
             app.set_temporary_browser(false);
             app.set_inbox_path("".into());
+            app.set_scan_in_place(false);
             app.set_scanning(true);
             app.set_scan_status("正在扫描文件夹…".into());
             search_ui::restore(&app, "");
@@ -865,7 +879,8 @@ impl UiState {
             app.set_can_load_more(false);
             app.set_grid_rows(ModelRc::new(self.browser.rows.clone()));
         }
-        self.generation = actions::begin_scan(&self.core, path, self.browser.sort.clone(), self.browser.filter.clone(), self.ui.global::<App>().get_show_hidden_assets(), new_root);
+        self.generation = actions::begin_scan(&self.core, path, self.browser.sort.clone(), self.browser.filter.clone(), self.ui.global::<App>().get_show_hidden_assets(), new_root, 0);
+        self.start_scan_task();
         self.page = 0;
         if let Some(app) = self.app() { app.set_page(0); }
     }
@@ -877,6 +892,7 @@ impl UiState {
         let now = Instant::now();
         self.tick_conversion(now);
         self.tick_rename(now);
+        self.tick_task_status(now);
         // Keep pending changes while the user is previewing or editing, or
         // while a scan is already reconciling the folder.
         if self.page == 0
@@ -941,7 +957,6 @@ impl UiState {
                 self.finish_library_tree(serial, rows, paths, libraries);
                 self.sync_settings_window();
             }
-            AppEvent::FolderMetadataReady { revision, folders } => self.finish_folder_metadata(revision, folders),
             AppEvent::TreeBranchesReady { serial, branches } => self.finish_tree_group(serial, branches),
             AppEvent::InboxFolderMoveReady(result) => self.inbox_folder_move_ready(result),
             AppEvent::InboxTreeReady { serial, rows } => self.finish_inbox_tree(serial, rows),
@@ -1064,12 +1079,11 @@ impl UiState {
                 if generation != self.generation {
                     return;
                 }
+                let status = format!("已扫描 {scanned} 个文件 · 找到 {found} 个素材");
                 if let Some(app) = self.app() {
-                    app.set_scanning(true);
-                    app.set_scan_status(
-                        format!("扫描 {scanned} 个文件 · 找到 {found} 张 · {current}").into(),
-                    );
+                    app.set_scan_status(status.as_str().into());
                 }
+                self.background_task(SCAN_TASK, "扫描文件", &format!("{status}\n{current}"), 1, 0, 0, 0);
             }
             AppEvent::ScanFinished { generation, report } => {
                 if generation != self.generation {
@@ -1078,6 +1092,7 @@ impl UiState {
                 self.rebuild_formats();
                 if let Some(app) = self.app() {
                     app.set_scanning(false);
+                    app.set_scan_in_place(false);
                     match &report {
                         Ok(report) => {
                             app.set_scan_depth_found(report.max_image_depth as i32);
@@ -1092,6 +1107,14 @@ impl UiState {
                         }
                     }
                 }
+                self.request_visible_thumbnails();
+                let (state, detail) = match &report {
+                    Ok(report) if report.canceled => (5, "扫描已取消".into()),
+                    Ok(report) if report.truncated || report.errors > 0 => (3, actions::scan_summary_text(report)),
+                    Ok(report) => (2, actions::scan_summary_text(report)),
+                    Err(error) => (4, error.clone()),
+                };
+                self.background_task(SCAN_TASK, "扫描文件", &detail, state, 0, 0, 0);
                 if self.page == 5 && self.conversion.waiting_for_scan {
                     self.load_conversion();
                 }
@@ -1110,9 +1133,10 @@ impl UiState {
                 let mut folders = Vec::with_capacity(children.len());
                 for child in children {
                     let path = display_path(&child.path);
-                    let cover = previous.remove(&path)
-                        .filter(|cover| child.media < 0 || cover.sources == child.covers)
+                    let mut cover = previous.remove(&path)
+                        .filter(|cover| cover.sources == child.covers)
                         .unwrap_or_else(|| FolderCovers::new(child.path.clone(), child.media, child.covers));
+                    cover.media = child.media;
                     folders.push(ChildFolder {
                         name: actions::folder_display_name(&child.path).into(),
                         path: path.as_str().into(),
@@ -1152,25 +1176,41 @@ impl UiState {
                 self.browser.query_pending = false;
                 self.request_folder_covers();
                 self.browser.loading_more = false;
-                if offset == 0 {
-                    self.browser.entries.clear();
-                    self.browser.requested.clear();
-                } else if offset < self.browser.loaded {
+                if offset != 0 && offset < self.browser.loaded {
                     return;
                 }
                 self.browser.total = total;
                 self.browser.loaded = offset.saturating_add(items.len() as u32);
-                for item in items {
-                    self.browser.entries.push(Entry {
-                        meta: item,
-                        thumb: None,
-                        state: 0,
-                        error: None,
-                        row: 0,
-                        col: 0,
-                    });
+                let app = self.ui.global::<App>();
+                let prefix = if items.is_empty() || app.get_show_descendants() || app.get_search_active() {
+                    0
+                } else {
+                    app.get_child_folders().row_count() as i32
+                };
+                let unchanged = offset == 0 && prefix == app.get_file_grid_prefix()
+                    && self.browser.entries.iter().map(|entry| &entry.meta).eq(&items);
+                if unchanged {
+                    self.request_visible_thumbnails();
+                } else {
+                    let mut previous = HashMap::new();
+                    if offset == 0 {
+                        previous.extend(self.browser.entries.drain(..).map(|entry| (entry.meta.id, entry)));
+                    }
+                    for meta in items {
+                        let (thumb, state, error) = previous.remove(&meta.id)
+                            .filter(|entry| entry.meta.path == meta.path && entry.meta.modified_ns == meta.modified_ns
+                                && entry.meta.size_bytes == meta.size_bytes && entry.meta.missing == meta.missing)
+                            .map_or((None, 0, None), |entry| (entry.thumb, entry.state, entry.error));
+                        self.browser.entries.push(Entry { meta, thumb, state, error, row: 0, col: 0 });
+                    }
+                    self.rebuild_rows();
+                    if offset == 0 && self.page == 0 {
+                        if let Some(id) = self.browser.selected {
+                            if self.entry_index(id).is_some() { self.select(id); }
+                            else { self.clear_browser_selection(); }
+                        }
+                    }
                 }
-                self.rebuild_rows();
                 if offset == 0 && self.page == 1 && self.browser.preview.id >= 0 {
                     self.browser.preview_items.set_vec(Vec::new());
                     let position = self.core.current_session().and_then(|session| {
@@ -1220,6 +1260,7 @@ impl UiState {
                 }
             }
             AppEvent::ThumbReady { generation, cache_epoch, target, px, image } => {
+                self.core.finish_thumbnail(generation, cache_epoch, px, false);
                 if generation != self.generation || cache_epoch != self.core.cache.epoch() {
                     return;
                 }
@@ -1256,6 +1297,7 @@ impl UiState {
                 }
             }
             AppEvent::ThumbFailed { generation, cache_epoch, target, px, error } => {
+                self.core.finish_thumbnail(generation, cache_epoch, px, true);
                 if generation != self.generation || cache_epoch != self.core.cache.epoch() {
                     return;
                 }
@@ -1347,7 +1389,13 @@ impl UiState {
                     }
                 }
             }
-            AppEvent::RenderFailed { seq, kind, id, error } => {
+            AppEvent::OpenFileFailed { generation, path, error, missing } => {
+                if missing && generation == self.generation && self.page == 0 {
+                    self.refresh();
+                }
+                self.report_open_failure(&path, &error, missing);
+            }
+            AppEvent::RenderFailed { seq, kind, path, error, missing } => {
                 let current = match kind {
                     RenderKind::Conversion => {
                         self.conversion_preview_failed(seq, error);
@@ -1360,7 +1408,12 @@ impl UiState {
                     return;
                 }
                 if kind == RenderKind::Preview {
-                    self.core.preview_buffer.prefetch();
+                    if missing {
+                        self.close_browser_preview();
+                        self.refresh();
+                    } else {
+                        self.core.preview_buffer.prefetch();
+                    }
                 }
                 if let Some(app) = self.app() {
                     match kind {
@@ -1368,23 +1421,10 @@ impl UiState {
                         RenderKind::Editor => app.set_edit_loading(false),
                         RenderKind::Conversion => {}
                     }
-                    app.set_toast_message(format!("渲染失败（#{id}）：{error}").into());
-                    app.set_toast_error(true);
                 }
-                self.toast_until = Some(Instant::now() + Duration::from_secs(5));
+                self.report_open_failure(&path, &error, missing);
             }
-            AppEvent::Task(snapshot) => {
-                if let Some(existing) = self
-                    .tasks
-                    .iter_mut()
-                    .find(|task| task.id == snapshot.id)
-                {
-                    *existing = snapshot;
-                } else {
-                    self.tasks.push(snapshot);
-                }
-                self.rebuild_task_model();
-            }
+            AppEvent::Task(snapshot) => self.update_task(snapshot, true),
             AppEvent::Toast { message, error } => {
                 if let Some(app) = self.app() {
                     app.set_toast_in_settings(false);
@@ -1421,12 +1461,98 @@ impl UiState {
                     app.set_cache_stats(text.into());
                 }
             }
-            AppEvent::RefreshRequested => {
-                self.reload_view();
-            }
+            AppEvent::RefreshRequested => self.refresh(),
         }
         if settings_changed {
             self.sync_settings_window();
+        }
+    }
+
+    fn start_scan_task(&mut self) {
+        self.background_task(SCAN_TASK, "扫描文件", "正在读取目录…", 1, 0, 0, 0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn background_task(&mut self, id: u64, title: &str, detail: &str, state: i32, done: usize, total: usize, failed: usize) {
+        let status = match state {
+            1 => "进行中",
+            2 => "已完成",
+            3 => "部分完成",
+            4 => "失败",
+            _ => "已取消",
+        };
+        let progress = if total > 0 { done as f32 / total as f32 } else if state == 2 { 1.0 } else { -1.0 };
+        self.update_task(TaskSnapshot {
+            id, title: title.into(), detail: detail.into(), status: status.into(),
+            state, progress, done, total, failed, cancelable: false, retryable: false,
+        }, id == UPDATE_DOWNLOAD_TASK);
+    }
+
+    fn update_task(&mut self, snapshot: TaskSnapshot, important: bool) {
+        let index = self.tasks.iter().position(|task| task.id == snapshot.id);
+        let was_active = index.is_some_and(|index| self.tasks[index].state <= 1);
+        let active = snapshot.state <= 1;
+        if !active && (snapshot.id == UPDATE_CHECK_TASK
+            || (snapshot.id == SCAN_TASK && matches!(snapshot.state, 2 | 5)))
+        {
+            if let Some(index) = index {
+                self.tasks.remove(index);
+                self.rebuild_task_model();
+            }
+            return;
+        }
+        if snapshot.state == 2 && (was_active || index.is_none()) {
+            self.task_check_until = Some(Instant::now() + Duration::from_millis(900));
+            self.ui.global::<App>().set_task_completed(true);
+        }
+        if important {
+            let app = self.ui.global::<App>();
+            let begins = index.is_none() || (active && !was_active);
+            if begins {
+                self.important_task = Some(snapshot.id);
+                app.set_task_notice_open(true);
+            }
+            if self.important_task == Some(snapshot.id) && app.get_task_notice_open() {
+                app.set_task_notice_title(snapshot.title.as_str().into());
+                app.set_task_notice_status(snapshot.status.as_str().into());
+                app.set_task_notice_detail(snapshot.detail.as_str().into());
+                app.set_task_notice_progress(snapshot.progress);
+                app.set_task_notice_active(active);
+                app.set_task_notice_error(matches!(snapshot.state, 3 | 4 | 6));
+                self.task_notice_until = (!active).then(|| Instant::now() + Duration::from_secs(5));
+            }
+        }
+        if let Some(index) = index {
+            self.tasks[index] = snapshot;
+        } else {
+            self.tasks.push(snapshot);
+        }
+        self.rebuild_task_model();
+    }
+
+    fn tick_task_status(&mut self, now: Instant) {
+        let progress = self.core.thumbnail_progress(self.generation);
+        if progress != self.thumbnail_progress {
+            self.thumbnail_progress = progress;
+            if let Some(progress) = progress.filter(|progress| progress.done < progress.total) {
+                self.background_task(THUMBNAIL_TASK, "加载缩略图", "", 1,
+                    progress.done, progress.total, progress.failed);
+            } else if let Some(index) = self.tasks.iter().position(|task| task.id == THUMBNAIL_TASK) {
+                self.tasks.remove(index);
+                self.rebuild_task_model();
+            }
+        }
+        if !self.ui.global::<App>().get_scanning() && self.tasks.iter().any(|task| task.id == SCAN_TASK && task.state == 1) {
+            self.background_task(SCAN_TASK, "扫描文件", "", 5, 0, 0, 0);
+        }
+        let app = self.ui.global::<App>();
+        if self.task_check_until.is_some_and(|until| now >= until) {
+            self.task_check_until = None;
+            app.set_task_completed(false);
+        }
+        if self.task_notice_until.is_some_and(|until| now >= until) {
+            self.task_notice_until = None;
+            app.set_task_notice_open(false);
         }
     }
 
@@ -1434,6 +1560,7 @@ impl UiState {
         let rows: Vec<TaskRow> = self
             .tasks
             .iter()
+            .rev()
             .map(|task| TaskRow {
                 id: task.id as i32,
                 title: task.title.clone().into(),
@@ -1448,15 +1575,22 @@ impl UiState {
                 retryable: task.retryable,
             })
             .collect();
-        let active = self
-            .tasks
-            .iter()
-            .filter(|task| task.state == 0 || task.state == 1)
-            .count();
+        let mut active = 0;
+        let mut known = 0;
+        let mut sum = 0.0;
+        for task in self.tasks.iter().filter(|task| task.state <= 1) {
+            active += 1;
+            if task.progress >= 0.0 {
+                known += 1;
+                sum += task.progress;
+            }
+        }
         self.task_model.set_vec(rows);
         if let Some(app) = self.app() {
             app.set_tasks(ModelRc::new(self.task_model.clone()));
-            app.set_active_tasks(active as i32);
+            app.set_active_tasks(active);
+            app.set_task_progress(if known > 0 { sum / known as f32 } else { -1.0 });
+            app.set_task_spinning(active > known);
         }
     }
 
@@ -1737,6 +1871,7 @@ impl UiState {
         }
         app.set_update_busy(true);
         app.set_update_status("正在检查…".into());
+        self.background_task(UPDATE_CHECK_TASK, "检查版本更新", "", 1, 0, 0, 0);
         let core = Arc::clone(&self.core);
         let started = std::thread::Builder::new().name("gimage-update-check".into()).spawn(move || {
             core.emit(AppEvent::UpdateChecked { result: updater::check(), automatic });
@@ -1750,8 +1885,16 @@ impl UiState {
         let app = self.ui.global::<App>();
         app.set_update_busy(false);
         app.set_update_status("".into());
+        let (state, detail) = match &result {
+            Ok(Some(update)) => (2, format!("发现 GImage {}", update.version)),
+            Ok(None) => (2, "已是最新版本".into()),
+            Err(error) => (4, error.clone()),
+        };
+        self.background_task(UPDATE_CHECK_TASK, "检查版本更新", &detail, state, 0, 0, 0);
+        let app = self.ui.global::<App>();
         match result {
-            Ok(Some(update)) if self.pending_confirm.is_none() && !app.get_export_open() && !app.get_inbox_move_open() => {
+            Ok(Some(update)) if self.pending_confirm.is_none() && !app.get_export_open()
+                && !app.get_inbox_move_open() && !app.get_transfer_open() => {
                 app.set_confirm_title(format!("发现 GImage {}", update.version).into());
                 app.set_confirm_body(format!("当前版本 {}。确认后将下载并校验新版，完成后重启 GImage。", env!("CARGO_PKG_VERSION")).into());
                 app.set_confirm_label("下载并更新".into());
@@ -1779,7 +1922,7 @@ impl UiState {
             && self.pending_confirm.is_none()
             && self.edit.params.is_identity()
             && self.drafts.values().all(|draft| draft.params.is_identity())
-            && !self.tasks.iter().any(|task| matches!(task.state, 0 | 1))
+            && !self.tasks.iter().any(|task| task.cancelable && task.state <= 1)
             && !self.ui.global::<App>().get_export_open()
     }
 
@@ -1791,6 +1934,7 @@ impl UiState {
         let app = self.ui.global::<App>();
         app.set_update_busy(true);
         app.set_update_status("正在下载并校验…".into());
+        self.background_task(UPDATE_DOWNLOAD_TASK, "更新 GImage", "正在下载并校验…", 1, 0, 0, 0);
         let core = Arc::clone(&self.core);
         let started = std::thread::Builder::new().name("gimage-update-download".into()).spawn(move || {
             core.emit(AppEvent::UpdateDownloaded(updater::download(update)));
@@ -1804,18 +1948,18 @@ impl UiState {
         let app = self.ui.global::<App>();
         app.set_update_busy(false);
         app.set_update_status("".into());
-        let staged = match result {
-            Ok(staged) => staged,
-            Err(error) => { self.toast(error, true); return; }
-        };
-        if !self.ready_to_update() {
-            self.toast("有编辑或任务正在进行。请完成后重新更新。".into(), false);
-            return;
-        }
-        if let Err(error) = staged.launch() {
-            self.toast(error, true);
-        } else {
-            self.close_windows();
+        let outcome = result.and_then(|staged| {
+            if !self.ready_to_update() {
+                return Err("有编辑或任务正在进行。请完成后重新更新。".into());
+            }
+            staged.launch()
+        });
+        match outcome {
+            Ok(()) => {
+                self.background_task(UPDATE_DOWNLOAD_TASK, "更新 GImage", "校验完成，正在重启", 2, 0, 0, 0);
+                self.close_windows();
+            }
+            Err(error) => self.background_task(UPDATE_DOWNLOAD_TASK, "更新 GImage", &error, 4, 0, 0, 0),
         }
     }
 
@@ -1840,6 +1984,8 @@ impl UiState {
         settings.concurrency = draft.get_settings_concurrency().max(1) as u32;
         settings.memory_cache_mb = draft.get_settings_mem_mb().max(16) as u32;
         settings.disk_cache_mb = draft.get_settings_disk_mb().max(32) as u32;
+        settings.external_drop_action = gimage_core::settings::ExternalDropAction::from_index(
+            draft.get_settings_external_drop());
         settings.recursive_scan = draft.get_settings_recursive();
         settings.include_hidden = draft.get_settings_hidden();
         settings.low_power = draft.get_settings_low_power();
@@ -1875,6 +2021,7 @@ impl UiState {
         app.set_context_browse(browse);
         app.set_context_convert(convert);
         app.set_context_rename(rename);
+        app.set_settings_external_drop(settings.external_drop_action.index());
         app.set_scan_depth_limit(i32::from(settings.effective_scan_depth()));
         theme.set_dark(matches!(settings.theme, gimage_core::Theme::Dark));
         theme.set_low_power(settings.low_power);
@@ -1899,10 +2046,13 @@ impl UiState {
         );
         app.set_toast_error(false);
         self.toast_until = Some(Instant::now() + Duration::from_secs(4));
-        if settings.recursive_scan != previous.recursive_scan || settings.include_hidden != previous.include_hidden {
-            self.refresh();
-        } else if settings.thumbnail_px != previous.thumbnail_px {
+        if settings.thumbnail_px != previous.thumbnail_px {
             self.reset_thumbnails();
+        }
+        if settings.include_hidden != previous.include_hidden {
+            self.refresh();
+        } else if settings.effective_scan_depth() != previous.effective_scan_depth() {
+            self.query_view();
         }
     }
 
@@ -1999,6 +2149,7 @@ impl UiState {
             app.set_settings_concurrency(settings.concurrency as i32);
             app.set_settings_mem_mb(settings.memory_cache_mb as i32);
             app.set_settings_disk_mb(settings.disk_cache_mb as i32);
+            app.set_settings_external_drop(settings.external_drop_action.index());
             app.set_settings_recursive(settings.recursive_scan);
             app.set_settings_hidden(settings.include_hidden);
             app.set_settings_low_power(settings.low_power);
@@ -2233,9 +2384,7 @@ impl UiState {
             }
             "preview" => self.open_preview(id),
             "edit" => self.open_editor(id),
-            "open" => {
-                if let Err(error) = crate::native::open_default(&meta.path) { self.toast(error, true); }
-            }
+            "open" => self.open_default_app(meta.path),
             "fullscreen" => {
                 self.open_preview(id);
                 if self.page == 1 && !self.ui.window().is_fullscreen() { self.ui.invoke_toggle_fullscreen(); }
@@ -2338,6 +2487,26 @@ impl UiState {
         }
     }
 
+    fn open_default_app(&mut self, path: PathBuf) {
+        let core = Arc::clone(&self.core);
+        let generation = self.generation;
+        let name = file_name_of(&path);
+        if let Err(error) = std::thread::Builder::new().name("gimage-open-file".into()).spawn(move || {
+            if let Err(error) = crate::native::open_default(&path) {
+                let missing = path.metadata().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+                core.emit(AppEvent::OpenFileFailed { generation, path, error, missing });
+            }
+        }) {
+            self.toast(format!("无法打开「{name}」：{error}"), true);
+        }
+    }
+
+    fn report_open_failure(&mut self, path: &std::path::Path, error: &str, missing: bool) {
+        let name = file_name_of(path);
+        let detail = if missing { "文件可能已改名、移动或删除。" } else { error };
+        self.toast(format!("无法打开「{name}」：{detail}"), true);
+    }
+
     fn cancel_task(&mut self, id: i64) {
         if self.core.task_cancel(id as u64) {
             self.toast("已请求取消，正在等待当前图片处理完成".into(), false);
@@ -2352,7 +2521,8 @@ impl UiState {
     fn clear_finished_tasks(&mut self) {
         let core = &self.core;
         self.tasks.retain(|task| {
-            matches!(task.state, 0 | 1 | 3 | 4)
+            matches!(task.state, 0 | 1)
+                || (task.retryable && matches!(task.state, 3 | 4))
                 || (task.state == 6 && !core.clear_interrupted_task(task.id))
         });
         self.rebuild_task_model();
@@ -2776,6 +2946,55 @@ pub fn setup_initial_library(state: &mut UiState, startup_path: Option<PathBuf>,
 mod update_dialog_tests {
     use super::*;
     use i_slint_backend_testing::ElementHandle;
+
+    #[test]
+    fn routine_tasks_disappear_after_finishing_and_actionable_results_remain() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = MainWindow::new().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let (events, event_rx) = crossbeam_channel::unbounded();
+        let (thumbs, _thumb_rx) = crossbeam_channel::unbounded();
+        let (renders, _render_rx) = crossbeam_channel::unbounded();
+        let (probes, _probe_rx) = crossbeam_channel::unbounded();
+        let core = Arc::new(AppCore::new(
+            Arc::new(gimage_engine::RustImageEngine::new(Default::default())),
+            Arc::new(gimage_cache::ThumbnailCache::new(temp.path().join("cache"), 1024 * 1024).unwrap()),
+            gimage_catalog::Catalog::open_in_memory().unwrap(), Settings::default(),
+            events, event_rx, thumbs, renders, probes, temp.path().to_owned(),
+        ));
+        let mut state = UiState::new(Arc::clone(&core), &ui);
+        let app = ui.global::<App>();
+        state.start_scan_task();
+        assert_eq!(app.get_active_tasks(), 1);
+        state.background_task(SCAN_TASK, "扫描文件", "", 2, 0, 0, 0);
+        state.background_task(UPDATE_CHECK_TASK, "检查版本更新", "", 2, 0, 0, 0);
+        assert_eq!(app.get_tasks().row_count(), 0);
+        assert!(!app.get_task_completed());
+
+        let epoch = core.cache.epoch();
+        let px = core.settings_snapshot().thumbnail_px;
+        assert!(core.queue_thumbnail(ThumbRequest {
+            generation: state.generation, cache_epoch: epoch, px,
+            target: ThumbTarget::Asset(1), path: temp.path().join("image.png"),
+            size_bytes: 0, mtime_ns: 0,
+        }));
+        state.tick_task_status(Instant::now());
+        assert_eq!(app.get_active_tasks(), 1);
+        core.finish_thumbnail(state.generation, epoch, px, true);
+        state.tick_task_status(Instant::now());
+        assert_eq!(app.get_tasks().row_count(), 0);
+        assert!(!app.get_task_completed());
+
+        state.background_task(SCAN_TASK, "扫描文件", "目录不可访问", 4, 0, 0, 0);
+        state.update_task(TaskSnapshot {
+            id: 1, title: "批量导出".into(), detail: "".into(), status: "已完成".into(),
+            progress: 1.0, done: 5, total: 5, failed: 0, state: 2,
+            cancelable: false, retryable: false,
+        }, true);
+        assert_eq!(app.get_active_tasks(), 0);
+        assert_eq!(app.get_tasks().row_count(), 2);
+        assert!(app.get_task_completed());
+    }
 
     #[test]
     fn update_confirmation_and_status_are_shown_in_only_one_window() {

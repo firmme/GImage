@@ -1,7 +1,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { App, TaskRow } from "state.slint";
-import { AppButton, Badge, EmptyHint, HProgress } from "widgets.slint";
+import { AppButton, Badge, EmptyHint, HProgress, IconButton } from "widgets.slint";
 
 component TaskCard inherits Rectangle {
     in property <TaskRow> task;
@@ -46,14 +46,14 @@ component TaskCard inherits Rectangle {
             overflow: elide;
         }
 
-        if root.task.state != 6: HProgress {
+        if root.task.state != 6 && root.task.progress >= 0: HProgress {
             value: root.task.progress;
             tint: root.tint;
         }
 
         HorizontalLayout {
             spacing: 8px;
-            Text {
+            if root.task.total > 0: Text {
                 text: root.task.state == 6 ? "共 \{root.task.total} 项 · 进度未知" : "\{root.task.done} / \{root.task.total}";
                 color: Theme.text-muted;
                 font-size: 11px;
@@ -135,6 +135,178 @@ export component TasksPage inherits Rectangle {
                 spacing: 10px;
                 for task in App.tasks: TaskCard { task: task; }
             }
+        }
+    }
+}
+
+component ProgressArc inherits Path {
+    in property <float> start: 0;
+    in property <float> fraction;
+    property <float> end: root.start + clamp(root.fraction, 0.001, 0.999);
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke-width: 1.5px;
+    stroke: Theme.accent;
+
+    MoveTo {
+        x: 12 + 10 * sin(root.start * 360deg);
+        y: 12 - 10 * cos(root.start * 360deg);
+    }
+    ArcTo {
+        x: 12 + 10 * sin(root.end * 360deg);
+        y: 12 - 10 * cos(root.end * 360deg);
+        radius-x: 10;
+        radius-y: 10;
+        large-arc: root.fraction > 0.5;
+        sweep: true;
+    }
+}
+
+export component TaskStatus inherits IconButton {
+    side: 24px;
+    tip: App.active-tasks > 0 ? "\{App.active-tasks} 个任务进行中" : "任务状态";
+    clicked => { task-popup.show(); }
+
+    ring := Rectangle {
+        width: 17px;
+        height: self.width;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: self.width / 2;
+        border-width: 1.25px;
+        border-color: App.task-completed && App.active-tasks == 0 ? Theme.success : Theme.text-muted;
+
+        if App.active-tasks > 0 && App.task-progress > 0: ProgressArc {
+            fraction: App.task-progress;
+        }
+        if App.active-tasks > 0 && App.task-spinning: ProgressArc {
+            start: Theme.low-power ? 0 : mod(animation-tick(), 1.2s) / 1.2s;
+            fraction: 0.22;
+            stroke: Theme.text-muted;
+        }
+        Text {
+            text: App.task-completed ? "✓" : App.active-tasks > 0 ? "\{App.active-tasks}" : "";
+            color: App.task-completed ? Theme.success : Theme.text;
+            font-size: App.active-tasks > 99 ? 7px : App.active-tasks > 9 ? 8px : 9px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    task-popup := PopupWindow {
+        x: root.width - self.width;
+        y: -self.height - 6px;
+        width: 360px;
+        height: min(360px, 82px + App.tasks.length * 67px);
+        close-policy: close-on-click-outside;
+        forward-focus: popup-keys;
+        popup-keys := FocusScope {
+            key-pressed(event) => {
+                if (event.text == Key.Escape) { task-popup.close(); return accept; }
+                return reject;
+            }
+            Rectangle {
+                background: Theme.elevated;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.border-strong;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 6px;
+                    HorizontalLayout {
+                        Text { text: "任务状态"; color: Theme.text; font-weight: 600; vertical-alignment: center; }
+                        Rectangle { horizontal-stretch: 1; }
+                        AppButton {
+                            compact: true;
+                            ghost: true;
+                            text: "查看全部";
+                            clicked => { task-popup.close(); App.page-requested(3); }
+                        }
+                    }
+                    if App.tasks.length == 0: Text {
+                        text: "暂无任务";
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+                    if App.tasks.length > 0: ScrollView {
+                        VerticalLayout {
+                            spacing: 6px;
+                            for task in App.tasks: Rectangle {
+                                height: 61px;
+                                border-radius: 5px;
+                                background: Theme.surface;
+                                VerticalLayout {
+                                    padding: 7px;
+                                    spacing: 2px;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Text { text: task.title; color: Theme.text; overflow: elide; }
+                                        Text {
+                                            text: task.status;
+                                            color: task.state == 2 ? Theme.success : task.state == 4 ? Theme.danger : Theme.text-muted;
+                                            font-size: 11px;
+                                            horizontal-alignment: right;
+                                        }
+                                    }
+                                    Text {
+                                        text: task.total > 0 ? "\{task.done} / \{task.total}" : task.detail;
+                                        overflow: elide;
+                                        color: Theme.text-muted;
+                                        font-size: 11px;
+                                    }
+                                    if task.state <= 1 && task.progress >= 0: HProgress { value: task.progress; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component TaskNotice inherits Rectangle {
+    width: 340px;
+    height: content.preferred-height;
+    border-width: 1px;
+    border-radius: 8px;
+    border-color: App.task-notice-error ? Theme.danger : Theme.border-strong;
+    background: Theme.elevated;
+
+    content := VerticalLayout {
+        padding: 12px;
+        spacing: 5px;
+        HorizontalLayout {
+            spacing: 5px;
+            Text {
+                text: App.task-notice-title;
+                color: Theme.text;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+            IconButton {
+                side: 24px;
+                icon: "close";
+                tip: "关闭任务提示";
+                clicked => { App.task-notice-open = false; }
+            }
+        }
+        Text {
+            text: App.task-notice-status;
+            color: App.task-notice-error ? Theme.danger : Theme.text;
+            font-size: 12px;
+        }
+        if App.task-notice-detail != "": Text {
+            text: App.task-notice-detail;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+            font-size: 12px;
+        }
+        if App.task-notice-active && App.task-notice-progress >= 0: HProgress {
+            value: App.task-notice-progress;
         }
     }
 }

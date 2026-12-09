@@ -51,6 +51,7 @@ cat > "$contents/Info.plist" <<PLIST
     <key>CFBundleVersion</key><string>$version</string>
     <key>LSMinimumSystemVersion</key><string>11.0</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSLocalNetworkUsageDescription</key><string>GImage 需要访问局域网，以连接你添加的 SMB 共享。</string>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>

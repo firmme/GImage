@@ -124,6 +124,7 @@ impl BoxInput {
         let overlay_open = app.get_toolbox_open()
             || app.get_search_open()
             || app.get_card_size_open()
+            || app.get_transfer_open()
             || app.get_confirm_open()
             || app.get_export_open()
             || app.get_inbox_move_open()
@@ -319,7 +320,7 @@ fn clear_drop(app: &App<'_>) {
 pub fn wire(window: &MainWindow, queue: ActionQueue) -> Rc<RefCell<DragInput>> {
     let pending = Rc::new(RefCell::new(Vec::new()));
     let timer = slint::Timer::default();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let hover = slint::Timer::default();
     let window_ref = window.as_weak();
     let selection = RefCell::new(BoxInput::default());
@@ -341,7 +342,7 @@ pub fn wire(window: &MainWindow, queue: ActionQueue) -> Rc<RefCell<DragInput>> {
         {
             return EventResult::PreventDefault;
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(window) = window_ref.upgrade() {
             match event {
                 WindowEvent::HoveredFile(_) => {
@@ -351,10 +352,12 @@ pub fn wire(window: &MainWindow, queue: ActionQueue) -> Rc<RefCell<DragInput>> {
                         Duration::from_millis(45),
                         move || {
                             if let Some(window) = weak.upgrade() {
+                                window.global::<App>().set_drop_moving(false);
                                 update_drop_target(&window, None);
                             }
                         },
                     );
+                    window.global::<App>().set_drop_moving(false);
                     update_drop_target(&window, None);
                 }
                 WindowEvent::HoveredFileCancelled => {
@@ -363,6 +366,7 @@ pub fn wire(window: &MainWindow, queue: ActionQueue) -> Rc<RefCell<DragInput>> {
                     app.set_drop_highlight("".into());
                     app.set_drop_browser_area(false);
                 }
+                #[cfg(windows)]
                 WindowEvent::MouseInput {
                     state: slint::winit_030::winit::event::ElementState::Pressed,
                     button:
@@ -386,7 +390,7 @@ pub fn wire(window: &MainWindow, queue: ActionQueue) -> Rc<RefCell<DragInput>> {
             return EventResult::Propagate;
         };
         if pending.borrow().is_empty() {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             if let Some(window) = window_ref.upgrade() {
                 hover.stop();
                 let app = window.global::<App>();
@@ -430,11 +434,14 @@ pub fn wire(window: &MainWindow, queue: ActionQueue) -> Rc<RefCell<DragInput>> {
     drag
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn update_drop_target(window: &MainWindow, dragged: Option<(&[PathBuf], bool)>) -> slint::SharedString {
     let app = window.global::<App>();
+    #[cfg(windows)]
     let point = crate::transfer::hwnd(window)
         .and_then(|hwnd| crate::transfer::cursor_in_client(hwnd, window.window().scale_factor()));
+    #[cfg(target_os = "macos")]
+    let point = crate::macos::drop_point(window.window());
     drop_target_at(&app, point, dragged)
 }
 
@@ -575,7 +582,6 @@ pub(crate) enum PathFilter {
 
 pub(crate) fn collect_paths(
     inputs: Vec<PathBuf>,
-    depth: u8,
     include_hidden: bool,
     filter: PathFilter,
 ) -> Result<Vec<PathBuf>, String> {
@@ -605,7 +611,7 @@ pub(crate) fn collect_paths(
         {
             continue;
         }
-        if metadata.is_dir() && level <= depth {
+        if metadata.is_dir() {
             if let Ok(dir) = path.canonicalize()
                 && seen.insert(dir.clone())
             {
@@ -687,9 +693,14 @@ impl UiState {
             .name("gimage-drop-browser".into())
             .spawn(move || {
                 let preview = paths.len() == 1 && paths[0].is_file();
+                // Full-depth collection: anchor the temporary session on the dropped
+                // folder itself rather than on whichever file happens to come first.
+                let root = paths
+                    .iter()
+                    .find(|path| path.is_dir())
+                    .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()));
                 let result = collect_paths(
                     paths,
-                    settings.effective_scan_depth(),
                     settings.include_hidden,
                     PathFilter::Media,
                 )
@@ -708,10 +719,8 @@ impl UiState {
                             })
                         })
                         .collect();
-                    let directory = files
-                        .first()
-                        .and_then(|file| file.path.parent())
-                        .map(PathBuf::from)
+                    let directory = root
+                        .or_else(|| files.first().and_then(|file| file.path.parent()).map(PathBuf::from))
                         .ok_or("拖入的项目中没有可识别的图片或视频")?;
                     let id_offset = core
                         .reserve_temp_image_ids(files.len())
@@ -810,7 +819,6 @@ impl UiState {
         };
         self.browser.folder_covers.clear();
         self.browser.child_folder_model.set_vec(Vec::new());
-        self.cancel_folder_metadata();
         self.browser.query_pending = false;
         self.browser.visible_folders = 0..0;
         let app = self.ui.global::<App>();
@@ -867,7 +875,10 @@ mod tests {
             crate::LibraryRow { path: "D:/Media".into(), name: "Media".into(), available: true, ..Default::default() },
             crate::LibraryRow { path: "D:/Destination".into(), name: "Destination".into(), available: true, ..Default::default() },
         ])));
+        // The tree height depends on its rows; let `changed` handlers publish the new geometry.
+        slint::platform::update_timers_and_animations();
         let origin = ElementHandle::find_by_accessible_label(&window, "Media").next().unwrap().absolute_position();
+        let destination = ElementHandle::find_by_accessible_label(&window, "Destination").next().unwrap().absolute_position();
         let queue = Default::default();
         let mut drag = DragInput::default();
         let position = |x, y| WindowEvent::CursorMoved { position: PhysicalPosition::new(x, y), device_id: DeviceId::dummy() };
@@ -879,8 +890,9 @@ mod tests {
         assert!(!app.get_drop_valid());
         assert!(app.get_drop_highlight().is_empty());
 
-        drag.handle(&window, 1.0, &position(80.0, f64::from(origin.y) + 45.0), &queue);
-        assert!(app.get_drop_valid());
+        drag.handle(&window, 1.0, &position(80.0, f64::from(destination.y) + 15.0), &queue);
+        assert!(app.get_drop_valid(), "row y={}, tree={}..{} scroll={}", destination.y,
+            app.get_tree_top(), app.get_tree_bottom(), app.get_tree_scroll());
         assert_eq!(app.get_drop_highlight(), "D:/Destination");
         assert_eq!(app.get_drop_tree_index(), 1);
         drag.handle(&window, 1.0, &mouse(ElementState::Released), &queue);

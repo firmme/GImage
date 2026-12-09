@@ -21,7 +21,7 @@ use crate::util::{
 
 pub const PAGE_SIZE: u32 = 300;
 
-fn open_catalog(core: &AppCore) -> parking_lot::MutexGuard<'_, gimage_catalog::Catalog> {
+pub(super) fn open_catalog(core: &AppCore) -> parking_lot::MutexGuard<'_, gimage_catalog::Catalog> {
     // parking_lot guard is not tied to a std MutexGuard; wrapper keeps callers
     // explicit about lock scope.
     core.catalog.lock()
@@ -33,7 +33,11 @@ pub fn show_folder_descendants(has_folders: bool, has_direct_media: bool) -> boo
     has_folders && !has_direct_media
 }
 
-pub fn begin_scan(core: &Arc<AppCore>, path: PathBuf, sort: SortSpec, mut filter: ImageFilter, show_hidden_assets: bool, record_recent: bool) -> u64 {
+pub fn browser_display_depth(descendants: bool, searching: bool, depth: u8) -> Option<u8> {
+    if searching { None } else if descendants { Some(depth) } else { Some(0) }
+}
+
+pub fn begin_scan(core: &Arc<AppCore>, path: PathBuf, sort: SortSpec, mut filter: ImageFilter, show_hidden_assets: bool, record_recent: bool, previously_loaded: u32) -> u64 {
     filter.max_directory_depth = Some(core.settings_snapshot().effective_scan_depth());
     let generation = core.next_generation();
     if let Some(token) = core.scan_cancel.lock().take() {
@@ -50,7 +54,7 @@ pub fn begin_scan(core: &Arc<AppCore>, path: PathBuf, sort: SortSpec, mut filter
         total: 0,
         temporary_catalog: None,
     }));
-    spawn_scan(core.clone(), path, generation, cancel, sort, filter, show_hidden_assets, record_recent);
+    spawn_scan(core.clone(), path, generation, cancel, sort, filter, show_hidden_assets, record_recent, PAGE_SIZE.max(previously_loaded));
     generation
 }
 
@@ -63,6 +67,7 @@ fn spawn_scan(
     filter: ImageFilter,
     show_hidden_assets: bool,
     record_recent: bool,
+    page_size: u32,
 ) {
     let receiver = Arc::clone(&core);
     let started = std::thread::Builder::new()
@@ -70,7 +75,8 @@ fn spawn_scan(
         .spawn(move || {
             let started = Instant::now();
             let settings = core.settings_snapshot();
-            let scan_depth = filter.max_directory_depth.unwrap_or(5);
+            let display_depth = filter.max_directory_depth.unwrap_or(5);
+            let scan_depth = usize::MAX;
             {
                 let mut watch = core.folder_watch.lock();
                 if !core.is_current(generation) {
@@ -80,7 +86,7 @@ fn spawn_scan(
                     .as_mut()
                     .filter(|watch| watch.matches(&path, scan_depth))
                 {
-                    watch.begin_scan(generation);
+                    watch.rebind_generation(generation);
                 } else {
                     *watch = match crate::folder_watch::FolderWatch::new(
                         &path,
@@ -113,10 +119,6 @@ fn spawn_scan(
                     }
                 }
             };
-            core.emit(AppEvent::DirectoryStats {
-                generation,
-                stats: crate::util::directory_stats(&path),
-            });
             {
                 let mut session = core.session.lock();
                 if let Some(session) = session.as_mut()
@@ -127,9 +129,9 @@ fn spawn_scan(
             }
 
             let options = gimage_catalog::ScanOptions {
-                recursive: scan_depth > 0,
+                recursive: true,
                 include_hidden: settings.include_hidden,
-                max_depth: usize::from(scan_depth) + 1,
+                max_depth: scan_depth,
                 ..Default::default()
             };
             let mut last_progress = Instant::now();
@@ -159,7 +161,7 @@ fn spawn_scan(
                 }
             };
 
-            let sync = {
+            let (sync, indexed_files) = {
                 let mut catalog = open_catalog(&core);
                 // A replaced scan must not overwrite a newer folder session.
                 if !core.is_current(generation) {
@@ -170,7 +172,12 @@ fn spawn_scan(
                         if output.is_complete() {
                             let _ = catalog.touch_folder_scan(folder_id);
                         }
-                        summary
+                        let indexed_files = if output.is_complete() {
+                            None
+                        } else {
+                            catalog.indexed_folder_files(folder_id).ok()
+                        };
+                        (summary, indexed_files)
                     }
                     Err(error) => {
                         core.emit(AppEvent::ScanFinished {
@@ -185,7 +192,9 @@ fn spawn_scan(
             let mut children = crate::util::child_directories(&path, settings.include_hidden);
             let folder_sort = settings.folder_sorts.get(&path).copied().unwrap_or_default();
             crate::util::sort_directories(&mut children, folder_sort);
-            let has_direct_media = output.files.iter().any(|file| file.path.parent() == Some(path.as_path())
+            let files = indexed_files.as_deref().unwrap_or(&output.files);
+            let scan_root = output.scope.as_ref().map_or(path.as_path(), |(root, _)| root.as_path());
+            let has_direct_media = files.iter().any(|file| file.path.parent() == Some(scan_root)
                 && (show_hidden_assets || !settings.hidden_assets.contains(&file.path)));
             let descendants = show_folder_descendants(!children.is_empty(), has_direct_media);
             let mut filter = filter;
@@ -193,7 +202,7 @@ fn spawn_scan(
                 settings.hidden_assets.iter().filter(|asset| asset.starts_with(&path)).cloned().collect()
             };
             let searching = gimage_core::search::SearchQuery::parse(&filter.query).is_active();
-            filter.max_directory_depth = Some(if descendants || searching { scan_depth } else { 0 });
+            filter.max_directory_depth = browser_display_depth(descendants, searching, display_depth);
             filter.directory_prefix = filter.directory_prefix
                 .filter(|selected| (descendants || searching) && children.contains(selected));
             {
@@ -201,13 +210,7 @@ fn spawn_scan(
                 let Some(session) = session.as_mut().filter(|session| session.generation == generation) else { return };
                 session.filter = filter.clone();
             }
-            let children = children.into_iter().map(|path| crate::events::ChildFolderInfo {
-                media: -1,
-                color_index: i32::from(settings.folder_colors.get(&path).copied().unwrap_or(0)),
-                pinned: settings.pinned_folders.contains(&path),
-                covers: Vec::new(),
-                path,
-            }).collect();
+            let children = crate::util::child_folder_infos(scan_root, children, files, &settings, show_hidden_assets);
             if !core.is_current(generation) { return; }
             core.emit(AppEvent::DirectoryContents { generation, children, descendants, sort: folder_sort });
             if let Some(session) = core.current_session().filter(|session| session.generation == generation)
@@ -215,10 +218,19 @@ fn spawn_scan(
                 tracing::warn!(%error, "could not index search metadata");
             }
             if !core.is_current(generation) { return; }
-            let page = {
+            let page = (|| -> Result<_, gimage_catalog::CatalogError> {
                 let catalog = open_catalog(&core);
-                catalog.images_page(folder_id, &sort, &filter, 0, PAGE_SIZE)
-            };
+                let mut page = catalog.images_page(folder_id, &sort, &filter, 0, PAGE_SIZE)?;
+                let limit = u64::from(page_size).min(page.total) as u32;
+                while (page.items.len() as u32) < limit {
+                    let offset = page.items.len() as u32;
+                    let additional = catalog.images_window(folder_id, &sort, &filter, offset,
+                        (limit - offset).min(1000))?;
+                    if additional.is_empty() { break; }
+                    page.items.extend(additional);
+                }
+                Ok(page)
+            })();
 
             match page {
                 Ok(page) => {
@@ -231,7 +243,7 @@ fn spawn_scan(
                         total: page.total,
                         items: page.items,
                     });
-                    let total = page.total;
+                    let total = files.iter().filter(|file| show_hidden_assets || !settings.hidden_assets.contains(&file.path)).count() as u64;
                     core.emit(AppEvent::ScanFinished {
                         generation,
                         report: Ok(ScanReport {
@@ -256,6 +268,12 @@ fn spawn_scan(
             }
 
             publish_library(&core);
+            if core.is_current(generation) {
+                core.emit(AppEvent::DirectoryStats {
+                    generation,
+                    stats: crate::util::directory_stats(&path),
+                });
+            }
         });
     if let Err(error) = started {
         receiver.emit(AppEvent::ScanFinished { generation, report: Err(format!("无法启动扫描：{error}")) });
@@ -316,15 +334,8 @@ pub fn publish_library(core: &AppCore) {
         let mut folders = Vec::new();
         for record in records.iter().filter(|record| !hidden.contains(&record.path) && record.path.is_dir()).take(5) {
             let count = catalog
-                .images_page(
-                    record.id,
-                    &SortSpec::default(),
-                    &ImageFilter::default(),
-                    0,
-                    1,
-                )
-                .map(|page| page.total as i64)
-                .unwrap_or(0);
+                .count_images(record.id, &ImageFilter::default())
+                .map_or(0, |total| total.min(i64::MAX as u64) as i64);
             folders.push(FolderSummary {
                 id: record.id,
                 name: folder_display_name(&record.path),
@@ -347,8 +358,8 @@ pub fn publish_library(core: &AppCore) {
     core.emit(AppEvent::LibraryUpdated { folders, stats });
 }
 
-pub fn request_thumbnail(core: &Arc<AppCore>, meta: &ImageMeta, px: u32, generation: u64) {
-    let _ = core.thumbs.send(crate::core::ThumbRequest {
+pub fn request_thumbnail(core: &Arc<AppCore>, meta: &ImageMeta, px: u32, generation: u64) -> bool {
+    core.queue_thumbnail(crate::core::ThumbRequest {
         generation,
         cache_epoch: core.cache.epoch(),
         target: crate::core::ThumbTarget::Asset(meta.id),
@@ -356,7 +367,7 @@ pub fn request_thumbnail(core: &Arc<AppCore>, meta: &ImageMeta, px: u32, generat
         size_bytes: meta.size_bytes,
         mtime_ns: meta.modified_ns,
         px,
-    });
+    })
 }
 
 pub fn request_probe(core: &Arc<AppCore>, id: i64, path: PathBuf) {

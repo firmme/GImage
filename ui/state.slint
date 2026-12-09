@@ -174,6 +174,7 @@ export global App {
     out property <bool> has-browser-source: folder-path != "" || temporary-browser;
     in-out property <bool> browser-left-open: true;
     in-out property <bool> browser-right-open: true;
+    in-out property <bool> scan-in-place: false;
     in-out property <bool> scanning: false;
     in-out property <string> scan-status: "选择一个文件夹开始浏览";
     in-out property <int> scan-depth-limit: 5;
@@ -253,12 +254,16 @@ export global App {
     in-out property <bool> formats-collapsed: false;
     in-out property <length> recent-section-height: 0px;
     in-out property <length> inbox-section-height: 0px;
-    in-out property <length> library-section-height: 0px;
     in-out property <length> format-section-height: 58px;
     callback library-header-action(string);
     in-out property <[FolderRow]> recent-folders: [];
     in-out property <[LibraryRow]> libraries: [];
     in-out property <[LibraryRow]> library-tree: [];
+    in-out property <int> settings-external-drop: 0;
+    in-out property <bool> transfer-open: false;
+    in-out property <string> transfer-destination: "";
+    in-out property <int> transfer-count: 0;
+    callback transfer-choice(int, bool);
     in-out property <bool> smb-open: false;
     in-out property <bool> smb-pending: false;
     in-out property <string> smb-error: "";
@@ -398,6 +403,16 @@ export global App {
     // ---- tasks ------------------------------------------------------------
     in-out property <[TaskRow]> tasks: [];
     in-out property <int> active-tasks: 0;
+    in-out property <float> task-progress: -1;
+    in-out property <bool> task-spinning: false;
+    in-out property <bool> task-completed: false;
+    in-out property <bool> task-notice-open: false;
+    in-out property <bool> task-notice-active: false;
+    in-out property <bool> task-notice-error: false;
+    in-out property <float> task-notice-progress: -1;
+    in-out property <string> task-notice-title: "";
+    in-out property <string> task-notice-status: "";
+    in-out property <string> task-notice-detail: "";
 
     // ---- settings ---------------------------------------------------------
     in-out property <bool> settings-dark: true;

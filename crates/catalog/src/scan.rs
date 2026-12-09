@@ -56,6 +56,8 @@ pub struct ScanOutput {
     pub truncated: bool,
     /// IO failures make absence inconclusive; filtered files do not count.
     pub errors: u64,
+    /// Paths whose contents could not be observed during a partial walk.
+    pub unreadable: Vec<PathBuf>,
 }
 
 impl ScanOutput {
@@ -171,7 +173,7 @@ pub fn scan_folder(
     let mut files_seen: u64 = 0;
     let mut skipped: u64 = 0;
     let mut truncated = false;
-    let mut errors = 0u64;
+    let mut unreadable = Vec::new();
     let mut max_image_depth = 0;
     let mut last_dir: Option<PathBuf> = None;
 
@@ -185,7 +187,8 @@ pub fn scan_folder(
                 files_seen,
                 skipped,
                 truncated,
-                errors,
+                errors: unreadable.len() as u64,
+                unreadable,
             });
         }
 
@@ -207,7 +210,7 @@ pub fn scan_folder(
                 // path, ... : never fatal, just skipped.
                 tracing::debug!(error = %err, "catalog scan skipped unreadable entry");
                 skipped = skipped.saturating_add(1);
-                errors = errors.saturating_add(1);
+                unreadable.push(err.path().unwrap_or(&canonical_root).to_path_buf());
                 continue;
             }
         };
@@ -262,7 +265,7 @@ pub fn scan_folder(
             Err(err) => {
                 tracing::debug!(path = %path.display(), error = %err, "catalog scan skipped unreadable file");
                 skipped = skipped.saturating_add(1);
-                errors = errors.saturating_add(1);
+                unreadable.push(path.to_path_buf());
                 continue;
             }
         };
@@ -288,7 +291,8 @@ pub fn scan_folder(
         files_seen,
         skipped,
         truncated,
-        errors,
+        errors: unreadable.len() as u64,
+        unreadable,
     })
 }
 

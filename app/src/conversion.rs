@@ -152,7 +152,6 @@ impl UiState {
             .spawn(move || {
                 let items = super::drop_files::collect_paths(
                     paths,
-                    settings.effective_scan_depth(),
                     settings.include_hidden,
                     super::drop_files::PathFilter::Images,
                 )

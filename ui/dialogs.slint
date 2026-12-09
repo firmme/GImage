@@ -280,3 +280,51 @@ export component InboxFolderMoveDialog inherits DialogShell {
         AppButton { text: "移动所有文件"; primary: true; clicked => { App.inbox-folder-move-choice(2); } }
     }
 }
+
+export component TransferDialog inherits DialogShell {
+    property <bool> remember: false;
+    panel-width: 470px;
+    dismissed => { App.transfer-choice(0, false); }
+
+    DialogHeader { title: "复制还是移动？"; }
+    Text {
+        text: "将 \{App.transfer-count} 个项目拖入本地目录";
+        color: Theme.text;
+    }
+    Text {
+        text: App.transfer-destination;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        Rectangle {
+            width: remember-label.preferred-width;
+            height: 22px;
+            remember-label := Text {
+                text: "以后都不询问";
+                color: Theme.text;
+                vertical-alignment: center;
+            }
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.remember = !root.remember; }
+            }
+        }
+        AppToggle {
+            checked <=> root.remember;
+            accessible-role: checkbox;
+            accessible-label: "以后都不询问";
+            accessible-checked: self.checked;
+            accessible-action-default => { self.checked = !self.checked; }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    HorizontalLayout {
+        alignment: end;
+        spacing: 8px;
+        AppButton { text: "取消"; clicked => { App.transfer-choice(0, false); } }
+        AppButton { text: "移动"; clicked => { App.transfer-choice(2, root.remember); } }
+        AppButton { text: "复制"; primary: true; clicked => { App.transfer-choice(1, root.remember); } }
+    }
+}

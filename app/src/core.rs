@@ -77,6 +77,20 @@ pub struct ThumbRequest {
     pub px: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThumbnailProgress {
+    pub batch: u64,
+    pub total: usize,
+    pub done: usize,
+    pub failed: usize,
+}
+
+#[derive(Default)]
+struct ThumbnailBatch {
+    key: (u64, u64, u32),
+    progress: ThumbnailProgress,
+}
+
 #[derive(Clone, Debug)]
 pub struct RenderRequest {
     pub conversion: Option<ExportOptions>,
@@ -96,7 +110,8 @@ pub struct AppCore {
     pub settings: RwLock<Settings>,
     pub events: Sender<AppEvent>,
     pub events_rx: Receiver<AppEvent>,
-    pub thumbs: Sender<ThumbRequest>,
+    thumbs: Sender<ThumbRequest>,
+    thumbnail_batch: Mutex<ThumbnailBatch>,
     pub renders: Sender<Option<RenderRequest>>,
     pub preview_buffer: crate::preview_buffer::PreviewBuffer,
     pub image_writes: RwLock<()>,
@@ -141,6 +156,7 @@ impl AppCore {
             events,
             events_rx,
             thumbs,
+            thumbnail_batch: Mutex::default(),
             renders,
             preview_buffer: crate::preview_buffer::PreviewBuffer::new(),
             image_writes: RwLock::new(()),
@@ -158,6 +174,35 @@ impl AppCore {
             session: Mutex::new(None),
             data_dir,
         }
+    }
+
+    pub fn queue_thumbnail(&self, request: ThumbRequest) -> bool {
+        let key = (request.generation, request.cache_epoch, request.px);
+        let mut batch = self.thumbnail_batch.lock();
+        if self.thumbs.send(request).is_err() { return false; }
+        if batch.key != key || batch.progress.done == batch.progress.total {
+            batch.key = key;
+            batch.progress = ThumbnailProgress {
+                batch: batch.progress.batch.wrapping_add(1),
+                ..Default::default()
+            };
+        }
+        batch.progress.total += 1;
+        true
+    }
+
+    pub fn finish_thumbnail(&self, generation: u64, epoch: u64, px: u32, failed: bool) {
+        let mut batch = self.thumbnail_batch.lock();
+        if batch.key == (generation, epoch, px) && batch.progress.done < batch.progress.total {
+            batch.progress.done += 1;
+            batch.progress.failed += usize::from(failed);
+        }
+    }
+
+    pub fn thumbnail_progress(&self, generation: u64) -> Option<ThumbnailProgress> {
+        let key = (generation, self.cache.epoch(), self.settings.read().thumbnail_px);
+        let batch = self.thumbnail_batch.lock();
+        (batch.key == key && batch.progress.total > 0).then_some(batch.progress)
     }
 
     pub fn settings_snapshot(&self) -> Settings {

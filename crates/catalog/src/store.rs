@@ -261,24 +261,26 @@ impl Catalog {
         folder_id: i64,
         files: &[ScannedFile],
     ) -> Result<SyncSummary, CatalogError> {
-        self.sync_files(folder_id, files, true, None)
+        self.sync_files(folder_id, files, Some(&[]), None)
     }
 
-    /// Only a complete scan can establish that an indexed file is missing.
-    /// Partial scans still refresh discovered files and preserve all others.
+    /// Reconcile observed paths, preserving unseen entries under unreadable
+    /// paths or from a walk that stopped before visiting the full scope.
     pub fn sync_scan(
         &mut self,
         folder_id: i64,
         output: &ScanOutput,
     ) -> Result<SyncSummary, CatalogError> {
-        self.sync_files(folder_id, &output.files, output.is_complete(), output.scope.as_ref())
+        let unreadable = (!output.canceled && !output.truncated)
+            .then_some(output.unreadable.as_slice());
+        self.sync_files(folder_id, &output.files, unreadable, output.scope.as_ref())
     }
 
     fn sync_files(
         &mut self,
         folder_id: i64,
         files: &[ScannedFile],
-        mark_missing: bool,
+        unreadable: Option<&[PathBuf]>,
         scope: Option<&(PathBuf, usize)>,
     ) -> Result<SyncSummary, CatalogError> {
         let now = now_ms();
@@ -395,7 +397,8 @@ impl Catalog {
             }
         }
 
-        if mark_missing {
+        if let Some(unreadable) = unreadable {
+            let unreadable: HashSet<&Path> = unreadable.iter().map(PathBuf::as_path).collect();
             let mut remove_stmt = tx.prepare(
                 "UPDATE folder_images SET missing = 1 WHERE folder_id = ?1 AND image_id = ?2 AND missing = 0",
             )?;
@@ -410,7 +413,9 @@ impl Catalog {
                 {
                     continue;
                 }
-                if !seen.contains(path.as_str()) && remove_stmt.execute(params![folder_id, current.id])? > 0 {
+                if !seen.contains(path.as_str())
+                    && (unreadable.is_empty() || !Path::new(path).ancestors().any(|entry| unreadable.contains(entry)))
+                    && remove_stmt.execute(params![folder_id, current.id])? > 0 {
                     mark_asset_missing.execute([current.id])?;
                     summary.removed = summary.removed.saturating_add(1);
                 }
@@ -644,6 +649,23 @@ impl Catalog {
         ))?;
         let rows = stmt.query_map(params_from_iter(args.iter()), |row| row.get::<_, String>(0).map(PathBuf::from))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn indexed_folder_files(&self, folder_id: i64) -> Result<Vec<ScannedFile>, CatalogError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT canonical_path, file_size, mtime_ns FROM images
+             JOIN folder_images ON image_id = images.id
+             WHERE folder_images.folder_id = ?1 AND folder_images.missing = 0 AND images.missing = 0",
+        )?;
+        let files = stmt.query_map([folder_id], |row| {
+            let path = PathBuf::from(row.get::<_, String>(0)?);
+            let size_bytes = row.get::<_, i64>(1)?.max(0) as u64;
+            let modified_ns = row.get(2)?;
+            Ok(ImageFormat::from_media_path(&path).map(|format| ScannedFile {
+                path, size_bytes, modified_ns, format,
+            }))
+        })?;
+        Ok(files.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().flatten().collect())
     }
 
     pub fn folder_formats(&self, folder_id: i64) -> Result<Vec<ImageFormat>, CatalogError> {
@@ -1406,7 +1428,8 @@ mod tests {
             match reason {
                 "canceled" => output.canceled = true,
                 "truncated" => output.truncated = true,
-                _ => output.errors = 1,
+                // An unreadable entry is named by path now, not by a bare counter.
+                _ => { output.errors = 1; output.unreadable.push(root.join("two.png")); }
             }
             let summary = catalog.sync_scan(folder_id, &output).unwrap();
             assert_eq!(summary.added, 1, "{reason}");
@@ -1423,9 +1446,55 @@ mod tests {
             output.canceled = false;
             output.truncated = false;
             output.errors = 0;
+            output.unreadable.clear();
             assert_eq!(catalog.sync_scan(folder_id, &output).unwrap().removed, 1);
             assert!(catalog.get_image(other_id).unwrap().unwrap().missing);
         }
+    }
+
+    #[test]
+    fn indexed_folder_files_returns_every_depth() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        write_file(&root.join("top.png"), 1);
+        write_file(&root.join("a/mid.png"), 1);
+        write_file(&root.join("a/b/deep.png"), 1);
+        let mut catalog = Catalog::open_in_memory().unwrap();
+        let (folder_id, summary) = index_folder(&mut catalog, &root);
+        assert_eq!(summary.added, 3);
+        let mut paths: Vec<_> = catalog
+            .indexed_folder_files(folder_id)
+            .unwrap()
+            .into_iter()
+            .map(|file| file.path.strip_prefix(&root).unwrap().to_string_lossy().into_owned())
+            .collect();
+        paths.sort();
+        assert_eq!(paths, ["a/b/deep.png", "a/mid.png", "top.png"]);
+    }
+
+    #[test]
+    fn partial_scan_can_reconcile_a_rename_outside_an_unreadable_subtree() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let protected = root.join("unreadable");
+        fs::create_dir(&protected).unwrap();
+        let blocked = write_file(&protected.join("keep.png"), 1);
+        let old = write_file(&root.join("old.png"), 1);
+        let mut catalog = Catalog::open_in_memory().unwrap();
+        let (folder_id, _) = index_folder(&mut catalog, &root);
+        let old_id = image_id(&catalog, folder_id, "old.png");
+        let blocked_id = image_id(&catalog, folder_id, "keep.png");
+
+        fs::rename(old, root.join("new.png")).unwrap();
+        fs::remove_file(blocked).unwrap();
+        let mut output = scan_folder(&root, &ScanOptions::default(), &CancellationToken::new(), |_| {}).unwrap();
+        output.errors = 1;
+        output.unreadable.push(protected);
+        let summary = catalog.sync_scan(folder_id, &output).unwrap();
+        assert_eq!((summary.added, summary.removed), (1, 1));
+        assert!(catalog.get_image(old_id).unwrap().unwrap().missing);
+        assert!(!catalog.get_image(blocked_id).unwrap().unwrap().missing);
     }
 
     #[test]

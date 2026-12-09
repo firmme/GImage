@@ -1,4 +1,5 @@
 import { ListView, ScrollView } from "std-widgets.slint";
+import { TaskStatus } from "tasks.slint";
 import { Theme } from "theme.slint";
 import { FolderDragArea, VideoBadge } from "widgets.slint";
 import { App, ChildFolder, GridRow, ImageCell } from "state.slint";
@@ -765,17 +766,9 @@ export component BrowserPage inherits Rectangle {
                     padding-right: 16px;
                     padding-top: 12px;
 
-                    if App.scanning: Rectangle {
-                        height: 3px;
-                        HProgress {
-                            value: 0.35;
-                            height: parent.height;
-                            border-radius: 0;
-                        }
-                    }
-
                     if !App.search-active && App.child-folders.length > 0 && App.file-grid-prefix == 0: FolderPane {}
                     if !App.search-active && App.show-descendants && App.child-folders.length > 0: SectionResize {
+                        label: "调整子文件夹区域高度";
                         content-height: App.child-height;
                         resized(value) => { App.child-pane-height = clamp(value, 64px, max(64px, App.window-height * 0.7)); }
                     }
@@ -796,14 +789,14 @@ export component BrowserPage inherits Rectangle {
                             clicked => { App.child-assets-collapsed = !App.child-assets-collapsed; }
                         }
                     }
-                    if !App.search-active && App.show-descendants && !App.child-assets-collapsed && App.grid-rows.length == 0 && !App.scanning: Text {
+                    if !App.search-active && App.show-descendants && !App.child-assets-collapsed && App.grid-rows.length == 0 && (!App.scanning || App.scan-in-place): Text {
                         height: 30px;
                         text: "当前深度和筛选条件下没有子素材";
                         color: Theme.text-muted;
                         vertical-alignment: center;
                     }
 
-                    if App.grid-rows.length == 0 && App.scanning: VerticalLayout {
+                    if App.grid-rows.length == 0 && App.scanning && !App.scan-in-place: VerticalLayout {
                         alignment: center;
                         spacing: 8px;
                         Text {
@@ -821,7 +814,7 @@ export component BrowserPage inherits Rectangle {
                         }
                     }
 
-                    if App.grid-rows.length == 0 && !App.scanning && !App.has-browser-source: VerticalLayout {
+                    if App.grid-rows.length == 0 && (!App.scanning || App.scan-in-place) && !App.has-browser-source: VerticalLayout {
                         alignment: center;
                         padding: 32px;
                         spacing: 14px;
@@ -842,7 +835,7 @@ export component BrowserPage inherits Rectangle {
                         }
                     }
 
-                    if App.grid-rows.length == 0 && (App.search-active || App.child-folders.length == 0) && !App.scanning && !App.search-loading && App.has-browser-source: VerticalLayout {
+                    if App.grid-rows.length == 0 && (App.search-active || App.child-folders.length == 0) && (!App.scanning || App.scan-in-place) && !App.search-loading && App.has-browser-source: VerticalLayout {
                         alignment: center;
                         padding: 32px;
                         EmptyHint {
@@ -853,7 +846,7 @@ export component BrowserPage inherits Rectangle {
                         }
                     }
 
-                    if (!App.search-active && App.grid-rows.length == 0 && App.child-folders.length > 0 && !App.scanning)
+                    if (!App.search-active && App.grid-rows.length == 0 && App.child-folders.length > 0 && (!App.scanning || App.scan-in-place))
                         || (App.show-descendants && App.child-assets-collapsed): Rectangle { vertical-stretch: 1; }
                     if App.grid-rows.length > 0 && (App.search-active || !App.show-descendants || !App.child-assets-collapsed): Rectangle {
                       vertical-stretch: 1;
@@ -963,88 +956,99 @@ export component BrowserPage inherits Rectangle {
 
             if App.browser-right-open && !App.fullscreen: Inspector { width: 276px; }
         }
-        if !App.fullscreen && App.page == 0: Rectangle { height: 1px; background: Theme.border; }
-        if !App.fullscreen && App.page == 0: Rectangle {
-            height: 27px;
-            background: Theme.surface;
-            HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
-                spacing: 8px;
-                IconButton {
-                    side: 24px;
-                    icon: "sidebar-left";
-                    tip: App.browser-left-open ? "隐藏左侧边栏" : "显示左侧边栏";
-                    checkable: true;
-                    active: App.browser-left-open;
-                    clicked => { App.browser-left-open = !App.browser-left-open; }
-                }
-                Text {
-                    text: App.scanning ? App.scan-status
-                        : App.search-loading ? "正在搜索素材…"
-                        : !App.has-browser-source ? "未打开目录"
-                        : "\{App.total-images} 个素材" + (App.marked-count > 0 ? " · 已选 \{App.marked-count} 个" : "")
-                            + (App.loading-more ? " · 正在载入…" : "");
-                    color: Theme.text-muted;
-                    font-size: 12px;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-                if App.folder-path != "": depth-menu := IconMenu {
-                    width: 51px;
-                    menu-width: 106px;
-                    heading: "目录深度";
-                    shown-count: 6;
-                    active-action: "\{App.scan-depth-limit}";
-                    commands: [
-                        { label: "0层", icon: App.scan-depth-limit == 0 ? "check" : "", action: "0", shown: true },
-                        { label: "1层", icon: App.scan-depth-limit == 1 ? "check" : "", action: "1", shown: true },
-                        { label: "2层", icon: App.scan-depth-limit == 2 ? "check" : "", action: "2", shown: true },
-                        { label: "3层", icon: App.scan-depth-limit == 3 ? "check" : "", action: "3", shown: true },
-                        { label: "4层", icon: App.scan-depth-limit == 4 ? "check" : "", action: "4", shown: true },
-                        { label: "5层", icon: App.scan-depth-limit == 5 ? "check" : "", action: "5", shown: true },
-                    ];
-                    chosen(action) => { App.scan-depth-changed(action.to-float()); }
-                    AppButton {
-                        width: parent.width;
-                        height: parent.height;
-                        compact: true;
-                        ghost: true;
-                        icon: "depth";
-                        text: App.scanning ? "…" : App.scan-depth-found < 0 ? "—" : "\{App.scan-depth-found}";
-                        tip: "实际图片所在的最深目录。0层为当前目录。点击修改扫描上限。";
-                        clicked => { depth-menu.show-at(0px, -214px); }
-                    }
-                }
-                Rectangle { horizontal-stretch: 1; }
-                if App.total-images > 0 || App.child-folders.length > 0: AppButton {
-                    compact: true;
-                    ghost: true;
-                    text: "全选";
-                    enabled: !App.scanning;
-                    clicked => { App.select-all(); }
-                }
-                if App.marked-count > 0: AppButton {
-                    compact: true;
-                    ghost: true;
-                    text: "取消选择";
-                    clicked => { App.clear-marked(); }
-                }
-                if App.selected-id >= 0: Text {
-                    text: App.sel-format + "  ·  " + App.sel-dims + "  ·  " + App.sel-size;
-                    color: Theme.text-muted;
-                    font-size: 12px;
-                    vertical-alignment: center;
-                }
-                IconButton {
-                    side: 24px;
-                    icon: "sidebar-right";
-                    tip: App.browser-right-open ? "隐藏右侧信息栏" : "显示右侧信息栏";
-                    checkable: true;
-                    active: App.browser-right-open;
-                    clicked => { App.browser-right-open = !App.browser-right-open; }
-                }
+    }
+}
+
+export component BrowserStatusBar inherits Rectangle {
+    height: 26px;
+    background: Theme.surface;
+    accessible-role: content-info;
+    accessible-label: "状态栏";
+
+    HorizontalLayout {
+        width: parent.width;
+        height: parent.height;
+        padding-top: 1px;
+        padding-bottom: 1px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 8px;
+        IconButton {
+            side: 24px;
+            icon: "sidebar-left";
+            tip: App.browser-left-open ? "隐藏左侧边栏" : "显示左侧边栏";
+            checkable: true;
+            active: App.browser-left-open;
+            clicked => { App.browser-left-open = !App.browser-left-open; }
+        }
+        Text {
+            text: App.scanning && !App.scan-in-place ? App.scan-status
+                : App.search-loading ? "正在搜索素材…"
+                : !App.has-browser-source ? "未打开目录"
+                : "\{App.total-images} 个素材" + (App.marked-count > 0 ? " · 已选 \{App.marked-count} 个" : "")
+                    + (App.loading-more ? " · 正在载入…" : "");
+            color: Theme.text-muted;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if App.folder-path != "": depth-menu := IconMenu {
+            width: 51px;
+            menu-width: 106px;
+            heading: "子素材显示层级";
+            shown-count: 6;
+            active-action: "\{App.scan-depth-limit}";
+            commands: [
+                { label: "0层", icon: App.scan-depth-limit == 0 ? "check" : "", action: "0", shown: true },
+                { label: "1层", icon: App.scan-depth-limit == 1 ? "check" : "", action: "1", shown: true },
+                { label: "2层", icon: App.scan-depth-limit == 2 ? "check" : "", action: "2", shown: true },
+                { label: "3层", icon: App.scan-depth-limit == 3 ? "check" : "", action: "3", shown: true },
+                { label: "4层", icon: App.scan-depth-limit == 4 ? "check" : "", action: "4", shown: true },
+                { label: "5层", icon: App.scan-depth-limit == 5 ? "check" : "", action: "5", shown: true },
+            ];
+            chosen(action) => { App.scan-depth-changed(action.to-float()); }
+            AppButton {
+                width: parent.width;
+                height: parent.height;
+                compact: true;
+                ghost: true;
+                icon: "depth";
+                text: "\{App.scan-depth-limit}";
+                tip: "子素材显示层级，0 层仅显示当前目录。目录统计包含全部层级。"
+                    + (App.scan-depth-found >= 0 ? "\n素材最深位于第 \{App.scan-depth-found} 层。" : "");
+                clicked => { depth-menu.show-at(0px, -214px); }
             }
         }
+        Rectangle { horizontal-stretch: 1; }
+        if App.total-images > 0 || App.child-folders.length > 0: AppButton {
+            compact: true;
+            ghost: true;
+            height: 24px;
+            text: "全选";
+            enabled: !App.scanning;
+            clicked => { App.select-all(); }
+        }
+        if App.marked-count > 0: AppButton {
+            compact: true;
+            ghost: true;
+            height: 24px;
+            text: "取消选择";
+            clicked => { App.clear-marked(); }
+        }
+        if App.selected-id >= 0: Text {
+            text: App.sel-format + "  ·  " + App.sel-dims + "  ·  " + App.sel-size;
+            color: Theme.text-muted;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+        IconButton {
+            side: 24px;
+            icon: "sidebar-right";
+            tip: App.browser-right-open ? "隐藏右侧信息栏" : "显示右侧信息栏";
+            checkable: true;
+            active: App.browser-right-open;
+            clicked => { App.browser-right-open = !App.browser-right-open; }
+        }
+        TaskStatus {}
     }
 }

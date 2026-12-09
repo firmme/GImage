@@ -245,7 +245,8 @@ component SettingsPage inherits Rectangle {
                         SettingsCard {
                             title: "扫描与性能";
                             SettingRow {
-                                label: "递归扫描子文件夹";
+                                label: "显示子目录中的素材";
+                                hint: "仅影响「子素材」，目录统计包含全部层级。";
                                 AppToggle { checked <=> App.settings-recursive; }
                             }
                             SettingRow {
@@ -261,6 +262,18 @@ component SettingsPage inherits Rectangle {
                                     max-value: 8;
                                     step: 1;
                                     value <=> App.settings-concurrency;
+                                }
+                            }
+                        }
+
+                        SettingsCard {
+                            title: "文件拖拽";
+                            SettingRow {
+                                label: "从网络共享或移动磁盘拖入本地";
+                                Segmented {
+                                    options: ["询问", "复制", "移动"];
+                                    current: App.settings-external-drop;
+                                    changed(index) => { App.settings-external-drop = index; }
                                 }
                             }
                         }

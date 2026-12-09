@@ -294,6 +294,7 @@ export component TextField inherits Rectangle {
     in-out property <string> text <=> input.text;
     out property <bool> editing: input.has-focus;
     in property <string> placeholder: "";
+    in property <bool> show-placeholder-on-focus: false;
     in property <string> field-label: "";
     callback accepted();
     callback edited();
@@ -327,7 +328,7 @@ export component TextField inherits Rectangle {
             edited => { root.edited(); }
         }
     }
-    if text == "" && !input.has-focus: Text {
+    if text == "" && (!input.has-focus || root.show-placeholder-on-focus): Text {
         x: 10px;
         width: parent.width - 20px;
         height: parent.height;

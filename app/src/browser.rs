@@ -13,7 +13,6 @@ pub(super) struct FolderCovers {
     pub(super) path: String,
     pub(super) source_path: PathBuf,
     pub(super) media: i32,
-    pub(super) metadata_ready: bool,
     pub(super) sources: Vec<gimage_catalog::ScannedFile>,
     pub(super) images: Rc<VecModel<slint::Image>>,
     requested: Vec<Option<u64>>,
@@ -31,7 +30,6 @@ impl FolderCovers {
             path: display_path(&source_path),
             source_path,
             media,
-            metadata_ready: media >= 0,
             sources,
             images: Rc::new(VecModel::from(vec![slint::Image::default(); count])),
             requested: vec![None; count],
@@ -96,9 +94,7 @@ pub(super) struct BrowserState {
     pub(super) rows: Rc<VecModel<GridRow>>,
     pub(super) folder_covers: Vec<FolderCovers>,
     pub(super) child_folder_model: Rc<VecModel<ChildFolder>>,
-    folder_metadata_revision: u64,
     pub(super) folder_order_revision: u64,
-    folder_metadata_cancel: Option<gimage_core::CancellationToken>,
     pub(super) visible_folders: Range<usize>,
     pub(super) format_model: Rc<VecModel<FormatChip>>,
     extensions: Vec<String>,
@@ -131,9 +127,7 @@ impl BrowserState {
             rows: Rc::new(VecModel::from(Vec::<GridRow>::new())),
             folder_covers: Vec::new(),
             child_folder_model: Rc::new(VecModel::default()),
-            folder_metadata_revision: 0,
             folder_order_revision: 0,
-            folder_metadata_cancel: None,
             visible_folders: 0..0,
             format_model: Rc::new(VecModel::from(Vec::<FormatChip>::new())),
             extensions: Vec::new(),
@@ -340,78 +334,11 @@ impl UiState {
                     mtime_ns: source.modified_ns,
                     px,
                 };
-                if self.core.thumbs.send(request).is_ok() {
+                if self.core.queue_thumbnail(request) {
                     folder.requested[slot] = Some(self.generation);
                 }
             }
         }
-        self.request_folder_metadata(start..end);
-    }
-
-    fn request_folder_metadata(&mut self, visible: Range<usize>) {
-        if self.browser.folder_metadata_cancel.is_some() {
-            return;
-        }
-        let paths: Vec<_> = self.browser.folder_covers[visible]
-            .iter()
-            .filter(|folder| !folder.metadata_ready)
-            .map(|folder| folder.source_path.clone())
-            .collect();
-        if paths.is_empty() {
-            return;
-        }
-        let cancel = gimage_core::CancellationToken::new();
-        self.browser.folder_metadata_cancel = Some(cancel.clone());
-        let core = Arc::clone(&self.core);
-        let show_hidden = self.ui.global::<App>().get_show_hidden_assets();
-        let revision = self.browser.folder_metadata_revision;
-        let started = std::thread::Builder::new()
-            .name("gimage-folder-covers".into())
-            .spawn(move || {
-                let settings = core.settings_snapshot();
-                let folders = paths
-                    .into_iter()
-                    .take_while(|_| !cancel.is_cancelled())
-                    .map(|path| child_folder_info(path, &settings, show_hidden, &cancel))
-                    .collect();
-                if !cancel.is_cancelled() {
-                    core.emit(AppEvent::FolderMetadataReady { revision, folders });
-                }
-            });
-        if let Err(error) = started {
-            self.browser.folder_metadata_cancel = None;
-            self.toast(format!("无法读取文件夹封面：{error}"), true);
-        }
-    }
-
-    pub(super) fn finish_folder_metadata(&mut self, revision: u64, folders: Vec<ChildFolderInfo>) {
-        if revision != self.browser.folder_metadata_revision {
-            return;
-        }
-        self.browser.folder_metadata_cancel = None;
-        for child in folders {
-            let Some(index) = self
-                .browser
-                .folder_covers
-                .iter()
-                .position(|folder| folder.source_path == child.path)
-            else {
-                continue;
-            };
-            let previous = &mut self.browser.folder_covers[index];
-            if previous.sources != child.covers {
-                *previous = FolderCovers::new(child.path, child.media, child.covers);
-            } else {
-                previous.media = child.media;
-                previous.metadata_ready = true;
-            }
-            if let Some(mut row) = self.browser.child_folder_model.row_data(index) {
-                row.media = previous.media;
-                row.covers = ModelRc::new(previous.images.clone());
-                self.browser.child_folder_model.set_row_data(index, row);
-            }
-        }
-        self.request_folder_covers();
     }
 
     pub(super) fn sort_folder_cards(&mut self, parent: &std::path::Path, sort: gimage_core::FolderSort) {
@@ -476,21 +403,8 @@ impl UiState {
     }
 
     pub(super) fn refresh_after_changes(&mut self, changes: FolderChanges) {
-        self.cancel_folder_metadata();
-        for folder in &mut self.browser.folder_covers {
-            if changes.affects_subtree(&folder.source_path) {
-                folder.metadata_ready = false;
-            }
-        }
         self.invalidate_library_tree(changes);
         self.reload_view();
-    }
-
-    pub(super) fn cancel_folder_metadata(&mut self) {
-        self.browser.folder_metadata_revision = self.browser.folder_metadata_revision.wrapping_add(1);
-        if let Some(cancel) = self.browser.folder_metadata_cancel.take() {
-            cancel.cancel();
-        }
     }
 
     pub(super) fn set_folder_viewport(&mut self, visible: Range<usize>) {
@@ -565,7 +479,7 @@ impl UiState {
         let Some(entry) = self.browser.entries.get_mut(index) else {
             return;
         };
-        if entry.state != 0 || entry.thumb.is_some() {
+        if entry.state != 0 || entry.thumb.is_some() || entry.meta.missing {
             return;
         }
         let px = self.core.settings.read().thumbnail_px;
@@ -574,11 +488,14 @@ impl UiState {
             return;
         }
         let meta = entry.meta.clone();
-        actions::request_thumbnail(&self.core, &meta, px, self.generation);
+        if !actions::request_thumbnail(&self.core, &meta, px, self.generation) {
+            self.browser.requested.remove(&key);
+        }
     }
 
     pub(super) fn request_visible_thumbnails(&mut self) {
-        if self.page != 0 {
+        let app = self.ui.global::<App>();
+        if self.page != 0 || (app.get_scanning() && app.get_scan_in_place()) {
             return;
         }
         let start = self
@@ -991,8 +908,14 @@ impl UiState {
             .map(|entry| entry.meta.clone())
             .or_else(|| actions::image_meta_for(&self.core, id))
         else {
+            self.toast("无法打开文件：素材已不在当前目录。".into(), true);
             return;
         };
+        if meta.missing {
+            self.toast("无法打开文件：文件可能已改名、移动或删除。".into(), true);
+            self.refresh();
+            return;
+        }
         if self.page == 2 && self.saving.is_none() {
             self.park_editor();
         }
@@ -1113,7 +1036,7 @@ impl UiState {
                 if let Some(cell) = previous.get(&id) {
                     return cell.clone();
                 }
-                let _ = self.core.thumbs.send(ThumbRequest {
+                let _ = self.core.queue_thumbnail(ThumbRequest {
                     generation: self.generation,
                     cache_epoch,
                     target: ThumbTarget::Preview(item.id),
@@ -1255,6 +1178,55 @@ impl UiState {
         self.refresh_after_changes(FolderChanges::all());
     }
 
+    /// Recompute the folder cards from the index. Display preferences such as a
+    /// cover or a hidden asset change nothing on disk, so there is no reason to
+    /// walk the whole tree again.
+    pub(super) fn refresh_folder_cards(&mut self) {
+        let Some(session) = self
+            .core
+            .current_session()
+            .filter(|session| session.temporary_catalog.is_none() && session.id > 0)
+        else {
+            return;
+        };
+        if self.ui.global::<App>().get_scanning() {
+            // The running scan will publish cards for the new preferences.
+            self.refresh();
+            return;
+        }
+        let path = session.path.clone();
+        let folder_id = session.id;
+        let folder_sort = self.core.settings.read().folder_sorts.get(&path).copied().unwrap_or_default();
+        let generation = self.generation;
+        let core = Arc::clone(&self.core);
+        let show_hidden_assets = self.ui.global::<App>().get_show_hidden_assets();
+        let started = std::thread::Builder::new()
+            .name("gimage-folder-cards".into())
+            .spawn(move || {
+                let settings = core.settings_snapshot();
+                let files = actions::open_catalog(&core)
+                    .indexed_folder_files(folder_id)
+                    .unwrap_or_default();
+                if !core.is_current(generation) {
+                    return;
+                }
+                let mut children = crate::util::child_directories(&path, settings.include_hidden);
+                crate::util::sort_directories(&mut children, folder_sort);
+                let has_direct_media = files.iter().any(|file| {
+                    file.path.parent() == Some(path.as_path())
+                        && (show_hidden_assets || !settings.hidden_assets.contains(&file.path))
+                });
+                let descendants = actions::show_folder_descendants(!children.is_empty(), has_direct_media);
+                let children = crate::util::child_folder_infos(&path, children, &files, &settings, show_hidden_assets);
+                if core.is_current(generation) {
+                    core.emit(AppEvent::DirectoryContents { generation, children, descendants, sort: folder_sort });
+                }
+            });
+        if let Err(error) = started {
+            self.toast(format!("无法刷新文件夹：{error}"), true);
+        }
+    }
+
     pub(super) fn reload_view(&mut self) {
         if let Some(mut session) = self.core.current_session() {
             if session.temporary_catalog.is_some() {
@@ -1274,12 +1246,17 @@ impl UiState {
                 self.browser.filter.clone(),
                 self.ui.global::<App>().get_show_hidden_assets(),
                 false,
+                self.browser.loaded,
             );
-            self.clear_browser_results();
+            self.browser.requested.clear();
+            self.browser.loading_more = false;
             if let Some(app) = self.app() {
+                app.set_loading_more(false);
+                app.set_scan_in_place(true);
                 app.set_scanning(true);
                 app.set_scan_status("正在重新扫描…".into());
             }
+            self.start_scan_task();
         }
     }
 
@@ -1296,21 +1273,20 @@ impl UiState {
         self.browser.pending_reload = None;
         let generation = self.core.next_generation();
         let temporary = session.temporary_catalog.is_some();
-        let descendants = !temporary && (app.get_show_descendants() || app.get_search_active());
+        let descendants = app.get_show_descendants();
+        let searching = app.get_search_active();
         let mut filter = self.browser.filter.clone();
         filter
             .excluded_paths
             .clone_from(&session.filter.excluded_paths);
         if !temporary {
-            filter.max_directory_depth = Some(if descendants {
-                self.core.settings_snapshot().effective_scan_depth()
-            } else {
-                0
-            });
-            if !descendants {
+            filter.max_directory_depth = actions::browser_display_depth(
+                descendants, searching, self.core.settings_snapshot().effective_scan_depth());
+            if !descendants && !searching {
                 filter.directory_prefix = None;
             }
         }
+        let depth_changed = session.filter.max_directory_depth != filter.max_directory_depth;
         session.generation = generation;
         session.sort = self.browser.sort.clone();
         session.filter = filter;
@@ -1325,6 +1301,7 @@ impl UiState {
         self.browser.requested.clear();
         app.set_loading_more(false);
         app.set_can_load_more(false);
+        if depth_changed { self.rebuild_formats(); }
         actions::load_page(&self.core, generation, 0);
     }
 
@@ -1349,7 +1326,8 @@ impl UiState {
     }
 
     pub(super) fn load_more(&mut self) {
-        if self.browser.query_pending
+        if self.ui.global::<App>().get_scanning()
+            || self.browser.query_pending
             || self.browser.loading_more
             || self.browser.loaded as u64 >= self.browser.total
         {
@@ -1386,14 +1364,14 @@ impl UiState {
             settings.scan_depth = depth;
         }
         if let Err(error) = settings.save(&gimage_core::paths::settings_path()) {
-            self.toast(format!("无法保存扫描深度：{error}"), true);
+            self.toast(format!("无法保存子素材显示层级：{error}"), true);
             return;
         }
         self.core.update_settings(settings.clone());
         let app = self.ui.global::<App>();
         app.set_scan_depth_limit(i32::from(depth));
         app.set_settings_recursive(settings.recursive_scan);
-        self.refresh();
+        self.query_view();
     }
 
     pub(super) fn set_favorites_filter(&mut self, only: bool) {

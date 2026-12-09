@@ -18,7 +18,7 @@ fn main() {
             .file("src/macos.m")
             .flag("-fobjc-arc")
             .compile("gimage_macos");
-        for framework in ["AppKit", "AVFoundation", "CoreMedia", "CoreServices", "QuartzCore", "UniformTypeIdentifiers"] {
+        for framework in ["AppKit", "AVFoundation", "CoreMedia", "CoreServices", "NetFS", "QuartzCore", "UniformTypeIdentifiers"] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
     }

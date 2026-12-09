@@ -484,6 +484,7 @@ mod windows {
     }
 
     pub fn open_default(path: &Path) -> Result<(), String> {
+        let _apartment = UiApartment::new().map_err(|error| error.to_string())?;
         let path = wide(OsStr::new(&crate::util::display_path(path)));
         let open = wide(OsStr::new("open"));
         let result = unsafe {
@@ -788,7 +789,10 @@ pub fn open_default(path: &Path) -> Result<(), String> {
     let command = "open";
     #[cfg(not(target_os = "macos"))]
     let command = "xdg-open";
-    std::process::Command::new(command).arg(path).spawn().map(|_| ()).map_err(|error| error.to_string())
+    let status = std::process::Command::new(command).arg(path).status()
+        .map_err(|error| error.to_string())?;
+    if status.success() { Ok(()) }
+    else { Err(format!("系统无法用默认应用打开（{status}）")) }
 }
 
 #[cfg(not(windows))]

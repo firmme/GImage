@@ -11,10 +11,11 @@ use parking_lot::Mutex;
 const QUIET: Duration = Duration::from_millis(500);
 const MAX_WAIT: Duration = Duration::from_secs(3);
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
+const MAX_POLL_INTERVAL: Duration = Duration::from_secs(120);
 
 pub struct FolderWatch {
     path: PathBuf,
-    depth: u8,
+    depth: usize,
     generation: u64,
     pending: Arc<Mutex<Option<PendingChanges>>>,
     _watcher: Option<RecommendedWatcher>,
@@ -50,6 +51,7 @@ impl FolderChanges {
                 .any(|path| folder.starts_with(path) || path.parent() == Some(folder))
     }
 
+    #[cfg(test)]
     pub fn affects_subtree(&self, folder: &Path) -> bool {
         self.unknown
             || self
@@ -74,7 +76,7 @@ struct PendingChanges {
 }
 
 impl FolderWatch {
-    pub fn new(path: &Path, depth: u8, generation: u64) -> notify::Result<Self> {
+    pub fn new(path: &Path, depth: usize, generation: u64) -> notify::Result<Self> {
         let watch_root = path.to_owned();
         let watched_depth = depth.max(1);
         let pending = Arc::new(Mutex::new(None));
@@ -125,13 +127,8 @@ impl FolderWatch {
         })
     }
 
-    pub fn matches(&self, path: &Path, depth: u8) -> bool {
+    pub fn matches(&self, path: &Path, depth: usize) -> bool {
         self.path == path && self.depth == depth
-    }
-
-    pub fn begin_scan(&mut self, generation: u64) {
-        self.generation = generation;
-        self.pending.lock().take();
     }
 
     pub fn rebind_generation(&mut self, generation: u64) {
@@ -167,11 +164,11 @@ fn queue_changes(pending: &Mutex<Option<PendingChanges>>, changes: FolderChanges
 
 type Snapshot = HashMap<PathBuf, (Option<SystemTime>, u64, bool)>;
 
-fn snapshot(root: &Path, depth: u8, stop: &crossbeam_channel::Receiver<()>) -> Option<Snapshot> {
+fn snapshot(root: &Path, depth: usize, stop: &crossbeam_channel::Receiver<()>) -> Option<Snapshot> {
     let mut snapshot = HashMap::new();
     let max_files = gimage_catalog::ScanOptions::default().max_files as usize;
     for entry in walkdir::WalkDir::new(root)
-        .max_depth(usize::from(depth) + 1)
+        .max_depth(depth.saturating_add(1))
         .sort_by_file_name()
     {
         if stop.try_recv().is_err_and(|error| error.is_disconnected()) {
@@ -183,15 +180,16 @@ fn snapshot(root: &Path, depth: u8, stop: &crossbeam_channel::Receiver<()>) -> O
             Err(_) => continue,
         };
         let is_dir = entry.file_type().is_dir();
-        if !is_dir && ImageFormat::from_media_path(entry.path()).is_none() {
+        if !is_dir && (!entry.file_type().is_file() || ImageFormat::from_media_path(entry.path()).is_none()) {
             continue;
         }
-        if let Ok(metadata) = entry.metadata() {
-            snapshot.insert(
-                entry.into_path(),
-                (metadata.modified().ok(), metadata.len(), is_dir),
-            );
-        }
+        let stamp = if is_dir {
+            (None, 0, true)
+        } else {
+            let Ok(metadata) = entry.metadata() else { continue };
+            (metadata.modified().ok(), metadata.len(), false)
+        };
+        snapshot.insert(entry.into_path(), stamp);
         if snapshot.len() >= max_files {
             break;
         }
@@ -212,21 +210,32 @@ fn poll_changes(previous: &Snapshot, current: &Snapshot) -> FolderChanges {
     changed
 }
 
+/// Full-depth walks of a large share can take seconds; keep polling to a
+/// small fraction of the link instead of re-walking back to back.
+fn poll_interval(walk: Duration) -> Duration {
+    POLL_INTERVAL.max(walk.saturating_mul(10)).min(MAX_POLL_INTERVAL)
+}
+
 fn start_poll(
     path: PathBuf,
-    depth: u8,
+    depth: usize,
     pending: Arc<Mutex<Option<PendingChanges>>>,
 ) -> std::io::Result<crossbeam_channel::Sender<()>> {
     let (stop, stopped) = crossbeam_channel::bounded::<()>(0);
     std::thread::Builder::new()
         .name("gimage-folder-poll".into())
         .spawn(move || {
+            let walk = Instant::now();
             let mut previous = snapshot(&path, depth, &stopped);
+            let mut interval = poll_interval(walk.elapsed());
             let mut offline = previous.is_none();
-            while stopped.recv_timeout(POLL_INTERVAL)
+            while stopped.recv_timeout(interval)
                 == Err(crossbeam_channel::RecvTimeoutError::Timeout)
             {
-                let Some(current) = snapshot(&path, depth, &stopped) else {
+                let walk = Instant::now();
+                let current = snapshot(&path, depth, &stopped);
+                interval = poll_interval(walk.elapsed());
+                let Some(current) = current else {
                     offline = true;
                     continue;
                 };
@@ -245,7 +254,7 @@ fn start_poll(
     Ok(stop)
 }
 
-fn affects_catalog(event: &Event, root: &Path, depth: u8) -> bool {
+fn affects_catalog(event: &Event, root: &Path, depth: usize) -> bool {
     if event.need_rescan() {
         return true;
     }
@@ -260,7 +269,7 @@ fn affects_catalog(event: &Event, root: &Path, depth: u8) -> bool {
         || event.paths.iter().any(|path| {
             if path
                 .strip_prefix(root)
-                .is_ok_and(|relative| relative.components().count() > usize::from(depth) + 1)
+                .is_ok_and(|relative| relative.components().count() > depth.saturating_add(1))
             {
                 return false;
             }
@@ -312,6 +321,30 @@ mod tests {
             assert!(Instant::now() < deadline, "folder change was not detected");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn polling_backs_off_for_slow_walks() {
+        assert_eq!(poll_interval(Duration::from_millis(50)), POLL_INTERVAL);
+        assert_eq!(poll_interval(Duration::from_secs(3)), Duration::from_secs(30));
+        assert_eq!(poll_interval(Duration::from_secs(60)), MAX_POLL_INTERVAL);
+    }
+
+    #[test]
+    fn polling_only_reports_visible_catalog_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let old = temp.path().join("old.png");
+        std::fs::write(&old, b"fixture").unwrap();
+        let (_stop, active) = crossbeam_channel::bounded(0);
+        let before = snapshot(temp.path(), 1, &active).unwrap();
+        std::fs::write(temp.path().join("unrelated.txt"), b"ignore").unwrap();
+        let same = snapshot(temp.path(), 1, &active).unwrap();
+        assert!(poll_changes(&before, &same).paths.is_empty());
+
+        let new = temp.path().join("new.png");
+        std::fs::rename(&old, &new).unwrap();
+        let after = snapshot(temp.path(), 1, &active).unwrap();
+        assert_eq!(poll_changes(&same, &after).paths, HashSet::from([old, new]));
     }
 
     #[test]

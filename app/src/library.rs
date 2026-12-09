@@ -1,5 +1,6 @@
 use super::*;
 use crate::LibraryRow;
+use gimage_core::settings::ExternalDropAction;
 use crate::folder_watch::FolderChanges;
 use crate::file_history::{Direction, Entry as FileHistoryEntry, History, Replay};
 use std::path::Path;
@@ -19,10 +20,17 @@ pub(super) struct LibraryState {
     tree_changes: FolderChanges,
     drag: Vec<PathBuf>,
     drag_inbox: bool,
+    pending_drop: Option<DroppedTransfer>,
     name_operation: Option<NameOperation>,
     file_operations: Option<crossbeam_channel::Sender<FileJob>>,
     file_history: History,
     files_in_flight: usize,
+}
+
+struct DroppedTransfer {
+    paths: Vec<PathBuf>,
+    destination: PathBuf,
+    from_inbox: bool,
 }
 
 #[derive(Clone)]
@@ -335,6 +343,16 @@ impl UiState {
             core.emit(AppEvent::LibraryValidated { smb, result });
         }) {
             self.finish_library_validation(smb, Err(error.to_string()));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mount_smb_library(&mut self, address: String) {
+        let core = Arc::clone(&self.core);
+        if let Err(error) = std::thread::Builder::new().name("gimage-smb-mount".into()).spawn(move || {
+            core.emit(AppEvent::LibraryValidated { smb: true, result: crate::macos::mount_smb(&address) });
+        }) {
+            self.finish_library_validation(true, Err(error.to_string()));
         }
     }
 
@@ -916,7 +934,8 @@ impl UiState {
         if self.save_libraries(settings) {
             self.close_browser_preview();
             self.set_marked(HashSet::new());
-            self.refresh();
+            self.refresh_folder_cards();
+            self.query_view();
         }
     }
 
@@ -929,7 +948,7 @@ impl UiState {
         if self.save_libraries(settings) {
             self.toast("已设为文件夹封面".into(), false);
             self.close_browser_preview();
-            self.refresh();
+            self.refresh_folder_cards();
         }
     }
 
@@ -1216,7 +1235,8 @@ impl UiState {
     }
 
     pub(super) fn drop_on_library_from(&mut self, paths: Vec<PathBuf>, target: &str, internal: bool, from_inbox: bool) {
-        if paths.is_empty() || self.saving.is_some() || self.pending_confirm.is_some() || self.ui.global::<App>().get_inbox_move_open() {
+        if paths.is_empty() || self.saving.is_some() || self.pending_confirm.is_some() || self.ui.global::<App>().get_inbox_move_open()
+            || self.library.pending_drop.is_some() {
             return;
         }
         if matches!(self.page, 0 | 1) {
@@ -1231,15 +1251,7 @@ impl UiState {
                     .find(|folder| folder.path == target)
                     .map(|folder| PathBuf::from(folder.path.as_str()))
             }) {
-                if from_inbox {
-                    if let [source] = paths.as_slice() && source.is_dir() {
-                        self.plan_inbox_folder_move(source.clone(), destination);
-                    } else {
-                        self.move_inbox_selection(paths, destination);
-                    }
-                } else {
-                    self.transfer_to(paths, destination, internal);
-                }
+                self.transfer_drop(DroppedTransfer { paths, destination, from_inbox }, internal);
                 return;
             }
             if !internal {
@@ -1249,7 +1261,11 @@ impl UiState {
                     .filter(|session| session.temporary_catalog.is_none())
                 {
                     self.close_browser_preview();
-                    self.transfer_to(paths, session.path, false);
+                    self.transfer_drop(DroppedTransfer {
+                        paths,
+                        destination: session.path,
+                        from_inbox: false,
+                    }, false);
                 } else if paths.len() == 1 && paths[0].is_dir() {
                     self.open_folder_at(paths[0].clone(), true);
                 } else {
@@ -1259,6 +1275,63 @@ impl UiState {
         } else if !internal {
             self.drop_paths(paths);
         }
+    }
+
+    fn transfer_drop(&mut self, drop: DroppedTransfer, moving: bool) {
+        use crate::util::{StorageKind, storage_kind};
+        let external_to_local = storage_kind(&drop.destination) == StorageKind::Local
+            && drop.paths.iter().any(|source| matches!(storage_kind(source),
+                StorageKind::Network | StorageKind::Removable | StorageKind::External));
+        if !external_to_local {
+            self.execute_drop(drop, moving);
+            return;
+        }
+        match self.core.settings_snapshot().external_drop_action {
+            ExternalDropAction::Copy => self.execute_drop(drop, false),
+            ExternalDropAction::Move => self.execute_drop(drop, true),
+            ExternalDropAction::Ask => {
+                let app = self.ui.global::<App>();
+                app.set_transfer_destination(display_path(&drop.destination).into());
+                app.set_transfer_count(drop.paths.len() as i32);
+                self.library.pending_drop = Some(drop);
+                app.set_transfer_open(true);
+            }
+        }
+    }
+
+    fn execute_drop(&mut self, drop: DroppedTransfer, moving: bool) {
+        let DroppedTransfer { paths, destination, from_inbox } = drop;
+        if moving && from_inbox {
+            if let [source] = paths.as_slice() && source.is_dir() {
+                self.plan_inbox_folder_move(source.clone(), destination);
+            } else {
+                self.move_inbox_selection(paths, destination);
+            }
+        } else {
+            self.transfer_to(paths, destination, moving);
+        }
+    }
+
+    fn finish_transfer_drop(&mut self, choice: i32, remember: bool) {
+        self.ui.global::<App>().set_transfer_open(false);
+        let Some(drop) = self.library.pending_drop.take() else { return };
+        let action = ExternalDropAction::from_index(choice);
+        if action == ExternalDropAction::Ask { return; }
+        if remember {
+            let mut settings = self.core.settings_snapshot();
+            settings.external_drop_action = action;
+            match settings.save(&gimage_core::paths::settings_path()) {
+                Ok(()) => {
+                    self.core.update_settings(settings);
+                    self.ui.global::<App>().set_settings_external_drop(action.index());
+                    if let Some(window) = &self.settings_window {
+                        window.global::<App>().set_settings_external_drop(action.index());
+                    }
+                }
+                Err(error) => self.toast(format!("无法保存拖拽偏好：{error}"), true),
+            }
+        }
+        self.execute_drop(drop, action == ExternalDropAction::Move);
     }
 
     pub(super) fn update_video(&mut self) {
@@ -1282,7 +1355,15 @@ impl UiState {
                     self.video = Some(player);
                     None
                 }
-                Err(error) => Some(error),
+                Err(error) => {
+                    if path.metadata().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+                        self.close_browser_preview();
+                        self.refresh();
+                        self.report_open_failure(&path, &error, true);
+                        return;
+                    }
+                    Some(error)
+                }
             }
         } else {
             self.video
@@ -1330,6 +1411,16 @@ pub(super) fn wire(ui: &MainWindow, queue: ActionQueue) {
             });
         });
     }
+    #[cfg(target_os = "macos")]
+    action!(on_add_smb_library, |address| |s: &mut UiState| {
+        let app = s.ui.global::<App>();
+        if app.get_smb_pending() { return; }
+        app.set_smb_error("".into());
+        app.set_smb_pending(true);
+        s.mount_smb_library(address.to_string());
+    });
+    action!(on_transfer_choice, |choice, remember| |s: &mut UiState|
+        s.finish_transfer_drop(choice, remember));
     action!(on_remove_library, |path| |s: &mut UiState| {
         let mut settings = s.core.settings_snapshot();
         settings
@@ -1385,7 +1476,8 @@ pub(super) fn wire(ui: &MainWindow, queue: ActionQueue) {
             push(&queue, |s| {
                 let app = s.ui.global::<App>();
                 app.set_show_hidden_assets(!app.get_show_hidden_assets());
-                s.refresh();
+                s.refresh_folder_cards();
+                s.query_view();
             })
         });
     }
@@ -1463,7 +1555,7 @@ mod tests {
         assert_eq!(paths, [root.to_owned(), leaf.clone()]);
         assert!(rows[0].has_children && rows[0].expanded);
         assert!(!rows[1].has_children && !rows[1].expanded);
-        let info = crate::util::child_folder_info(leaf, &Settings::default(), false, &Default::default());
+        let info = crate::util::scan_child_folder_info(leaf, &Settings::default(), false);
         assert_eq!(info.media, 1);
         assert_eq!(info.covers.len(), 1);
     }
@@ -1479,12 +1571,12 @@ mod tests {
         settings
             .folder_cover_paths
             .insert(root.to_owned(), root.join("e.png"));
-        let info = crate::util::child_folder_info(root.to_owned(), &settings, false, &Default::default());
+        let info = crate::util::scan_child_folder_info(root.to_owned(), &settings, false);
         assert_eq!(info.media, 4);
         assert_eq!(info.covers[0].path, root.join("e.png"));
         assert_eq!(info.covers.len(), 1);
         settings.folder_cover_paths.clear();
-        let restored = crate::util::child_folder_info(root.to_owned(), &settings, true, &Default::default());
+        let restored = crate::util::scan_child_folder_info(root.to_owned(), &settings, true);
         assert_eq!(restored.media, 5);
         assert_eq!(restored.covers.len(), 4);
         assert_eq!(restored.covers[0].path, root.join("a.png"));

@@ -207,7 +207,26 @@ pub fn smb_path(address: &str) -> Option<PathBuf> {
     Some(PathBuf::from(format!(r"\\{}", parts.join("\\"))))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StorageKind {
+    Local,
+    Network,
+    Removable,
+    External,
+    Unknown,
+}
+
 pub fn library_icon(path: &Path) -> &'static str {
+    match storage_kind(path) {
+        StorageKind::Local | StorageKind::Unknown => "library",
+        StorageKind::Network => "network-drive",
+        StorageKind::Removable => "usb-drive",
+        StorageKind::External => "external-drive",
+    }
+}
+
+pub fn storage_kind(path: &Path) -> StorageKind {
+    use StorageKind::*;
     #[cfg(windows)]
     {
         use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
@@ -220,25 +239,25 @@ pub fn library_icon(path: &Path) -> &'static str {
                     STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY, StorageDeviceProperty},
             },
         };
-        let Some(Component::Prefix(prefix)) = path.components().next() else { return "library"; };
+        let Some(Component::Prefix(prefix)) = path.components().next() else { return Unknown; };
         let letter = match prefix.kind() {
-            Prefix::UNC(..) | Prefix::VerbatimUNC(..) => return "network-drive",
+            Prefix::UNC(..) | Prefix::VerbatimUNC(..) => return Network,
             Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter,
-            _ => return "library",
+            _ => return Unknown,
         };
         let drive = char::from(letter);
         let root = crate::transfer::wide_path(Path::new(&format!("{drive}:\\")));
         match unsafe { GetDriveTypeW(root.as_ptr()) } {
-            4 => return "network-drive",
-            2 => return "usb-drive",
+            4 => return Network,
+            2 => return Removable,
             3 => {}
-            _ => return "library",
+            _ => return Unknown,
         }
         let volume = format!(r"\\.\{drive}:");
         let Ok(handle) = std::fs::OpenOptions::new()
             .access_mode(0)
             .open(volume)
-        else { return "library"; };
+        else { return Local; };
         let query = STORAGE_PROPERTY_QUERY {
             PropertyId: StorageDeviceProperty, QueryType: PropertyStandardQuery, AdditionalParameters: [0],
         };
@@ -252,19 +271,21 @@ pub fn library_icon(path: &Path) -> &'static str {
         if result != 0 && bytes as usize >= std::mem::offset_of!(STORAGE_DEVICE_DESCRIPTOR, RawPropertiesLength) {
             let descriptor = unsafe { &*descriptor.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>() };
             if descriptor.BusType == BusTypeUsb {
-                return if descriptor.RemovableMedia { "usb-drive" } else { "external-drive" };
+                return if descriptor.RemovableMedia { Removable } else { External };
             }
         }
+        return Local;
     }
     #[cfg(target_os = "macos")]
     match crate::macos::library_volume(path) {
-        1 => return "network-drive",
-        2 => return "usb-drive",
-        3 => return "external-drive",
-        _ => {}
+        1 => return Network,
+        2 => return Removable,
+        3 => return External,
+        0 => return Local,
+        _ => return Unknown,
     }
-    let _ = path;
-    "library"
+    #[cfg(not(any(windows, target_os = "macos")))]
+    { let _ = path; Unknown }
 }
 
 pub fn is_remote_directory(path: &Path) -> bool {
@@ -508,50 +529,66 @@ pub fn sort_directories(paths: &mut [PathBuf], sort: gimage_core::FolderSort) {
     }
 }
 
-pub fn child_folder_info(
-    path: PathBuf, settings: &gimage_core::Settings, show_hidden_assets: bool,
-    cancel: &gimage_core::CancellationToken,
-) -> crate::events::ChildFolderInfo {
+pub fn child_folder_infos(
+    root: &Path,
+    children: Vec<PathBuf>,
+    files: &[gimage_catalog::ScannedFile],
+    settings: &gimage_core::Settings,
+    show_hidden_assets: bool,
+) -> Vec<crate::events::ChildFolderInfo> {
     const MAX_COVERS: usize = 4;
-    let mut media = 0i32;
-    let preferred = settings.folder_cover_paths.get(&path);
-    let mut covers: Vec<((bool, String), gimage_catalog::ScannedFile)> = Vec::new();
-    let canonical = path.canonicalize().ok();
-    let options = gimage_catalog::ScanOptions {
-        include_hidden: settings.include_hidden,
-        max_depth: usize::from(settings.effective_scan_depth().max(1)),
-        ..Default::default()
-    };
-    let scan = gimage_catalog::scan_folder(&path, &options, cancel, |_| {});
-    for mut file in scan.into_iter().flat_map(|output| output.files) {
-        // Preserve the card's path spelling, including on Windows UNC paths.
-        if let Some(canonical) = &canonical
-            && let Ok(relative) = file.path.strip_prefix(canonical)
-        {
-            file.path = path.join(relative);
-        }
-        let source = &file.path;
-        if !show_hidden_assets && settings.hidden_assets.contains(source) { continue; }
-        media = media.saturating_add(1);
-        let name = (preferred != Some(source), file_name_of(source).to_lowercase());
-        let compare = |other: &((bool, String), gimage_catalog::ScannedFile)| {
-            (&other.0, &other.1.path).cmp(&(&name, source))
-        };
-        let index = covers.binary_search_by(compare).unwrap_or_else(|index| index);
-        if index >= MAX_COVERS { continue; }
-        covers.insert(index, (name, file));
-        covers.truncate(MAX_COVERS);
-    }
-    if covers.first().is_some_and(|(_, file)| preferred == Some(&file.path)) {
-        covers.truncate(1);
-    }
-    crate::events::ChildFolderInfo {
+    let mut folders: Vec<_> = children.into_iter().map(|path| crate::events::ChildFolderInfo {
         color_index: i32::from(settings.folder_colors.get(&path).copied().unwrap_or(0)),
         pinned: settings.pinned_folders.contains(&path),
         path,
-        media,
-        covers: covers.into_iter().map(|(_, file)| file).collect(),
+        media: 0,
+        covers: Vec::new(),
+    }).collect();
+    let indexes: std::collections::HashMap<_, _> = folders.iter().enumerate()
+        .filter_map(|(index, folder)| Some((folder.path.file_name()?.to_owned(), index)))
+        .collect();
+    let mut candidates = vec![Vec::new(); folders.len()];
+    for file in files {
+        let Ok(relative) = file.path.strip_prefix(root) else { continue };
+        let mut components = relative.components();
+        let Some(name) = components.next() else { continue };
+        let rest = components.as_path();
+        if rest.as_os_str().is_empty() { continue; }
+        let Some(&index) = indexes.get(name.as_os_str()) else { continue };
+        let folder = &mut folders[index];
+        let path = folder.path.join(rest);
+        if !show_hidden_assets && settings.hidden_assets.contains(&path) { continue; }
+
+        folder.media = folder.media.saturating_add(1);
+        let preferred = settings.folder_cover_paths.get(&folder.path);
+        let rank = (preferred != Some(&path), file_name_of(&path).to_lowercase(), path);
+        let ranked = &mut candidates[index];
+        let slot = ranked.binary_search(&rank).unwrap_or_else(|slot| slot);
+        if slot >= MAX_COVERS { continue; }
+        let cover = gimage_catalog::ScannedFile { path: rank.2.clone(), ..file.clone() };
+        ranked.insert(slot, rank);
+        folder.covers.insert(slot, cover);
+        ranked.truncate(MAX_COVERS);
+        folder.covers.truncate(MAX_COVERS);
     }
+    for (folder, ranked) in folders.iter_mut().zip(candidates) {
+        if ranked.first().is_some_and(|rank| !rank.0) { folder.covers.truncate(1); }
+    }
+    folders
+}
+
+#[cfg(test)]
+pub fn scan_child_folder_info(
+    path: PathBuf, settings: &gimage_core::Settings, show_hidden_assets: bool,
+) -> crate::events::ChildFolderInfo {
+    let parent = path.parent().unwrap().canonicalize().unwrap();
+    let scan = gimage_catalog::scan_folder(&path, &gimage_catalog::ScanOptions {
+        include_hidden: settings.include_hidden,
+        max_depth: usize::MAX,
+        ..Default::default()
+    }, &Default::default(), |_| {}).unwrap();
+    child_folder_infos(&parent, vec![path], &scan.files, settings, show_hidden_assets)
+        .pop().unwrap()
 }
 
 pub fn directory_stats(path: &Path) -> Result<crate::events::DirectoryStats, String> {
