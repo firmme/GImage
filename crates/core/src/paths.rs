@@ -77,6 +77,36 @@ pub fn ensure_dir(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)
 }
 
+/// Returns `true` if a file or directory is hidden: either its name starts
+/// with `.` or its OS metadata carries the hidden attribute
+/// (`FILE_ATTRIBUTE_HIDDEN` on Windows, `UF_HIDDEN` on macOS).
+pub fn is_hidden_entry(name: &str, metadata: Option<&std::fs::Metadata>) -> bool {
+    if name.starts_with('.') {
+        return true;
+    }
+    let Some(metadata) = metadata else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0 {
+            return true;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        const UF_HIDDEN: u32 = 0x8000;
+        if metadata.st_flags() & UF_HIDDEN != 0 {
+            return true;
+        }
+    }
+    let _ = metadata;
+    false
+}
+
 /// Human-readable size, e.g. "1.4 MB". Used by the UI for file sizes.
 pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];

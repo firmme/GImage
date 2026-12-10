@@ -37,7 +37,7 @@ mod win {
                 CLSCTX_INPROC_SERVER, CoCreateInstance, DVASPECT_CONTENT, FORMATETC, IDataObject,
                 STGMEDIUM, TYMED_HGLOBAL,
             },
-            DataExchange::RegisterClipboardFormatW,
+            DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW},
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
             Ole::{
                 CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE,
@@ -244,6 +244,10 @@ mod win {
             }
         })()
         .map_err(|error| format!("无法写入文件剪贴板：{error}"))
+    }
+
+    pub fn has_clipboard_files() -> bool {
+        unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() }
     }
 
     pub fn get_clipboard() -> std::result::Result<(Vec<PathBuf>, bool), String> {
@@ -582,6 +586,11 @@ pub fn put_clipboard(paths: &[PathBuf], cut: bool) -> Result<(), String> {
 #[cfg(target_os = "macos")]
 thread_local! {
     static CUT_CHANGE: std::cell::Cell<Option<libc::c_long>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(not(windows))]
+pub fn has_clipboard_files() -> bool {
+    get_clipboard().is_ok_and(|(paths, _)| !paths.is_empty())
 }
 
 #[cfg(not(windows))]

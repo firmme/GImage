@@ -605,9 +605,9 @@ pub(crate) fn collect_paths(
         };
         if level > 0
             && !include_hidden
-            && path
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+            && path.file_name().is_some_and(|name| {
+                gimage_core::paths::is_hidden_entry(&name.to_string_lossy(), Some(&metadata))
+            })
         {
             continue;
         }

@@ -6,7 +6,7 @@ import { App, ChildFolder, GridRow, ImageCell } from "state.slint";
 import { LibrarySidebar, SectionResize } from "library.slint";
 import { PreviewPage, PreviewOverlay } from "preview.slint";
 import { Icon } from "icons.slint";
-import { DirectoryMenu, FileMenu, IconMenu } from "context.slint";
+import { BrowserBlankMenu, DirectoryMenu, FileMenu, IconMenu } from "context.slint";
 import {
     AppButton, Badge, Chip, Divider, EmptyHint, FullName, HProgress, IconButton, MetaRow, SectionTitle, SlimScrollbar,
 } from "widgets.slint";
@@ -449,7 +449,7 @@ component FileInspector inherits InspectorScroll {
             clicked => { App.edit-param-changed("open-editor", 0); }
         }
         if !App.sel-video: AppButton {
-            text: "导出副本…";
+            text: "导出副本";
             icon: "export";
             enabled: !App.sel-missing;
             clicked => { App.open-export(); }
@@ -598,7 +598,7 @@ component FolderCard inherits Rectangle {
             directory: root.folder.path;
             inbox: App.inbox-path != "";
             browser-card: true;
-            context-requested(x, y) => { keys.focus(); App.folder-card-clicked(root.folder.path, 4); folder-menu.show-at-pointer(x, y); }
+            context-requested(x, y) => { keys.focus(); App.folder-card-clicked(root.folder.path, 4); App.refresh-clipboard(); folder-menu.show-at-pointer(x, y); }
             clicked => { if (!self.drag-started) { keys.focus(); App.folder-card-clicked(root.folder.path, self.click-mode); } }
             double-clicked => { if (!self.drag-started && self.click-mode == 0) { App.open-folder-path(root.folder.path); } }
         }
@@ -755,6 +755,23 @@ export component BrowserPage inherits Rectangle {
                 horizontal-stretch: 1;
                 background: Theme.bg;
 
+                blank-menu := BrowserBlankMenu {
+                    width: parent.width;
+                    height: parent.height;
+                    TouchArea {
+                        enabled: App.page == 0 && App.folder-path != "" && !App.temporary-browser;
+                        pointer-event(event) => {
+                            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                                App.focus-grid += 1;
+                            } else if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
+                                App.focus-grid += 1;
+                                App.refresh-clipboard();
+                                blank-menu.show-at-pointer(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                            }
+                        }
+                    }
+                }
+
                 VerticalLayout {
                     x: 0px;
                     y: 0px;
@@ -827,7 +844,7 @@ export component BrowserPage inherits Rectangle {
                             alignment: center;
                             AppButton {
                                 width: 148px;
-                                text: "打开文件夹…";
+                                text: "打开文件夹";
                                 icon: "folder";
                                 primary: true;
                                 clicked => { App.open-folder(); }
@@ -960,16 +977,24 @@ export component BrowserPage inherits Rectangle {
 }
 
 export component BrowserStatusBar inherits Rectangle {
-    height: 26px;
+    height: Theme.status-bar-h;
     background: Theme.surface;
     accessible-role: content-info;
     accessible-label: "状态栏";
 
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: 1px;
+        background: Theme.border;
+    }
+
     HorizontalLayout {
         width: parent.width;
         height: parent.height;
-        padding-top: 1px;
-        padding-bottom: 1px;
+        padding-top: 3px;
+        padding-bottom: 3px;
         padding-left: 12px;
         padding-right: 12px;
         spacing: 8px;

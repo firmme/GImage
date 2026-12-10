@@ -756,6 +756,34 @@ impl UiState {
                 let name = file_name_of(&path);
                 self.name_dialog(NameOperation::Directory(path), "重命名文件夹", name);
             }
+            "copy" | "cut" => {
+                let cut = action == "cut";
+                let display_key = display_path(&path);
+                let paths = if self.browser.marked_folders.contains(&display_key) {
+                    self.selection_paths(None)
+                } else {
+                    vec![path]
+                };
+                if paths.is_empty() {
+                    return;
+                }
+                let message = Self::clipboard_toast(&paths, cut);
+                match crate::transfer::put_clipboard(&paths, cut) {
+                    Ok(()) => {
+                        self.ui.global::<App>().set_clipboard_has_files(true);
+                        self.toast(message, false);
+                    }
+                    Err(error) => self.toast(error, true),
+                }
+            }
+            "paste" => {
+                match crate::transfer::get_clipboard() {
+                    Ok((paths, move_files)) => {
+                        self.transfer_to(paths, path, move_files);
+                    }
+                    Err(error) => self.toast(error, true),
+                }
+            }
             "recycle" => self.confirm_recycle(vec![path]),
             "export" => {
                 if let Some(destination) = rfd::FileDialog::new()
@@ -987,6 +1015,17 @@ impl UiState {
             .collect()
     }
 
+    pub(super) fn clipboard_toast(paths: &[PathBuf], cut: bool) -> String {
+        let verb = if cut { "已剪切" } else { "已复制" };
+        let has_dir = paths.iter().any(|path| path.is_dir());
+        let has_file = paths.iter().any(|path| !path.is_dir());
+        match (has_dir, has_file) {
+            (true, false) => format!("{verb}文件夹"),
+            (false, true) => format!("{verb}文件"),
+            _ => format!("{verb} {} 个项目", paths.len()),
+        }
+    }
+
     fn browser_key(&mut self, key: &str, delta: i32) {
         if self.page != 0 || self.pending_confirm.is_some() {
             return;
@@ -1001,21 +1040,24 @@ impl UiState {
             }
             "step" | "extend" => self.step_browser_grid(delta, key == "extend"),
             "copy" | "cut" => {
+                let cut = key == "cut";
                 let paths = self.selection_paths(None);
                 if paths.is_empty() {
                     return;
                 }
-                let message = if key == "cut" {
-                    "已剪切文件"
-                } else {
-                    "已复制文件"
-                };
-                match crate::transfer::put_clipboard(&paths, key == "cut") {
-                    Ok(()) => self.toast(message.into(), false),
+                let message = Self::clipboard_toast(&paths, cut);
+                match crate::transfer::put_clipboard(&paths, cut) {
+                    Ok(()) => {
+                        self.ui.global::<App>().set_clipboard_has_files(true);
+                        self.toast(message, false);
+                    }
                     Err(error) => self.toast(error, true),
                 }
             }
             "paste" => {
+                if !crate::transfer::has_clipboard_files() {
+                    return;
+                }
                 let Some(target) = self
                     .core
                     .current_session()

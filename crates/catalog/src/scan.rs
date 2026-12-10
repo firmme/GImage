@@ -75,10 +75,6 @@ const JUNK_DIRS: &[&str] = &[
     "Config.Msi",
 ];
 
-fn is_hidden_name(name: &str) -> bool {
-    name.starts_with('.')
-}
-
 fn is_junk_dir(name: &str) -> bool {
     JUNK_DIRS.iter().any(|junk| name.eq_ignore_ascii_case(junk))
 }
@@ -94,7 +90,9 @@ fn entry_allowed(entry: &DirEntry, options: &ScanOptions) -> bool {
     if is_junk_dir(&name) {
         return false;
     }
-    if !options.include_hidden && is_hidden_name(&name) {
+    if !options.include_hidden
+        && gimage_core::paths::is_hidden_entry(&name, entry.metadata().ok().as_ref())
+    {
         return false;
     }
     true
@@ -242,7 +240,9 @@ pub fn scan_folder(
         }
 
         let name = entry.file_name().to_string_lossy();
-        if !options.include_hidden && is_hidden_name(&name) {
+        if !options.include_hidden
+            && gimage_core::paths::is_hidden_entry(&name, entry.metadata().ok().as_ref())
+        {
             skipped = skipped.saturating_add(1);
             continue;
         }
@@ -393,6 +393,41 @@ mod tests {
         // directory is still pruned even with hidden entries enabled.
         assert_eq!(out.files_seen, 4);
         assert_eq!(out.skipped, 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_hidden_attribute_is_filtered_unless_include_hidden() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let visible = root.join("visible.jpg");
+        let hidden_file = root.join("attr_hidden.jpg");
+        let hidden_dir = root.join("attr_hidden_dir");
+        let inside_hidden_dir = hidden_dir.join("inside.png");
+        write_file(&visible, 1);
+        write_file(&hidden_file, 1);
+        write_file(&inside_hidden_dir, 1);
+
+        for path in [&hidden_file, &hidden_dir] {
+            let status = std::process::Command::new("attrib")
+                .arg("+H")
+                .arg(path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        let excluded = scan_folder(root, &ScanOptions::default(), &CancellationToken::new(), |_| {}).unwrap();
+        assert_eq!(names(&excluded), vec!["visible.jpg"]);
+
+        let included = scan_folder(
+            root,
+            &ScanOptions { include_hidden: true, ..ScanOptions::default() },
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(names(&included), vec!["attr_hidden.jpg", "inside.png", "visible.jpg"]);
     }
 
     #[test]

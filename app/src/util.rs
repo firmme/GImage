@@ -476,7 +476,13 @@ fn visible_entries(path: &Path, show_hidden: bool) -> impl Iterator<Item = std::
         .into_iter()
         .flatten()
         .filter_map(Result::ok)
-        .filter(move |entry| show_hidden || !entry.file_name().to_string_lossy().starts_with('.'))
+        .filter(move |entry| {
+            show_hidden
+                || !gimage_core::paths::is_hidden_entry(
+                    &entry.file_name().to_string_lossy(),
+                    entry.metadata().ok().as_ref(),
+                )
+        })
 }
 
 fn is_child_directory(entry: &std::fs::DirEntry, kind: std::fs::FileType) -> bool {

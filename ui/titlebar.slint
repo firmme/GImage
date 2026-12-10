@@ -355,22 +355,22 @@ export component TitleBar inherits Rectangle {
                 + (App.page == 2 && App.edit-dirty ? 1 : 0)
                 + (root.browser-actions ? 2 + (App.scanning ? 0 : 1) : 0);
             commands: [
-                { label: "打开素材…", icon: "image", action: "open-image", shown: true },
-                { label: "打开目录…", icon: "folder", action: "open-folder", shown: App.page != 0 || App.fullscreen },
-                { label: App.native-tools ? "用其它软件打开…" : "使用默认应用打开", icon: "external", action: "open-with", shown: root.preview-actions, divider: true },
-                { label: "打开文件目录", icon: "folder", action: "reveal", shown: root.preview-actions },
+                { label: "打开素材", icon: "image", action: "open-image", shown: true },
+                { label: "打开目录", icon: "folder", action: "open-folder", shown: App.page != 0 || App.fullscreen },
+                { label: App.native-tools ? "用其他应用打开" : "使用默认应用打开", icon: "external", action: "open-with", shown: root.preview-actions, divider: true },
+                { label: App.macos ? "在访达中显示" : App.windows ? "在资源管理器中显示" : "显示文件位置", icon: "folder", action: "reveal", shown: root.preview-actions },
                 { label: "编辑", icon: "edit", action: "edit", shown: root.image-tools, divider: true },
                 { label: "打印", icon: "print", action: "print", shown: root.image-tools && App.native-tools },
-                { label: "设置为桌面背景", icon: "image", action: "wallpaper", shown: App.native-tools && root.preview-actions && !App.preview-video },
-                { label: "导出副本…", icon: "export", action: "export", shown: (root.preview-actions && !App.preview-video) || App.page == 2 },
+                { label: "设为桌面背景", icon: "image", action: "wallpaper", shown: App.native-tools && root.preview-actions && !App.preview-video },
+                { label: "导出副本", icon: "export", action: "export", shown: (root.preview-actions && !App.preview-video) || App.page == 2 },
                 { label: "清除草稿", icon: "trash", action: "clear-edit", shown: App.page == 2 && App.edit-dirty },
-                { label: App.favorites-only ? "显示全部图片" : "只看收藏", icon: "star", action: "favorite", shown: root.browser-actions, divider: true },
-                { label: App.show-hidden-assets ? "仅显示可见素材" : "显示隐藏素材", icon: "eye", action: "hidden-assets", shown: root.browser-actions },
+                { label: App.favorites-only ? "显示全部素材" : "只看收藏", icon: "star", action: "favorite", shown: root.browser-actions, divider: true },
+                { label: App.show-hidden-assets ? "仅显示正常素材" : "显示已隐藏素材", icon: "eye", action: "hidden-assets", shown: root.browser-actions },
                 { label: "重新扫描", icon: "refresh", action: "refresh", shown: root.browser-actions && !App.scanning },
                 { label: Theme.dark ? "切换浅色主题" : "切换深色主题", icon: "theme", action: "theme", shown: true, divider: true },
                 { label: "任务", icon: "tasks", action: "tasks", shown: App.fullscreen && App.active-tasks == 0 },
                 { label: "设置", icon: "settings", action: "settings", shown: true },
-                { label: "文件关联…", icon: "link", action: "association", shown: App.native-tools },
+                { label: "文件关联", icon: "link", action: "association", shown: App.native-tools },
             ];
             chosen(action) => {
                 if (action == "open-image") { App.open-image(); }

@@ -2050,10 +2050,18 @@ impl UiState {
             self.reset_thumbnails();
         }
         if settings.include_hidden != previous.include_hidden {
+            self.rebuild_library();
+            self.configure_inbox();
             self.refresh();
         } else if settings.effective_scan_depth() != previous.effective_scan_depth() {
             self.query_view();
         }
+        if let Some(window) = &self.settings_window {
+            let _ = window.hide();
+        }
+        let app = self.ui.global::<App>();
+        app.set_confirm_in_settings(false);
+        app.set_toast_in_settings(false);
     }
 
     fn refresh_settings_stats(&mut self) {
@@ -2432,10 +2440,18 @@ impl UiState {
             }
             "copy-path" => self.copy_text(display_path(&meta.path)),
             "copy-name" => self.copy_text(file_name_of(&meta.path)),
-            "copy-file" => {
+            "copy-file" | "cut-file" => {
+                let cut = action == "cut-file";
                 let paths = self.selection_paths(Some(id));
-                match crate::transfer::put_clipboard(&paths, false) {
-                    Ok(()) => self.toast("已复制文件".into(), false),
+                if paths.is_empty() {
+                    return;
+                }
+                let message = Self::clipboard_toast(&paths, cut);
+                match crate::transfer::put_clipboard(&paths, cut) {
+                    Ok(()) => {
+                        self.ui.global::<App>().set_clipboard_has_files(true);
+                        self.toast(message, false);
+                    }
                     Err(error) => self.toast(error, true),
                 }
             }
@@ -2665,6 +2681,14 @@ pub fn wire(ui: &MainWindow, queue: ActionQueue) {
             app.set_mark_color(-1);
         }
     });
+    {
+        let weak = ui.as_weak();
+        app.on_refresh_clipboard(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<App>().set_clipboard_has_files(crate::transfer::has_clipboard_files());
+            }
+        });
+    }
     simple!(on_refresh, |s| s.refresh());
     simple!(on_load_more, |s| s.load_more());
     simple!(on_undo, |s| s.undo());

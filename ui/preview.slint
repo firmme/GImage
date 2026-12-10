@@ -1,6 +1,7 @@
 import { Theme } from "theme.slint";
 import { App } from "state.slint";
 import { FileMenu } from "context.slint";
+import { TaskStatus } from "tasks.slint";
 import { AppButton, EmptyHint, IconButton, VideoBadge } from "widgets.slint";
 import { Icon } from "icons.slint";
 
@@ -12,7 +13,7 @@ component ZoomField inherits Rectangle {
     property <bool> typing: false;
 
     width: 80px;
-    height: 27px;
+    height: 24px;
     border-radius: Theme.radius-sm;
     border-width: 1px;
     border-color: value.has-focus ? Theme.focus : Theme.border-strong;
@@ -80,7 +81,7 @@ component ZoomField inherits Rectangle {
         IconButton {
             x: 55px;
             y: 1px;
-            side: 25px;
+            side: 22px;
             icon: "chevron-down";
             tip: "缩放选项";
             clicked => { zoom-options.show({x: 0px, y: -216px}); }
@@ -103,12 +104,6 @@ component PreviewStatus inherits HorizontalLayout {
     horizontal-stretch: 1;
     min-width: 0px;
     spacing: 4px;
-    if !App.fullscreen: IconButton {
-        side: 26px;
-        icon: "sidebar-left";
-        tip: App.browser-left-open ? "隐藏左侧边栏" : "显示左侧边栏";
-        clicked => { App.browser-left-open = !App.browser-left-open; }
-    }
     if App.preview-id >= 0: Text {
         min-width: 0px;
         horizontal-stretch: 1;
@@ -120,12 +115,6 @@ component PreviewStatus inherits HorizontalLayout {
         color: Theme.text-muted;
         vertical-alignment: center;
         overflow: elide;
-    }
-    if !App.fullscreen: IconButton {
-        side: 26px;
-        icon: "sidebar-right";
-        tip: App.browser-right-open ? "隐藏右侧信息栏" : "显示右侧信息栏";
-        clicked => { App.browser-right-open = !App.browser-right-open; }
     }
 }
 
@@ -157,7 +146,7 @@ component VideoControls inherits HorizontalLayout {
     }
 
     AppButton {
-        height: 29px;
+        height: 24px;
         compact: true;
         text: App.video-playing ? "暂停" : "播放";
         enabled: !App.preview-loading && App.video-error == "";
@@ -201,73 +190,33 @@ export component PreviewPage inherits Rectangle {
     background: Theme.canvas;
     callback fullscreen-requested();
 
-    property <bool> fit-mode: true;
-    property <float> fixed-scale: 1;
-    property <float> zoom: fit-mode ? fit-scale() : fixed-scale;
-    property <length> pan-x: 0px;
-    property <length> pan-y: 0px;
     property <bool> dragging: false;
     property <length> drag-x: 0px;
     property <length> drag-y: 0px;
     property <length> drag-pan-x: 0px;
     property <length> drag-pan-y: 0px;
     property <bool> immersive: App.fullscreen;
-    property <int> source-w: App.preview-source-w > 0 ? App.preview-source-w : App.preview-w;
-    property <int> source-h: App.preview-source-h > 0 ? App.preview-source-h : App.preview-h;
+    property <int> source-w: App.preview-effective-w;
+    property <int> source-h: App.preview-effective-h;
     property <int> image-key: App.preview-id;
-    property <bool> useful-detail: !root.fit-mode && App.preview-w > 0
+    property <bool> useful-detail: !App.preview-fit-mode && App.preview-w > 0
         && max(root.source-w, root.source-h) > App.preview-base-edge
-        && root.zoom * App.dpi-scale * max(root.source-w, root.source-h) > App.preview-base-edge * 1.08;
+        && App.preview-zoom * App.dpi-scale * max(root.source-w, root.source-h) > App.preview-base-edge * 1.08;
+    property <length> canvas-w: canvas.width;
+    property <length> canvas-h: canvas.height;
 
-    changed image-key => { root.fit-image(); }
+    init => {
+        App.preview-canvas-w = canvas.width;
+        App.preview-canvas-h = canvas.height;
+    }
+    changed canvas-w => { App.preview-canvas-w = root.canvas-w; }
+    changed canvas-h => { App.preview-canvas-h = root.canvas-h; }
+    changed image-key => { App.preview-fit-image(); }
     changed immersive => {
         if (root.immersive) { root.reveal-chrome(false); }
         else { chrome-timeout.stop(); }
     }
     changed useful-detail => { App.preview-detail-changed(root.useful-detail); }
-
-    pure function fit-scale() -> float {
-        if (root.source-w < 1 || root.source-h < 1) { return 1; }
-        return min((canvas.width - 16px) / (root.source-w * 1px),
-            (canvas.height - 16px) / (root.source-h * 1px));
-    }
-
-    function fit-image() {
-        root.fit-mode = true;
-        root.pan-x = 0px;
-        root.pan-y = 0px;
-    }
-
-    function zoom-at(next-scale: float, mx: length, my: length) {
-        if (App.preview-video || App.preview-w <= 0) { return; }
-        let old = root.zoom;
-        let next = clamp(next-scale, min(0.01 / App.dpi-scale, root.fit-scale()), max(16 / App.dpi-scale, root.fit-scale()));
-        let cx = canvas.width / 2;
-        let cy = canvas.height / 2;
-        root.pan-x = mx - cx - (mx - cx - root.pan-x) * (next / old);
-        root.pan-y = my - cy - (my - cy - root.pan-y) * (next / old);
-        root.fixed-scale = next;
-        root.fit-mode = false;
-    }
-
-    function set-percent(percent: float) {
-        root.zoom-at(percent / 100 / App.dpi-scale, canvas.width / 2, canvas.height / 2);
-    }
-
-    function actual-size() {
-        root.set-percent(100);
-        root.pan-x = 0px;
-        root.pan-y = 0px;
-    }
-
-    function toggle-fit() {
-        if (root.fit-mode) { root.actual-size(); }
-        else { root.fit-image(); }
-    }
-
-    function toggle-exif() {
-        App.exif-open = !App.exif-open;
-    }
 
     function reveal-chrome(keep-open: bool) {
         if (!App.fullscreen) { return; }
@@ -299,7 +248,7 @@ export component PreviewPage inherits Rectangle {
             x: 0;
             y: 0;
             width: root.width;
-            height: root.height - (App.fullscreen && !App.preview-video ? 0px : Theme.preview-status-h);
+            height: root.height - (App.fullscreen && App.preview-video ? Theme.status-bar-h : 0px);
             clip: true;
 
             if App.preview-video: VideoSurface {
@@ -310,10 +259,10 @@ export component PreviewPage inherits Rectangle {
 
             if !App.preview-video && App.preview-w > 0: Image {
                 source: App.preview-image;
-                x: (canvas.width - self.width) / 2 + root.pan-x;
-                y: (canvas.height - self.height) / 2 + root.pan-y;
-                width: root.source-w * root.zoom * 1px;
-                height: root.source-h * root.zoom * 1px;
+                x: (canvas.width - self.width) / 2 + App.preview-pan-x;
+                y: (canvas.height - self.height) / 2 + App.preview-pan-y;
+                width: root.source-w * App.preview-zoom * 1px;
+                height: root.source-h * App.preview-zoom * 1px;
                 image-fit: fill;
             }
 
@@ -344,8 +293,8 @@ export component PreviewPage inherits Rectangle {
                             root.dragging = true;
                             root.drag-x = self.mouse-x;
                             root.drag-y = self.mouse-y;
-                            root.drag-pan-x = root.pan-x;
-                            root.drag-pan-y = root.pan-y;
+                            root.drag-pan-x = App.preview-pan-x;
+                            root.drag-pan-y = App.preview-pan-y;
                             root.reveal-chrome(true);
                         } else if (pe.kind == PointerEventKind.up || pe.kind == PointerEventKind.cancel) {
                             root.dragging = false;
@@ -354,15 +303,15 @@ export component PreviewPage inherits Rectangle {
                             App.preview-activity += 1;
                             root.reveal-chrome(root.dragging || self.mouse-y < 44px || self.mouse-y > self.height - 40px);
                             if (root.dragging) {
-                                root.pan-x = root.drag-pan-x + self.mouse-x - root.drag-x;
-                                root.pan-y = root.drag-pan-y + self.mouse-y - root.drag-y;
+                                App.preview-pan-x = root.drag-pan-x + self.mouse-x - root.drag-x;
+                                App.preview-pan-y = root.drag-pan-y + self.mouse-y - root.drag-y;
                             }
                         }
                     }
-                    double-clicked => { if (!App.preview-video) { root.toggle-fit(); } }
+                    double-clicked => { if (!App.preview-video) { App.preview-toggle-fit(); } }
                     scroll-event(event) => {
                         if (App.preview-video || event.delta-y == 0px) { return reject; }
-                        root.zoom-at(root.zoom * (event.delta-y > 0px ? 1.16 : 0.86), self.mouse-x, self.mouse-y);
+                        App.preview-zoom-at(App.preview-zoom * (event.delta-y > 0px ? 1.16 : 0.86), self.mouse-x, self.mouse-y);
                         return accept;
                     }
                 }
@@ -375,7 +324,7 @@ export component PreviewPage inherits Rectangle {
                     alignment: center;
                     AppButton {
                         width: 148px;
-                        text: "打开图片…";
+                        text: "打开图片";
                         icon: "image";
                         primary: true;
                         clicked => { App.open-image(); }
@@ -434,63 +383,91 @@ export component PreviewPage inherits Rectangle {
                 }
             }
         }
+    }
+}
 
-        if !App.fullscreen || App.preview-chrome || App.preview-video: status-bar := Rectangle {
-            x: 0;
-            y: root.height - self.height;
-            width: root.width;
-            height: Theme.preview-status-h;
-            background: Theme.surface;
-            HorizontalLayout {
-                padding-left: 8px;
-                padding-right: 8px;
-                padding-top: 3px;
-                padding-bottom: 3px;
-                spacing: 4px;
-                if App.preview-video: VideoControls {}
-                if !App.preview-video: IconButton {
-                    icon: "info";
-                    tip: App.exif-open ? "关闭 EXIF 信息" : "EXIF 信息";
-                    active: App.exif-open;
-                    enabled: App.preview-id >= 0;
-                    side: 29px;
-                    clicked => { root.toggle-exif(); }
-                }
-                PreviewStatus {}
-                if !App.preview-video && App.preview-id >= 0: IconButton {
-                    icon: "star"; tip: "收藏"; side: 29px; active: App.sel-favorite;
-                    clicked => { App.star-clicked(App.preview-id); }
-                }
-                if !App.preview-video && App.preview-id >= 0: IconButton {
-                    icon: root.fit-mode ? "" : "fit";
-                    glyph: "1:1";
-                    tip: root.fit-mode ? "切换到 100% 实际像素" : "适应窗口";
-                    side: 29px;
-                    clicked => { root.toggle-fit(); }
-                }
-                if !App.preview-video && App.preview-id >= 0: ZoomField {
-                    percent: max(1, round(root.zoom * App.dpi-scale * 100));
-                    apply(percent) => { root.set-percent(percent); }
-                    actual => { root.actual-size(); }
-                    fit => { root.fit-image(); }
-                }
-                if !App.preview-video && App.preview-id >= 0: IconButton {
-                    icon: "plus"; tip: "放大"; side: 29px;
-                    clicked => { root.set-percent(root.zoom * App.dpi-scale * 120); }
-                }
-                if !App.preview-video && App.preview-id >= 0: IconButton {
-                    icon: "minus"; tip: "缩小"; side: 29px;
-                    clicked => { root.set-percent(root.zoom * App.dpi-scale * 83.33); }
-                }
-                IconButton {
-                    icon: App.fullscreen ? "fullscreen-exit" : "fullscreen";
-                    tip: App.fullscreen ? "退出全屏 · Esc" : "全屏 · F11";
-                    side: 29px;
-                    enabled: App.preview-id >= 0;
-                    clicked => { root.fullscreen-requested(); }
-                }
-            }
+export component PreviewStatusBar inherits Rectangle {
+    callback fullscreen-requested();
+    height: Theme.status-bar-h;
+    background: Theme.surface;
+    accessible-role: content-info;
+    accessible-label: "状态栏";
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: 1px;
+        background: Theme.border;
+    }
+
+    HorizontalLayout {
+        width: parent.width;
+        height: parent.height;
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 3px;
+        padding-bottom: 3px;
+        spacing: 6px;
+        if !App.fullscreen: IconButton {
+            side: 24px;
+            icon: "sidebar-left";
+            tip: App.browser-left-open ? "隐藏左侧边栏" : "显示左侧边栏";
+            checkable: true;
+            active: App.browser-left-open;
+            clicked => { App.browser-left-open = !App.browser-left-open; }
         }
+        if App.preview-video: VideoControls {}
+        if !App.preview-video: IconButton {
+            icon: "info";
+            tip: App.exif-open ? "关闭 EXIF 信息" : "EXIF 信息";
+            active: App.exif-open;
+            enabled: App.preview-id >= 0;
+            side: 24px;
+            clicked => { App.exif-open = !App.exif-open; }
+        }
+        PreviewStatus {}
+        if !App.preview-video && App.preview-id >= 0: IconButton {
+            icon: "star"; tip: "收藏"; side: 24px; active: App.sel-favorite;
+            clicked => { App.star-clicked(App.preview-id); }
+        }
+        if !App.preview-video && App.preview-id >= 0: IconButton {
+            icon: App.preview-fit-mode ? "" : "fit";
+            glyph: "1:1";
+            tip: App.preview-fit-mode ? "切换到 100% 实际像素" : "适应窗口";
+            side: 24px;
+            clicked => { App.preview-toggle-fit(); }
+        }
+        if !App.preview-video && App.preview-id >= 0: ZoomField {
+            percent: max(1, round(App.preview-zoom * App.dpi-scale * 100));
+            apply(percent) => { App.preview-set-percent(percent); }
+            actual => { App.preview-actual-size(); }
+            fit => { App.preview-fit-image(); }
+        }
+        if !App.preview-video && App.preview-id >= 0: IconButton {
+            icon: "plus"; tip: "放大"; side: 24px;
+            clicked => { App.preview-set-percent(App.preview-zoom * App.dpi-scale * 120); }
+        }
+        if !App.preview-video && App.preview-id >= 0: IconButton {
+            icon: "minus"; tip: "缩小"; side: 24px;
+            clicked => { App.preview-set-percent(App.preview-zoom * App.dpi-scale * 83.33); }
+        }
+        IconButton {
+            icon: App.fullscreen ? "fullscreen-exit" : "fullscreen";
+            tip: App.fullscreen ? "退出全屏 · Esc" : "全屏 · F11";
+            side: 24px;
+            enabled: App.preview-id >= 0;
+            clicked => { root.fullscreen-requested(); }
+        }
+        if !App.fullscreen: IconButton {
+            side: 24px;
+            icon: "sidebar-right";
+            tip: App.browser-right-open ? "隐藏右侧信息栏" : "显示右侧信息栏";
+            checkable: true;
+            active: App.browser-right-open;
+            clicked => { App.browser-right-open = !App.browser-right-open; }
+        }
+        if !App.fullscreen: TaskStatus {}
     }
 }
 
@@ -560,7 +537,7 @@ export component PreviewOverlay inherits Rectangle {
         width: 82px + App.preview-items.length * (self.tile-width + 6px);
         height: 62px;
         x: (parent.width - self.width) / 2;
-        y: parent.height - self.height - Theme.preview-status-h - 7px;
+        y: parent.height - self.height - (App.fullscreen && (App.preview-chrome || App.preview-video) ? Theme.status-bar-h : 0px) - 7px;
         HorizontalLayout {
             padding: 6px;
             spacing: 6px;

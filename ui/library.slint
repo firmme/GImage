@@ -27,6 +27,7 @@ component TreeEntry inherits Rectangle {
 
     function open-menu(x: length, y: length) {
         root.focus-node();
+        App.refresh-clipboard();
         folder-menu.show-at-pointer(x, y);
     }
 
@@ -508,6 +509,8 @@ export component LibrarySidebar inherits Rectangle {
                     if (App.macos && event.text == Key.Backspace) { App.directory-action(App.tree-focus, "recycle"); return accept; }
                     if (event.text == Key.Return) { App.directory-action(App.tree-focus, "open"); return accept; }
                     if (event.text == "r" || event.text == "R") { App.directory-action(App.tree-focus, "rename"); return accept; }
+                    if (event.text == "c" || event.text == "C") { App.directory-action(App.tree-focus, "copy"); return accept; }
+                    if (App.native-tools && (event.text == "x" || event.text == "X")) { App.directory-action(App.tree-focus, "cut"); return accept; }
                     if (event.modifiers.shift && (event.text == "n" || event.text == "N")) { App.directory-action(App.tree-focus, "new-child"); return accept; }
                     return reject;
                 }

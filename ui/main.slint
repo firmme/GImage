@@ -2,6 +2,7 @@ import { Icon } from "icons.slint";
 import { Theme } from "theme.slint";
 import { App, ChildFolder, ConvertRow, FolderRow, FormatChip, GridRow, ImageCell, InboxFolderRow, LibraryRow, RenameRow, TaskRow } from "state.slint";
 import { BrowserPage, BrowserStatusBar } from "browser.slint";
+import { PreviewStatusBar } from "preview.slint";
 import { EditorPage } from "editor.slint";
 import { TasksPage, TaskNotice } from "tasks.slint";
 export { SettingsWindow } from "settings.slint";
@@ -193,6 +194,10 @@ export component MainWindow inherits Window {
                 fullscreen-requested => { root.toggle-fullscreen(); }
             }
             if App.page == 0 && !App.fullscreen: BrowserStatusBar { width: app-root.width; }
+            if App.page == 1 && !App.fullscreen: PreviewStatusBar {
+                width: app-root.width;
+                fullscreen-requested => { root.toggle-fullscreen(); }
+            }
             if App.page == 2: EditorPage { vertical-stretch: 1; }
             if App.page == 3: TasksPage { vertical-stretch: 1; }
             if App.page == 5: ConvertPage { vertical-stretch: 1; }
@@ -202,6 +207,12 @@ export component MainWindow inherits Window {
             x: 0;
             y: 0;
             width: parent.width;
+        }
+        if App.page == 1 && App.fullscreen && (App.preview-chrome || App.preview-video): PreviewStatusBar {
+            x: 0px;
+            y: app-root.height - self.height;
+            width: app-root.width;
+            fullscreen-requested => { root.toggle-fullscreen(); }
         }
         if !App.fullscreen && ((App.toolbox-open && App.toolbox-pinned) || (App.card-size-open && App.card-size-pinned)): TouchArea {
             x: 0px;
@@ -345,13 +356,13 @@ export component MainWindow inherits Window {
         notice := TaskNotice {
             visible: App.task-notice-open;
             x: app-root.width - self.width - 18px;
-            y: app-root.height - self.height - (App.page == 0 && !App.fullscreen ? 40px : 18px);
+            y: app-root.height - self.height - (App.page <= 1 && !App.fullscreen ? Theme.status-bar-h + 14px : 18px);
         }
         if App.toast-message != "" && !App.toast-in-settings: Toast {
             width: min(self.error ? 560px : 360px, app-root.width - 48px);
             x: app-root.width - self.width - 18px;
             y: App.task-notice-open ? notice.y - self.height - 8px
-                : app-root.height - self.height - (App.page == 0 && !App.fullscreen ? 40px : 18px);
+                : app-root.height - self.height - (App.page <= 1 && !App.fullscreen ? Theme.status-bar-h + 14px : 18px);
             message: App.toast-message;
             error: App.toast-error;
         }

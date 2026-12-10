@@ -291,6 +291,8 @@ export global App {
     in-out property <string> file-undo-label: "";
     in-out property <string> file-redo-label: "";
     in-out property <bool> file-history-busy: false;
+    in-out property <bool> clipboard-has-files: false;
+    callback refresh-clipboard();
     callback file-history-action(string);
     callback browser-key(string, int);
     callback drag-files(int);
@@ -367,6 +369,49 @@ export global App {
     in-out property <bool> exif-open: false;
     in-out property <string> sel-encoding: "—";
     in-out property <string> exif-text: "";
+    in-out property <bool> preview-fit-mode: true;
+    in-out property <float> preview-fixed-scale: 1;
+    in-out property <length> preview-pan-x: 0px;
+    in-out property <length> preview-pan-y: 0px;
+    in-out property <length> preview-canvas-w: 0px;
+    in-out property <length> preview-canvas-h: 0px;
+    out property <int> preview-effective-w: preview-source-w > 0 ? preview-source-w : preview-w;
+    out property <int> preview-effective-h: preview-source-h > 0 ? preview-source-h : preview-h;
+    pure public function preview-fit-scale() -> float {
+        if (self.preview-effective-w < 1 || self.preview-effective-h < 1 || self.preview-canvas-w <= 16px || self.preview-canvas-h <= 16px) { return 1; }
+        return min((self.preview-canvas-w - 16px) / (self.preview-effective-w * 1px),
+            (self.preview-canvas-h - 16px) / (self.preview-effective-h * 1px));
+    }
+    out property <float> preview-zoom: preview-fit-mode ? preview-fit-scale() : preview-fixed-scale;
+    public function preview-fit-image() {
+        self.preview-fit-mode = true;
+        self.preview-pan-x = 0px;
+        self.preview-pan-y = 0px;
+    }
+    public function preview-zoom-at(next-scale: float, mx: length, my: length) {
+        if (self.preview-video || self.preview-w <= 0) { return; }
+        let old = self.preview-zoom;
+        let fit = self.preview-fit-scale();
+        let next = clamp(next-scale, min(0.01 / self.dpi-scale, fit), max(16 / self.dpi-scale, fit));
+        let cx = self.preview-canvas-w / 2;
+        let cy = self.preview-canvas-h / 2;
+        self.preview-pan-x = mx - cx - (mx - cx - self.preview-pan-x) * (next / old);
+        self.preview-pan-y = my - cy - (my - cy - self.preview-pan-y) * (next / old);
+        self.preview-fixed-scale = next;
+        self.preview-fit-mode = false;
+    }
+    public function preview-set-percent(percent: float) {
+        self.preview-zoom-at(percent / 100 / self.dpi-scale, self.preview-canvas-w / 2, self.preview-canvas-h / 2);
+    }
+    public function preview-actual-size() {
+        self.preview-set-percent(100);
+        self.preview-pan-x = 0px;
+        self.preview-pan-y = 0px;
+    }
+    public function preview-toggle-fit() {
+        if (self.preview-fit-mode) { self.preview-actual-size(); }
+        else { self.preview-fit-image(); }
+    }
     callback preview-detail-changed(bool);
 
     // ---- editor -----------------------------------------------------------

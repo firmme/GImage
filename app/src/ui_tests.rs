@@ -332,7 +332,7 @@ fn file_menu_tracks_clicks_and_opens_inward_at_window_edges() {
     // The first command is inset below the corner where the menu meets the pointer.
     for (anchor, first_command) in [
         ((380.0, 130.0), (395.0, 149.0)),
-        ((1300.0, 750.0), (1095.0, 266.0)),
+        ((1300.0, 750.0), (1095.0, 237.0)),
     ] {
         *received.borrow_mut() = None;
         let at = LogicalPosition::new(anchor.0, anchor.1);
@@ -527,7 +527,7 @@ fn preview_shows_close_on_activity_and_moves_image_actions_into_the_menu() {
     let mut status_geometry = None;
     for video in [false, true] {
         app.set_preview_video(video);
-        let status = ElementHandle::find_by_element_id(&window, "PreviewPage::status-bar").next().unwrap();
+        let status = ElementHandle::find_by_accessible_label(&window, "状态栏").next().unwrap();
         let geometry = (status.absolute_position().y, status.size().height);
         if let Some(previous) = status_geometry {
             assert_eq!(geometry, previous);
@@ -747,7 +747,7 @@ fn right_click_on_folder_dispatches_directory_actions() {
     let observed = Rc::clone(&command);
     app.on_directory_action(move |path, action| *observed.borrow_mut() = Some((path, action)));
     ElementHandle::find_by_accessible_label(&window, "Destination").next().unwrap().mock_single_click(Button::Right);
-    ElementHandle::find_by_accessible_label(&window, "新建子文件夹…").next().unwrap().mock_single_click(Button::Left);
+    ElementHandle::find_by_accessible_label(&window, "新建子文件夹").next().unwrap().mock_single_click(Button::Left);
     assert_eq!(*command.borrow(), Some((folder.path, "new-child".into())));
 }
 
@@ -1739,7 +1739,7 @@ fn browser_status_bar_spans_the_window_below_both_sidebars() {
             let size = status.size();
             assert_eq!(position.x, 0.0);
             assert_eq!(size.width, 1360.0);
-            assert_eq!(size.height, 26.0);
+            assert_eq!(size.height, 30.0);
             assert_eq!(position.y + size.height, 860.0);
             assert_eq!(app.get_media_grid_bottom(), position.y);
         }
@@ -1750,7 +1750,18 @@ fn browser_status_bar_spans_the_window_below_both_sidebars() {
     let ring = ElementHandle::find_by_element_id(&window, "TaskStatus::ring").next().unwrap();
     assert_eq!(ring.size().width, 17.0);
     app.set_page(1);
-    assert!(ElementHandle::find_by_accessible_label(&window, "状态栏").next().is_none());
+    for (left, right) in [(true, true), (false, true), (true, false), (false, false)] {
+        app.set_browser_left_open(left);
+        app.set_browser_right_open(right);
+        let status = ElementHandle::find_by_accessible_label(&window, "状态栏")
+            .next().expect("preview should also show a full-width status bar");
+        let position = status.absolute_position();
+        let size = status.size();
+        assert_eq!(position.x, 0.0);
+        assert_eq!(size.width, 1360.0);
+        assert_eq!(size.height, 30.0);
+        assert_eq!(position.y + size.height, 860.0);
+    }
 }
 
 #[test]
@@ -1762,4 +1773,101 @@ fn empty_sidebar_shows_section_names_without_resize_handles() {
         assert!(ElementHandle::find_by_accessible_label(&window, label).next().is_some(), "{label}");
     }
     assert!(ElementHandle::find_by_element_id(&window, "SectionResize::grab").next().is_none());
+}
+
+#[test]
+fn cut_and_paste_context_menus_work_on_file_folder_and_blank_area() {
+    let window = window();
+    let app = window.global::<App>();
+    app.set_folder_path("D:\\Media".into());
+    app.set_child_folders(ModelRc::new(VecModel::from(vec![
+        ChildFolder { name: "Sub".into(), path: "D:\\Media\\Sub".into(), media: 0, ..Default::default() },
+    ])));
+    app.set_file_grid_prefix(1);
+    app.set_grid_rows(ModelRc::new(VecModel::from(vec![GridRow {
+        cells: ModelRc::new(VecModel::from(vec![
+            ImageCell { id: 7, name: "pic.png".into(), ..Default::default() },
+        ])),
+    }])));
+
+    let file_action = Rc::new(RefCell::new(None));
+    let capture = Rc::clone(&file_action);
+    app.on_file_action(move |id, action| *capture.borrow_mut() = Some((id, action.to_string())));
+
+    let dir_action = Rc::new(RefCell::new(None));
+    let capture = Rc::clone(&dir_action);
+    app.on_directory_action(move |path, action| *capture.borrow_mut() = Some((path.to_string(), action.to_string())));
+
+    let browser_key = Rc::new(RefCell::new(None));
+    let capture = Rc::clone(&browser_key);
+    app.on_browser_key(move |key, delta| *capture.borrow_mut() = Some((key.to_string(), delta)));
+
+    // File right-click -> 剪切文件
+    ElementHandle::find_by_accessible_label(&window, "pic.png")
+        .next().unwrap().mock_single_click(Button::Right);
+    ElementHandle::find_by_accessible_label(&window, "剪切文件")
+        .next().unwrap().mock_single_click(Button::Left);
+    assert_eq!(*file_action.borrow(), Some((7, "cut-file".into())));
+
+    // Folder right-click without clipboard files -> 剪切文件夹 visible, 粘贴 hidden
+    app.set_clipboard_has_files(false);
+    ElementHandle::find_by_accessible_label(&window, "Sub")
+        .next().unwrap().mock_single_click(Button::Right);
+    assert!(ElementHandle::find_by_accessible_label(&window, "复制文件夹").next().is_some());
+    assert!(ElementHandle::find_by_accessible_label(&window, "粘贴").next().is_none());
+    ElementHandle::find_by_accessible_label(&window, "剪切文件夹")
+        .next().unwrap().mock_single_click(Button::Left);
+    assert_eq!(*dir_action.borrow(), Some(("D:\\Media\\Sub".into(), "cut".into())));
+
+    // Blank area right-click without clipboard files -> 粘贴 hidden
+    let blank = LogicalPosition::new(650.0, 650.0);
+    pointer(&window, Button::Right, blank, blank);
+    assert!(ElementHandle::find_by_accessible_label(&window, "粘贴").next().is_none());
+    ElementHandle::find_by_accessible_label(&window, "刷新")
+        .next().unwrap().mock_single_click(Button::Left);
+
+    // With clipboard files -> 粘贴 visible in both folder menu and blank area menu
+    app.set_clipboard_has_files(true);
+    ElementHandle::find_by_accessible_label(&window, "Sub")
+        .next().unwrap().mock_single_click(Button::Right);
+    ElementHandle::find_by_accessible_label(&window, "粘贴")
+        .next().unwrap().mock_single_click(Button::Left);
+    assert_eq!(*dir_action.borrow(), Some(("D:\\Media\\Sub".into(), "paste".into())));
+
+    pointer(&window, Button::Right, blank, blank);
+    ElementHandle::find_by_accessible_label(&window, "粘贴")
+        .next().unwrap().mock_single_click(Button::Left);
+    assert_eq!(*browser_key.borrow(), Some(("paste".into(), 0)));
+}
+
+#[test]
+fn settings_window_navigation_advanced_capsule_and_bottom_save() {
+    i_slint_backend_testing::init_no_event_loop();
+    let settings = crate::SettingsWindow::new().unwrap();
+    settings.show().unwrap();
+    let app = settings.global::<App>();
+
+    let applied = Rc::new(RefCell::new(false));
+    let capture = Rc::clone(&applied);
+    app.on_settings_apply(move || *capture.borrow_mut() = true);
+
+    // Left navigation items exist; advanced nav items are hidden initially
+    assert!(ElementHandle::find_by_accessible_label(&settings, "外观").next().is_some());
+    assert!(ElementHandle::find_by_accessible_label(&settings, "扫描与性能").next().is_some());
+    assert!(ElementHandle::find_by_accessible_label(&settings, "关于").next().is_some());
+    assert!(ElementHandle::find_by_accessible_label(&settings, "内存与缓存").next().is_none());
+
+    // Toggle advanced settings capsule at bottom of left navigation
+    let adv = ElementHandle::find_by_accessible_label(&settings, "高级设置").next().unwrap();
+    assert_eq!(adv.accessible_checked(), Some(false));
+    adv.mock_single_click(Button::Left);
+    assert_eq!(adv.accessible_checked(), Some(true));
+    assert!(ElementHandle::find_by_accessible_label(&settings, "内存与缓存").next().is_some());
+
+    // Bottom-right save button triggers settings-apply
+    let save = ElementHandle::find_by_accessible_label(&settings, "保存设置").next().unwrap();
+    assert!(save.absolute_position().x > 600.0);
+    assert!(save.absolute_position().y > 450.0);
+    save.mock_single_click(Button::Left);
+    assert!(*applied.borrow());
 }
