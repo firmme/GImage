@@ -535,6 +535,39 @@ pub fn sort_directories(paths: &mut [PathBuf], sort: gimage_core::FolderSort) {
     }
 }
 
+fn folder_name_key(name: &std::ffi::OsStr) -> String {
+    let text = name.to_string_lossy();
+    #[cfg(windows)]
+    {
+        text.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        text.into_owned()
+    }
+}
+
+fn strip_root_relative(path: &Path, root: &Path) -> Option<PathBuf> {
+    if let Ok(relative) = path.strip_prefix(root) {
+        return Some(relative.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        let path_norm = display_path(path);
+        let root_norm = display_path(root);
+        let root_trimmed = root_norm.trim_end_matches(['\\', '/']);
+        let path_lower = path_norm.to_lowercase();
+        let root_lower = root_trimmed.to_lowercase();
+        if path_lower.starts_with(&root_lower) {
+            let rest = &path_norm[root_trimmed.len()..];
+            if let Some(rest) = rest.strip_prefix('\\').or_else(|| rest.strip_prefix('/')) {
+                return Some(PathBuf::from(rest));
+            }
+        }
+    }
+    None
+}
+
 pub fn child_folder_infos(
     root: &Path,
     children: Vec<PathBuf>,
@@ -551,16 +584,16 @@ pub fn child_folder_infos(
         covers: Vec::new(),
     }).collect();
     let indexes: std::collections::HashMap<_, _> = folders.iter().enumerate()
-        .filter_map(|(index, folder)| Some((folder.path.file_name()?.to_owned(), index)))
+        .filter_map(|(index, folder)| Some((folder_name_key(folder.path.file_name()?), index)))
         .collect();
     let mut candidates = vec![Vec::new(); folders.len()];
     for file in files {
-        let Ok(relative) = file.path.strip_prefix(root) else { continue };
+        let Some(relative) = strip_root_relative(&file.path, root) else { continue };
         let mut components = relative.components();
         let Some(name) = components.next() else { continue };
         let rest = components.as_path();
         if rest.as_os_str().is_empty() { continue; }
-        let Some(&index) = indexes.get(name.as_os_str()) else { continue };
+        let Some(&index) = indexes.get(&folder_name_key(name.as_os_str())) else { continue };
         let folder = &mut folders[index];
         let path = folder.path.join(rest);
         if !show_hidden_assets && settings.hidden_assets.contains(&path) { continue; }

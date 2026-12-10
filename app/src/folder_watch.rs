@@ -12,6 +12,8 @@ const QUIET: Duration = Duration::from_millis(500);
 const MAX_WAIT: Duration = Duration::from_secs(3);
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_POLL_INTERVAL: Duration = Duration::from_secs(120);
+const REMOTE_POLL_INTERVAL: Duration = Duration::from_secs(60);
+const REMOTE_MAX_POLL_INTERVAL: Duration = Duration::from_secs(300);
 
 pub struct FolderWatch {
     path: PathBuf,
@@ -80,8 +82,12 @@ impl FolderWatch {
         let watch_root = path.to_owned();
         let watched_depth = depth.max(1);
         let pending = Arc::new(Mutex::new(None));
+        let remote = crate::util::is_remote_directory(path);
         let mut watcher = None;
-        if !crate::util::is_remote_directory(path) {
+        // On Windows, ReadDirectoryChangesW uses native SMB2/SMB3 CHANGE_NOTIFY
+        // when supported by the server, avoiding periodic full-tree network walks.
+        // Only fall back to polling if the server/filesystem rejects watching.
+        if cfg!(windows) || !remote {
             let changes = Arc::clone(&pending);
             let target = watch_root.clone();
             match notify::recommended_watcher(move |event: notify::Result<Event>| {
@@ -111,7 +117,7 @@ impl FolderWatch {
         }
         let poll = if watcher.is_none() {
             Some(
-                start_poll(watch_root, watched_depth, Arc::clone(&pending))
+                start_poll(watch_root, watched_depth, remote, Arc::clone(&pending))
                     .map_err(notify::Error::io)?,
             )
         } else {
@@ -216,25 +222,44 @@ fn poll_interval(walk: Duration) -> Duration {
     POLL_INTERVAL.max(walk.saturating_mul(10)).min(MAX_POLL_INTERVAL)
 }
 
+fn poll_interval_for(walk: Duration, remote: bool) -> Duration {
+    if remote {
+        REMOTE_POLL_INTERVAL
+            .max(walk.saturating_mul(10))
+            .min(REMOTE_MAX_POLL_INTERVAL)
+    } else {
+        poll_interval(walk)
+    }
+}
+
 fn start_poll(
     path: PathBuf,
     depth: usize,
+    remote: bool,
     pending: Arc<Mutex<Option<PendingChanges>>>,
 ) -> std::io::Result<crossbeam_channel::Sender<()>> {
     let (stop, stopped) = crossbeam_channel::bounded::<()>(0);
     std::thread::Builder::new()
         .name("gimage-folder-poll".into())
         .spawn(move || {
+            // For remote shares, wait before the initial baseline snapshot so we
+            // don't double the network I/O alongside the foreground/background scan.
+            if remote
+                && stopped.recv_timeout(REMOTE_POLL_INTERVAL)
+                    != Err(crossbeam_channel::RecvTimeoutError::Timeout)
+            {
+                return;
+            }
             let walk = Instant::now();
             let mut previous = snapshot(&path, depth, &stopped);
-            let mut interval = poll_interval(walk.elapsed());
+            let mut interval = poll_interval_for(walk.elapsed(), remote);
             let mut offline = previous.is_none();
             while stopped.recv_timeout(interval)
                 == Err(crossbeam_channel::RecvTimeoutError::Timeout)
             {
                 let walk = Instant::now();
                 let current = snapshot(&path, depth, &stopped);
-                interval = poll_interval(walk.elapsed());
+                interval = poll_interval_for(walk.elapsed(), remote);
                 let Some(current) = current else {
                     offline = true;
                     continue;
@@ -328,6 +353,9 @@ mod tests {
         assert_eq!(poll_interval(Duration::from_millis(50)), POLL_INTERVAL);
         assert_eq!(poll_interval(Duration::from_secs(3)), Duration::from_secs(30));
         assert_eq!(poll_interval(Duration::from_secs(60)), MAX_POLL_INTERVAL);
+        assert_eq!(poll_interval_for(Duration::from_millis(50), true), REMOTE_POLL_INTERVAL);
+        assert_eq!(poll_interval_for(Duration::from_secs(10), true), Duration::from_secs(100));
+        assert_eq!(poll_interval_for(Duration::from_secs(60), true), REMOTE_MAX_POLL_INTERVAL);
     }
 
     #[test]

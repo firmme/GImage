@@ -1871,3 +1871,53 @@ fn settings_window_navigation_advanced_capsule_and_bottom_save() {
     save.mock_single_click(Button::Left);
     assert!(*applied.borrow());
 }
+
+#[test]
+fn macos_places_traffic_light_window_controls_on_the_top_left() {
+    let window = window();
+    let app = window.global::<App>();
+
+    // Windows default: controls stay on the top-right
+    app.set_macos(false);
+    app.set_windows(true);
+    let win_close = ElementHandle::find_by_accessible_label(&window, "关闭").next().unwrap();
+    assert!(win_close.absolute_position().x > 1200.0);
+
+    // macOS: traffic lights sit on the top-left in Close, Minimize, Maximize order
+    app.set_macos(true);
+    app.set_windows(false);
+    let close = ElementHandle::find_by_accessible_label(&window, "关闭").next().unwrap();
+    let minimize = ElementHandle::find_by_accessible_label(&window, "最小化").next().unwrap();
+    let maximize = ElementHandle::find_by_accessible_label(&window, "最大化").next().unwrap();
+    assert!(close.absolute_position().x < 40.0);
+    assert!(close.absolute_position().x < minimize.absolute_position().x);
+    assert!(minimize.absolute_position().x < maximize.absolute_position().x);
+    assert!(maximize.absolute_position().x < 100.0);
+
+    let events = Rc::new(RefCell::new(Vec::new()));
+    {
+        let log = Rc::clone(&events);
+        app.on_exit_requested(move || log.borrow_mut().push("close"));
+    }
+    {
+        let log = Rc::clone(&events);
+        window.on_minimize_window(move || log.borrow_mut().push("minimize"));
+    }
+    {
+        let log = Rc::clone(&events);
+        window.on_toggle_maximize(move || log.borrow_mut().push("maximize"));
+    }
+    minimize.mock_single_click(Button::Left);
+    maximize.mock_single_click(Button::Left);
+    close.mock_single_click(Button::Left);
+    assert_eq!(*events.borrow(), vec!["minimize", "maximize", "close"]);
+
+    // Settings window also places macOS close traffic light on the top-left
+    let settings = crate::SettingsWindow::new().unwrap();
+    settings.show().unwrap();
+    let sapp = settings.global::<App>();
+    sapp.set_macos(true);
+    sapp.set_windows(false);
+    let settings_close = ElementHandle::find_by_accessible_label(&settings, "关闭设置").next().unwrap();
+    assert!(settings_close.absolute_position().x < 40.0);
+}

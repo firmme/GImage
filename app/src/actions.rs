@@ -20,6 +20,10 @@ use crate::util::{
 };
 
 pub const PAGE_SIZE: u32 = 300;
+/// Remote (SMB/network) folders with a complete cached scan newer than this
+/// are served directly from SQLite on open; live changes are still picked up
+/// via SMB2 CHANGE_NOTIFY / background polling, and manual F5 always rescans.
+const REMOTE_RESCAN_TTL: Duration = Duration::from_secs(300);
 
 pub(super) fn open_catalog(core: &AppCore) -> parking_lot::MutexGuard<'_, gimage_catalog::Catalog> {
     // parking_lot guard is not tied to a std MutexGuard; wrapper keeps callers
@@ -37,7 +41,15 @@ pub fn browser_display_depth(descendants: bool, searching: bool, depth: u8) -> O
     if searching { None } else if descendants { Some(depth) } else { Some(0) }
 }
 
-pub fn begin_scan(core: &Arc<AppCore>, path: PathBuf, sort: SortSpec, mut filter: ImageFilter, show_hidden_assets: bool, record_recent: bool, previously_loaded: u32) -> u64 {
+pub fn begin_scan(core: &Arc<AppCore>, path: PathBuf, sort: SortSpec, filter: ImageFilter, show_hidden_assets: bool, record_recent: bool, previously_loaded: u32) -> u64 {
+    begin_scan_with_policy(core, path, sort, filter, show_hidden_assets, record_recent, previously_loaded, true)
+}
+
+pub fn begin_folder_scan(core: &Arc<AppCore>, path: PathBuf, sort: SortSpec, filter: ImageFilter, show_hidden_assets: bool, record_recent: bool, previously_loaded: u32) -> u64 {
+    begin_scan_with_policy(core, path, sort, filter, show_hidden_assets, record_recent, previously_loaded, false)
+}
+
+fn begin_scan_with_policy(core: &Arc<AppCore>, path: PathBuf, sort: SortSpec, mut filter: ImageFilter, show_hidden_assets: bool, record_recent: bool, previously_loaded: u32, force_scan: bool) -> u64 {
     filter.max_directory_depth = Some(core.settings_snapshot().effective_scan_depth());
     let generation = core.next_generation();
     if let Some(token) = core.scan_cancel.lock().take() {
@@ -54,10 +66,95 @@ pub fn begin_scan(core: &Arc<AppCore>, path: PathBuf, sort: SortSpec, mut filter
         total: 0,
         temporary_catalog: None,
     }));
-    spawn_scan(core.clone(), path, generation, cancel, sort, filter, show_hidden_assets, record_recent, PAGE_SIZE.max(previously_loaded));
+    spawn_scan(core.clone(), path, generation, cancel, sort, filter, show_hidden_assets, record_recent, PAGE_SIZE.max(previously_loaded), force_scan);
     generation
 }
 
+#[allow(clippy::too_many_arguments)]
+fn publish_folder_snapshot(
+    core: &Arc<AppCore>,
+    path: &std::path::Path,
+    scan_root: &std::path::Path,
+    folder_id: i64,
+    generation: u64,
+    sort: &SortSpec,
+    base_filter: &ImageFilter,
+    display_depth: u8,
+    settings: &gimage_core::Settings,
+    show_hidden_assets: bool,
+    page_size: u32,
+    files: &[gimage_catalog::ScannedFile],
+    prepare_search: bool,
+) -> Result<(), gimage_catalog::CatalogError> {
+    let mut children = crate::util::child_directories(path, settings.include_hidden);
+    let folder_sort = settings.folder_sorts.get(path).copied().unwrap_or_default();
+    crate::util::sort_directories(&mut children, folder_sort);
+    let has_direct_media = files.iter().any(|file| {
+        file.path.parent() == Some(scan_root)
+            && (show_hidden_assets || !settings.hidden_assets.contains(&file.path))
+    });
+    let descendants = show_folder_descendants(!children.is_empty(), has_direct_media);
+    let mut filter = base_filter.clone();
+    filter.excluded_paths = if show_hidden_assets {
+        Vec::new()
+    } else {
+        settings
+            .hidden_assets
+            .iter()
+            .filter(|asset| asset.starts_with(path))
+            .cloned()
+            .collect()
+    };
+    let searching = gimage_core::search::SearchQuery::parse(&filter.query).is_active();
+    filter.max_directory_depth = browser_display_depth(descendants, searching, display_depth);
+    filter.directory_prefix = filter
+        .directory_prefix
+        .filter(|selected| (descendants || searching) && children.contains(selected));
+    {
+        let mut session = core.session.lock();
+        let Some(session) = session.as_mut().filter(|session| session.generation == generation) else {
+            return Ok(());
+        };
+        session.filter = filter.clone();
+    }
+    let children = crate::util::child_folder_infos(scan_root, children, files, settings, show_hidden_assets);
+    if !core.is_current(generation) {
+        return Ok(());
+    }
+    core.emit(AppEvent::DirectoryContents { generation, children, descendants, sort: folder_sort });
+    if prepare_search
+        && let Some(session) = core.current_session().filter(|session| session.generation == generation)
+        && let Err(error) = crate::search_index::prepare(core, &session)
+    {
+        tracing::warn!(%error, "could not index search metadata");
+    }
+    if !core.is_current(generation) {
+        return Ok(());
+    }
+    let catalog = open_catalog(core);
+    let mut page = catalog.images_page(folder_id, sort, &filter, 0, PAGE_SIZE)?;
+    let limit = u64::from(page_size).min(page.total) as u32;
+    while (page.items.len() as u32) < limit {
+        let offset = page.items.len() as u32;
+        let additional = catalog.images_window(folder_id, sort, &filter, offset, (limit - offset).min(1000))?;
+        if additional.is_empty() {
+            break;
+        }
+        page.items.extend(additional);
+    }
+    if !core.set_total(generation, page.total) {
+        return Ok(());
+    }
+    core.emit(AppEvent::PageReady {
+        generation,
+        offset: 0,
+        total: page.total,
+        items: page.items,
+    });
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_scan(
     core: Arc<AppCore>,
     path: PathBuf,
@@ -68,6 +165,7 @@ fn spawn_scan(
     show_hidden_assets: bool,
     record_recent: bool,
     page_size: u32,
+    force_scan: bool,
 ) {
     let receiver = Arc::clone(&core);
     let started = std::thread::Builder::new()
@@ -125,6 +223,77 @@ fn spawn_scan(
                     && session.generation == generation
                 {
                     session.id = folder_id;
+                }
+            }
+
+            // Serve cached index immediately so previously scanned folders (especially
+            // remote SMB shares) open instantaneously while any refresh runs asynchronously.
+            let (last_scan_age, cached_files) = {
+                let catalog = open_catalog(&core);
+                let age = catalog.folder_last_scan_age(folder_id).ok().flatten();
+                let cached = if age.is_some() {
+                    catalog.indexed_folder_files(folder_id).ok()
+                } else {
+                    None
+                };
+                (age, cached)
+            };
+            if let Some(cached_files) = cached_files.as_ref() {
+                let scan_root = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                let _ = publish_folder_snapshot(
+                    &core,
+                    &path,
+                    &scan_root,
+                    folder_id,
+                    generation,
+                    &sort,
+                    &filter,
+                    display_depth,
+                    &settings,
+                    show_hidden_assets,
+                    page_size,
+                    cached_files,
+                    false,
+                );
+                if !core.is_current(generation) {
+                    return;
+                }
+                if !force_scan
+                    && crate::util::is_remote_directory(&path)
+                    && last_scan_age.is_some_and(|age| age < REMOTE_RESCAN_TTL)
+                {
+                    let total = cached_files
+                        .iter()
+                        .filter(|file| show_hidden_assets || !settings.hidden_assets.contains(&file.path))
+                        .count() as u64;
+                    let max_image_depth = cached_files
+                        .iter()
+                        .filter_map(|file| file.path.strip_prefix(&scan_root).ok())
+                        .map(|relative| relative.components().count().saturating_sub(1))
+                        .max()
+                        .unwrap_or(0);
+                    core.emit(AppEvent::ScanFinished {
+                        generation,
+                        report: Ok(ScanReport {
+                            added: 0,
+                            updated: 0,
+                            removed: 0,
+                            canceled: false,
+                            truncated: false,
+                            errors: 0,
+                            max_image_depth,
+                            total,
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                        }),
+                    });
+                    publish_library(&core);
+                    if core.is_current(generation) {
+                        core.emit(AppEvent::DirectoryStats {
+                            generation,
+                            stats: crate::util::directory_stats(&path),
+                        });
+                    }
+                    return;
                 }
             }
 
@@ -189,60 +358,27 @@ fn spawn_scan(
                 }
             };
 
-            let mut children = crate::util::child_directories(&path, settings.include_hidden);
-            let folder_sort = settings.folder_sorts.get(&path).copied().unwrap_or_default();
-            crate::util::sort_directories(&mut children, folder_sort);
             let files = indexed_files.as_deref().unwrap_or(&output.files);
             let scan_root = output.scope.as_ref().map_or(path.as_path(), |(root, _)| root.as_path());
-            let has_direct_media = files.iter().any(|file| file.path.parent() == Some(scan_root)
-                && (show_hidden_assets || !settings.hidden_assets.contains(&file.path)));
-            let descendants = show_folder_descendants(!children.is_empty(), has_direct_media);
-            let mut filter = filter;
-            filter.excluded_paths = if show_hidden_assets { Vec::new() } else {
-                settings.hidden_assets.iter().filter(|asset| asset.starts_with(&path)).cloned().collect()
-            };
-            let searching = gimage_core::search::SearchQuery::parse(&filter.query).is_active();
-            filter.max_directory_depth = browser_display_depth(descendants, searching, display_depth);
-            filter.directory_prefix = filter.directory_prefix
-                .filter(|selected| (descendants || searching) && children.contains(selected));
-            {
-                let mut session = core.session.lock();
-                let Some(session) = session.as_mut().filter(|session| session.generation == generation) else { return };
-                session.filter = filter.clone();
-            }
-            let children = crate::util::child_folder_infos(scan_root, children, files, &settings, show_hidden_assets);
-            if !core.is_current(generation) { return; }
-            core.emit(AppEvent::DirectoryContents { generation, children, descendants, sort: folder_sort });
-            if let Some(session) = core.current_session().filter(|session| session.generation == generation)
-                && let Err(error) = crate::search_index::prepare(&core, &session) {
-                tracing::warn!(%error, "could not index search metadata");
-            }
-            if !core.is_current(generation) { return; }
-            let page = (|| -> Result<_, gimage_catalog::CatalogError> {
-                let catalog = open_catalog(&core);
-                let mut page = catalog.images_page(folder_id, &sort, &filter, 0, PAGE_SIZE)?;
-                let limit = u64::from(page_size).min(page.total) as u32;
-                while (page.items.len() as u32) < limit {
-                    let offset = page.items.len() as u32;
-                    let additional = catalog.images_window(folder_id, &sort, &filter, offset,
-                        (limit - offset).min(1000))?;
-                    if additional.is_empty() { break; }
-                    page.items.extend(additional);
-                }
-                Ok(page)
-            })();
-
-            match page {
-                Ok(page) => {
-                    if !core.set_total(generation, page.total) {
+            match publish_folder_snapshot(
+                &core,
+                &path,
+                scan_root,
+                folder_id,
+                generation,
+                &sort,
+                &filter,
+                display_depth,
+                &settings,
+                show_hidden_assets,
+                page_size,
+                files,
+                true,
+            ) {
+                Ok(()) => {
+                    if !core.is_current(generation) {
                         return;
                     }
-                    core.emit(AppEvent::PageReady {
-                        generation,
-                        offset: 0,
-                        total: page.total,
-                        items: page.items,
-                    });
                     let total = files.iter().filter(|file| show_hidden_assets || !settings.hidden_assets.contains(&file.path)).count() as u64;
                     core.emit(AppEvent::ScanFinished {
                         generation,

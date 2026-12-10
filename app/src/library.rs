@@ -784,7 +784,15 @@ impl UiState {
                     Err(error) => self.toast(error, true),
                 }
             }
-            "recycle" => self.confirm_recycle(vec![path]),
+            "recycle" => {
+                if self.core.settings.read().library_roots.contains(&path) {
+                    let mut settings = self.core.settings_snapshot();
+                    settings.library_roots.retain(|root| root != &path);
+                    self.save_libraries(settings);
+                } else {
+                    self.confirm_recycle(vec![path]);
+                }
+            }
             "export" => {
                 if let Some(destination) = rfd::FileDialog::new()
                     .set_title("导出文件夹到")

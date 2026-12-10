@@ -267,6 +267,98 @@ static void open_urls(__unused id delegate, __unused SEL command, __unused NSApp
     }
 }
 
+@interface GIMenuTarget : NSObject
+@property NSMutableArray<NSNumber *> *pending;
+- (void)menuAction:(NSMenuItem *)sender;
+@end
+@implementation GIMenuTarget
+- (void)menuAction:(NSMenuItem *)sender {
+    [self.pending addObject:@(sender.tag)];
+}
+@end
+static GIMenuTarget *menu_target;
+
+static NSMenuItem *add_menu_action(NSMenu *menu, NSString *title, NSInteger tag,
+                                   NSString *key, NSEventModifierFlags mask) {
+    NSMenuItem *item = [menu addItemWithTitle:title
+                                       action:@selector(menuAction:)
+                                keyEquivalent:key];
+    item.target = menu_target;
+    item.tag = tag;
+    if (key.length > 0 && mask != 0) {
+        item.keyEquivalentModifierMask = mask;
+    }
+    return item;
+}
+
+static void install_main_menu(NSApplication *app) {
+    if (!app || !menu_target) return;
+    NSMenu *bar = [[NSMenu alloc] initWithTitle:@""];
+
+    // App menu
+    NSMenuItem *appItem = [bar addItemWithTitle:@"GImage" action:nil keyEquivalent:@""];
+    NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"GImage"];
+    add_menu_action(appMenu, @"设置", 1, @",", NSEventModifierFlagCommand);
+    [appMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *hideItem = [appMenu addItemWithTitle:@"隐藏 GImage" action:@selector(hide:) keyEquivalent:@"h"];
+    hideItem.target = app;
+    NSMenuItem *hideOthers = [appMenu addItemWithTitle:@"隐藏其他" action:@selector(hideOtherApplications:) keyEquivalent:@"h"];
+    hideOthers.target = app;
+    hideOthers.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
+    NSMenuItem *showAll = [appMenu addItemWithTitle:@"全部显示" action:@selector(unhideAllApplications:) keyEquivalent:@""];
+    showAll.target = app;
+    [appMenu addItem:[NSMenuItem separatorItem]];
+    add_menu_action(appMenu, @"退出 GImage", 2, @"q", NSEventModifierFlagCommand);
+    appItem.submenu = appMenu;
+
+    // File menu
+    NSMenuItem *fileItem = [bar addItemWithTitle:@"文件" action:nil keyEquivalent:@""];
+    NSMenu *fileMenu = [[NSMenu alloc] initWithTitle:@"文件"];
+    add_menu_action(fileMenu, @"打开素材", 3, @"o", NSEventModifierFlagCommand);
+    add_menu_action(fileMenu, @"打开目录", 4, @"o", NSEventModifierFlagCommand | NSEventModifierFlagShift);
+    [fileMenu addItem:[NSMenuItem separatorItem]];
+    add_menu_action(fileMenu, @"刷新", 5, @"r", NSEventModifierFlagCommand | NSEventModifierFlagShift);
+    [fileMenu addItem:[NSMenuItem separatorItem]];
+    [fileMenu addItemWithTitle:@"关闭窗口" action:@selector(performClose:) keyEquivalent:@"w"];
+    fileItem.submenu = fileMenu;
+
+    // Edit menu (leave keyEquivalent empty so Slint TextInput and grid shortcuts keep working natively)
+    NSMenuItem *editItem = [bar addItemWithTitle:@"编辑" action:nil keyEquivalent:@""];
+    NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"编辑"];
+    add_menu_action(editMenu, @"撤销", 6, @"", 0);
+    add_menu_action(editMenu, @"重做", 7, @"", 0);
+    [editMenu addItem:[NSMenuItem separatorItem]];
+    add_menu_action(editMenu, @"剪切", 8, @"", 0);
+    add_menu_action(editMenu, @"复制", 9, @"", 0);
+    add_menu_action(editMenu, @"粘贴", 10, @"", 0);
+    add_menu_action(editMenu, @"全选", 11, @"", 0);
+    editItem.submenu = editMenu;
+
+    // View menu
+    NSMenuItem *viewItem = [bar addItemWithTitle:@"显示" action:nil keyEquivalent:@""];
+    NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:@"显示"];
+    add_menu_action(viewMenu, @"切换左侧边栏", 12, @"s", NSEventModifierFlagCommand | NSEventModifierFlagOption);
+    add_menu_action(viewMenu, @"切换右侧信息栏", 13, @"i", NSEventModifierFlagCommand | NSEventModifierFlagOption);
+    [viewMenu addItem:[NSMenuItem separatorItem]];
+    add_menu_action(viewMenu, @"切换深色/浅色主题", 14, @"", 0);
+    [viewMenu addItem:[NSMenuItem separatorItem]];
+    add_menu_action(viewMenu, @"切换全屏", 15, @"f", NSEventModifierFlagCommand | NSEventModifierFlagControl);
+    viewItem.submenu = viewMenu;
+
+    // Window menu
+    NSMenuItem *winItem = [bar addItemWithTitle:@"窗口" action:nil keyEquivalent:@""];
+    NSMenu *winMenu = [[NSMenu alloc] initWithTitle:@"窗口"];
+    [winMenu addItemWithTitle:@"最小化" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
+    [winMenu addItemWithTitle:@"缩放" action:@selector(performZoom:) keyEquivalent:@""];
+    [winMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *frontItem = [winMenu addItemWithTitle:@"前置全部窗口" action:@selector(arrangeInFront:) keyEquivalent:@""];
+    frontItem.target = app;
+    winItem.submenu = winMenu;
+
+    app.mainMenu = bar;
+    app.windowsMenu = winMenu;
+}
+
 static void attach_file_open(NSApplication *app) {
     Class delegate = object_getClass(app.delegate);
     if (delegate) {
@@ -274,17 +366,33 @@ static void attach_file_open(NSApplication *app) {
         class_addMethod(delegate, @selector(application:openURLs:), (IMP)open_urls, "v@:@@");
     }
     app.servicesProvider = opener;
+    install_main_menu(app);
 }
 
 void gi_register_file_open(void) {
     opener = [GIFileOpen new];
     opener.pending = [NSMutableArray new];
     opener.services = [NSMutableArray new];
+    menu_target = [GIMenuTarget new];
+    menu_target.pending = [NSMutableArray new];
     attach_file_open(NSApp);
     [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationWillFinishLaunchingNotification
         object:nil queue:nil usingBlock:^(NSNotification *notification) {
             attach_file_open(notification.object);
         }];
+    [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidFinishLaunchingNotification
+        object:nil queue:nil usingBlock:^(NSNotification *notification) {
+            install_main_menu(notification.object);
+        }];
+}
+void gi_take_menu_actions(void (*append)(void *, int), void *context) {
+    @autoreleasepool {
+        if (!menu_target.pending.count) return;
+        for (NSNumber *tag in menu_target.pending) {
+            append(context, tag.intValue);
+        }
+        [menu_target.pending removeAllObjects];
+    }
 }
 void gi_take_open_files(void (*append)(void *, int, const char *), void *context) {
     @autoreleasepool {

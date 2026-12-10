@@ -672,8 +672,10 @@ component FolderPane inherits Rectangle {
     property <length> scroll: folders.content-y;
     property <int> first-visible: max(0, floor(-root.scroll / max(1px, root.row-height))) * root.columns;
     property <int> end-visible: ceil((-root.scroll + root.pane-height) / max(1px, root.row-height)) * root.columns;
+    property <int> folder-count: App.child-folders.length;
     changed first-visible => { App.folder-viewport(root.first-visible, root.end-visible); }
     changed end-visible => { App.folder-viewport(root.first-visible, root.end-visible); }
+    changed folder-count => { App.folder-viewport(root.first-visible, root.end-visible); }
     function report() {
         App.child-top = root.top; App.child-left = root.left; App.child-width = root.extent;
         App.child-height = root.pane-height; App.child-scroll = root.scroll;

@@ -502,11 +502,16 @@ export component LibrarySidebar inherits Rectangle {
             key-pressed(event) => {
                 if (App.library-tree.length == 0 || App.tree-rename != "" || event.modifiers.alt) { return reject; }
                 let shortcut = App.tree-index >= 0 && App.library-tree[App.tree-index].shortcut;
+                let library-root = App.tree-index >= 0 && !shortcut && App.library-tree[App.tree-index].depth == 0;
                 if (shortcut && (event.text == "/" || event.text == Key.Delete || event.text == Key.F2 || event.text == Key.LeftArrow || event.text == Key.RightArrow)) { return accept; }
                 if (event.text == "/") { App.directory-action(App.tree-focus, event.modifiers.control ? "siblings" : "expand-all"); return accept; }
                 if (event.modifiers.control) {
                     if (shortcut && event.text != Key.Return) { return accept; }
-                    if (App.macos && event.text == Key.Backspace) { App.directory-action(App.tree-focus, "recycle"); return accept; }
+                    if (App.macos && event.text == Key.Backspace) {
+                        if (library-root) { App.remove-library(App.tree-focus); }
+                        else { App.directory-action(App.tree-focus, "recycle"); }
+                        return accept;
+                    }
                     if (event.text == Key.Return) { App.directory-action(App.tree-focus, "open"); return accept; }
                     if (event.text == "r" || event.text == "R") { App.directory-action(App.tree-focus, "rename"); return accept; }
                     if (event.text == "c" || event.text == "C") { App.directory-action(App.tree-focus, "copy"); return accept; }
@@ -514,7 +519,11 @@ export component LibrarySidebar inherits Rectangle {
                     if (event.modifiers.shift && (event.text == "n" || event.text == "N")) { App.directory-action(App.tree-focus, "new-child"); return accept; }
                     return reject;
                 }
-                if (event.text == Key.Delete) { App.directory-action(App.tree-focus, "recycle"); return accept; }
+                if (event.text == Key.Delete) {
+                    if (library-root) { App.remove-library(App.tree-focus); }
+                    else { App.directory-action(App.tree-focus, "recycle"); }
+                    return accept;
+                }
                 if (event.text == Key.F6) { return reject; }
                 if (event.text == Key.LeftArrow) { App.tree-action(App.tree-focus, "collapse"); return accept; }
                 if (event.text == Key.RightArrow) { App.tree-action(App.tree-focus, "expand"); return accept; }

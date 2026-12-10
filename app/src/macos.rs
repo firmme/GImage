@@ -18,6 +18,7 @@ unsafe extern "C" {
         append: unsafe extern "C" fn(*mut c_void, i32, *const c_char),
         ctx: *mut c_void,
     );
+    fn gi_take_menu_actions(append: unsafe extern "C" fn(*mut c_void, i32), ctx: *mut c_void);
     fn gi_print(pixels: *const u8, width: i32, height: i32, title: *const c_char) -> i32;
     fn gi_wallpaper(pixels: *const u8, width: i32, height: i32, path: *const c_char) -> bool;
     fn gi_drag(view: *mut c_void, paths: *const *const c_char, len: usize) -> bool;
@@ -119,6 +120,16 @@ pub fn take_open_files() -> Vec<(i32, PathBuf)> {
     let mut paths = Vec::new();
     unsafe { gi_take_open_files(append, (&mut paths as *mut Vec<(i32, PathBuf)>).cast()) };
     paths
+}
+
+pub fn take_menu_actions() -> Vec<i32> {
+    unsafe extern "C" fn append(context: *mut c_void, tag: i32) {
+        let actions = unsafe { &mut *context.cast::<Vec<i32>>() };
+        actions.push(tag);
+    }
+    let mut actions = Vec::new();
+    unsafe { gi_take_menu_actions(append, (&mut actions as *mut Vec<i32>).cast()) };
+    actions
 }
 
 pub fn print(image: &RgbaImage, title: &str, _: usize) -> Result<bool, String> {

@@ -214,6 +214,23 @@ impl Catalog {
         Ok(())
     }
 
+    pub fn folder_last_scan_age(&self, folder_id: i64) -> Result<Option<std::time::Duration>, CatalogError> {
+        let last_scan: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT last_scan_at FROM folders WHERE id = ?1",
+                params![folder_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(last_scan) = last_scan else {
+            return Ok(None);
+        };
+        let elapsed_ms = now_ms().saturating_sub(last_scan).max(0) as u64;
+        Ok(Some(std::time::Duration::from_millis(elapsed_ms)))
+    }
+
     pub fn touch_folder_open(&self, folder_id: i64) -> Result<(), CatalogError> {
         self.conn.execute(
             "UPDATE folders SET last_opened_at = ?1 WHERE id = ?2",

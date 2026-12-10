@@ -4,7 +4,7 @@ import { App } from "state.slint";
 import { Icon } from "icons.slint";
 import { ConfirmDialog } from "dialogs.slint";
 import {
-    AppButton, AppToggle, HelpMark, IconButton, Segmented, SlimScrollbar, Stepper, WindowOutline,
+    AppButton, AppToggle, HelpMark, IconButton, MacWindowControls, Segmented, SlimScrollbar, Stepper, WindowOutline,
 } from "widgets.slint";
 
 component SettingsCard inherits Rectangle {
@@ -163,11 +163,17 @@ component SettingsPage inherits Rectangle {
             background: Theme.bg;
             WindowMoveArea { width: parent.width; height: parent.height; }
             HorizontalLayout {
-                padding-left: 20px;
+                padding-left: App.macos ? 8px : 20px;
                 padding-right: 10px;
                 padding-top: 8px;
                 padding-bottom: 8px;
                 spacing: 10px;
+                if App.macos: MacWindowControls {
+                    allow-minimize: false;
+                    allow-maximize: false;
+                    close-tip: "关闭设置";
+                    close-clicked => { root.dismiss(); }
+                }
                 Text {
                     text: "设置";
                     color: Theme.text;
@@ -176,7 +182,7 @@ component SettingsPage inherits Rectangle {
                     vertical-alignment: center;
                 }
                 Rectangle { horizontal-stretch: 1; }
-                IconButton {
+                if !App.macos: IconButton {
                     icon: "close";
                     tip: "关闭设置";
                     close-button: true;

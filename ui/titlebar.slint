@@ -1,6 +1,6 @@
 import { Theme } from "theme.slint";
 import { App } from "state.slint";
-import { AppButton, AppSlider, IconButton, Segmented } from "widgets.slint";
+import { AppButton, AppSlider, IconButton, MacWindowControls, Segmented } from "widgets.slint";
 import { SearchBox } from "search.slint";
 import { IconMenu } from "context.slint";
 import { Icon } from "icons.slint";
@@ -237,6 +237,12 @@ export component TitleBar inherits Rectangle {
         padding-bottom: 4px;
         spacing: 3px;
 
+        if App.macos && !App.fullscreen: MacWindowControls {
+            maximized: root.maximized;
+            close-clicked => { App.exit-requested(); }
+            minimize-clicked => { root.minimize(); }
+            maximize-clicked => { root.maximize(); }
+        }
         WindowMoveArea {
             width: 30px;
             enabled: !App.fullscreen;
@@ -399,15 +405,15 @@ export component TitleBar inherits Rectangle {
                 }
             }
         }
-        if !App.fullscreen: IconButton {
+        if !App.fullscreen && !App.macos: IconButton {
             icon: "minimize"; tip: "最小化"; clicked => { root.minimize(); }
         }
-        if !App.fullscreen: IconButton {
+        if !App.fullscreen && !App.macos: IconButton {
             icon: root.maximized ? "restore" : "maximize";
             tip: root.maximized ? "还原窗口" : "最大化";
             clicked => { root.maximize(); }
         }
-        if !App.fullscreen: IconButton {
+        if !App.fullscreen && !App.macos: IconButton {
             icon: "close"; tip: "关闭"; close-button: true;
             clicked => { App.exit-requested(); }
         }

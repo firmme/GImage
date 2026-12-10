@@ -753,6 +753,44 @@ impl UiState {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn handle_macos_menu_actions(&mut self) {
+        let actions = crate::macos::take_menu_actions();
+        if actions.is_empty() {
+            return;
+        }
+        let app = self.ui.global::<App>();
+        for tag in actions {
+            match tag {
+                1 => app.invoke_page_requested(4),
+                2 => app.invoke_exit_requested(),
+                3 => app.invoke_open_image(),
+                4 => app.invoke_open_folder(),
+                5 => app.invoke_refresh(),
+                6 => {
+                    if self.page == 2 { app.invoke_undo(); }
+                    else { app.invoke_file_history_action("undo".into()); }
+                }
+                7 => {
+                    if self.page == 2 { app.invoke_redo(); }
+                    else { app.invoke_file_history_action("redo".into()); }
+                }
+                8 => app.invoke_browser_key("cut".into(), 0),
+                9 => app.invoke_browser_key("copy".into(), 0),
+                10 => app.invoke_browser_key("paste".into(), 0),
+                11 => app.invoke_select_all(),
+                12 => app.set_browser_left_open(!app.get_browser_left_open()),
+                13 => app.set_browser_right_open(!app.get_browser_right_open()),
+                14 => {
+                    let dark = self.ui.global::<Theme>().get_dark();
+                    app.invoke_theme_toggled(!dark);
+                }
+                15 => self.ui.invoke_toggle_fullscreen(),
+                _ => {}
+            }
+        }
+    }
+
     fn open_indexed_image(&mut self, path: PathBuf, workbench: Option<i32>) {
         let indexed = (|| -> anyhow::Result<(PathBuf, PathBuf, i64)> {
             let path = path.canonicalize()?;
@@ -879,7 +917,7 @@ impl UiState {
             app.set_can_load_more(false);
             app.set_grid_rows(ModelRc::new(self.browser.rows.clone()));
         }
-        self.generation = actions::begin_scan(&self.core, path, self.browser.sort.clone(), self.browser.filter.clone(), self.ui.global::<App>().get_show_hidden_assets(), new_root, 0);
+        self.generation = actions::begin_folder_scan(&self.core, path, self.browser.sort.clone(), self.browser.filter.clone(), self.ui.global::<App>().get_show_hidden_assets(), new_root, 0);
         self.start_scan_task();
         self.page = 0;
         if let Some(app) = self.app() { app.set_page(0); }
@@ -1128,14 +1166,22 @@ impl UiState {
                 if generation != self.generation { return; }
                 self.browser.folder_order_revision = self.browser.folder_order_revision.wrapping_add(1);
                 let app = self.ui.global::<App>();
+                if app.get_scanning() {
+                    app.set_scan_in_place(true);
+                }
                 let mut previous: HashMap<_, _> = self.browser.folder_covers.drain(..)
                     .map(|cover| (cover.path.clone(), cover)).collect();
                 let mut folders = Vec::with_capacity(children.len());
+                let mut covers_rebuilt = false;
                 for child in children {
                     let path = display_path(&child.path);
-                    let mut cover = previous.remove(&path)
-                        .filter(|cover| cover.sources == child.covers)
-                        .unwrap_or_else(|| FolderCovers::new(child.path.clone(), child.media, child.covers));
+                    let mut cover = match previous.remove(&path).filter(|cover| cover.sources == child.covers) {
+                        Some(reused) => reused,
+                        None => {
+                            covers_rebuilt = true;
+                            FolderCovers::new(child.path.clone(), child.media, child.covers)
+                        }
+                    };
                     cover.media = child.media;
                     folders.push(ChildFolder {
                         name: actions::folder_display_name(&child.path).into(),
@@ -1154,7 +1200,7 @@ impl UiState {
                     app.set_child_folder_scope("".into());
                     self.browser.filter.directory_prefix = None;
                 }
-                if !app.get_child_folders().iter().eq(folders.iter().cloned()) {
+                if covers_rebuilt || !previous.is_empty() || !app.get_child_folders().iter().eq(folders.iter().cloned()) {
                     self.browser.child_folder_model.set_vec(folders);
                     app.set_child_folders(ModelRc::new(self.browser.child_folder_model.clone()));
                 }
@@ -1182,6 +1228,9 @@ impl UiState {
                 self.browser.total = total;
                 self.browser.loaded = offset.saturating_add(items.len() as u32);
                 let app = self.ui.global::<App>();
+                if app.get_scanning() {
+                    app.set_scan_in_place(true);
+                }
                 let prefix = if items.is_empty() || app.get_show_descendants() || app.get_search_active() {
                     0
                 } else {

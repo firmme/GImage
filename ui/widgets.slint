@@ -689,3 +689,126 @@ export component VideoBadge inherits Rectangle {
         tint: #ffffff;
     }
 }
+
+export component MacWindowControls inherits Rectangle {
+    in property <bool> maximized: false;
+    in property <bool> allow-minimize: true;
+    in property <bool> allow-maximize: true;
+    in property <string> close-tip: "关闭";
+    callback close-clicked();
+    callback minimize-clicked();
+    callback maximize-clicked();
+
+    property <bool> group-hovered: close-ta.has-hover
+        || (root.allow-minimize && min-ta.has-hover)
+        || (root.allow-maximize && max-ta.has-hover);
+    property <color> inactive-bg: Theme.dark ? #3c3c3e : #d4d4d6;
+    property <color> inactive-border: Theme.dark ? #4c4c4f : #c0c0c4;
+
+    width: 64px;
+    height: 32px;
+
+    HorizontalLayout {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        padding-left: 6px;
+        padding-right: 6px;
+        spacing: 8px;
+        alignment: center;
+
+        // Close (Red)
+        Rectangle {
+            width: 12px;
+            height: 12px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 6px;
+            background: close-ta.pressed ? #e0443e : #ff5f57;
+            border-width: 0.5px;
+            border-color: #e14640;
+            accessible-role: button;
+            accessible-label: root.close-tip;
+            accessible-action-default => { root.close-clicked(); }
+
+            if root.group-hovered: Path {
+                width: 12px;
+                height: 12px;
+                viewbox-width: 12;
+                viewbox-height: 12;
+                stroke: #4d0000;
+                stroke-width: 1.4px;
+                commands: "M3.6 3.6 L8.4 8.4 M8.4 3.6 L3.6 8.4";
+            }
+            close-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.close-clicked(); }
+            }
+            Tooltip { text: @markdown("\{root.close-tip}"); }
+        }
+
+        // Minimize (Yellow)
+        Rectangle {
+            width: 12px;
+            height: 12px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 6px;
+            background: !root.allow-minimize ? root.inactive-bg : (min-ta.pressed ? #dfa123 : #febc2e);
+            border-width: 0.5px;
+            border-color: !root.allow-minimize ? root.inactive-border : #dfa123;
+            accessible-role: button;
+            accessible-label: "最小化";
+            accessible-enabled: root.allow-minimize;
+            accessible-action-default => { if (root.allow-minimize) { root.minimize-clicked(); } }
+
+            if root.allow-minimize && root.group-hovered: Path {
+                width: 12px;
+                height: 12px;
+                viewbox-width: 12;
+                viewbox-height: 12;
+                stroke: #7a4400;
+                stroke-width: 1.4px;
+                commands: "M3.2 6 H8.8";
+            }
+            min-ta := TouchArea {
+                enabled: root.allow-minimize;
+                mouse-cursor: root.allow-minimize ? pointer : default;
+                clicked => { root.minimize-clicked(); }
+            }
+            if root.allow-minimize: Tooltip { text: @markdown("最小化"); }
+        }
+
+        // Maximize / Zoom (Green)
+        Rectangle {
+            width: 12px;
+            height: 12px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 6px;
+            background: !root.allow-maximize ? root.inactive-bg : (max-ta.pressed ? #1dad2c : #28c840);
+            border-width: 0.5px;
+            border-color: !root.allow-maximize ? root.inactive-border : #1dad2c;
+            accessible-role: button;
+            accessible-label: root.maximized ? "还原窗口" : "最大化";
+            accessible-enabled: root.allow-maximize;
+            accessible-action-default => { if (root.allow-maximize) { root.maximize-clicked(); } }
+
+            if root.allow-maximize && root.group-hovered: Path {
+                width: 12px;
+                height: 12px;
+                viewbox-width: 12;
+                viewbox-height: 12;
+                fill: #006500;
+                stroke: transparent;
+                commands: root.maximized
+                    ? "M2.8 6.4 H5.6 V9.2 Z M9.2 5.6 H6.4 V2.8 Z"
+                    : "M3.2 3.2 H6.6 L3.2 6.6 Z M8.8 8.8 H5.4 L8.8 5.4 Z";
+            }
+            max-ta := TouchArea {
+                enabled: root.allow-maximize;
+                mouse-cursor: root.allow-maximize ? pointer : default;
+                clicked => { root.maximize-clicked(); }
+            }
+            if root.allow-maximize: Tooltip { text: @markdown("\{root.maximized ? "还原窗口" : "最大化"}"); }
+        }
+    }
+}

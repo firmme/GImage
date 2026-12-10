@@ -359,7 +359,7 @@ export component DirectoryMenu inherits IconMenu {
         { label: App.macos ? "在访达中打开" : App.windows ? "在资源管理器中打开" : "打开文件夹", icon: "external", action: "open", hint: App.shortcut-modifier + "Enter", shown: true, divider: !root.shortcut },
         { label: root.pinned ? "取消置顶" : "置顶到资源库", icon: "pin", action: "pin", shown: true },
         { label: "导出文件夹", icon: "export", action: "export", shown: !root.shortcut },
-        { label: "删除", icon: "trash", action: "recycle", hint: App.macos ? "⌘⌫" : "Del", shown: !root.shortcut, divider: true },
+        { label: root.sort-library-roots ? "移出资源库" : "删除", icon: root.sort-library-roots ? "close" : "trash", action: root.sort-library-roots ? "remove-library" : "recycle", hint: root.sort-library-roots ? "" : (App.macos ? "⌘⌫" : "Del"), shown: !root.shortcut, divider: true },
     ];
     overflow: [
         { label: "名称 A–Z", action: "sort-name-asc", shown: true },
@@ -368,7 +368,11 @@ export component DirectoryMenu inherits IconMenu {
         { label: "修改时间从旧到新", action: "sort-time-asc", shown: true },
     ];
     chosen(action) => {
-        App.directory-action(root.directory, root.sort-library-roots && (action == "sort-name-asc" || action == "sort-name-desc" || action == "sort-time-desc" || action == "sort-time-asc") ? "root-" + action : action);
+        if (action == "remove-library") {
+            App.remove-library(root.directory);
+        } else {
+            App.directory-action(root.directory, root.sort-library-roots && (action == "sort-name-asc" || action == "sort-name-desc" || action == "sort-time-desc" || action == "sort-time-asc") ? "root-" + action : action);
+        }
     }
 }
 

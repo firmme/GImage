@@ -302,19 +302,17 @@ impl UiState {
     }
 
     pub(super) fn request_folder_covers(&mut self) {
-        if self.page != 0 {
+        if self.page != 0 || self.browser.folder_covers.is_empty() {
             return;
         }
-        let start = self
-            .browser
-            .visible_folders
-            .start
-            .min(self.browser.folder_covers.len());
-        let end = self
-            .browser
-            .visible_folders
-            .end
-            .min(self.browser.folder_covers.len());
+        let (start, end) = if self.browser.visible_folders.is_empty() {
+            (0, self.browser.folder_covers.len().min(24))
+        } else {
+            (
+                self.browser.visible_folders.start.min(self.browser.folder_covers.len()),
+                self.browser.visible_folders.end.min(self.browser.folder_covers.len()),
+            )
+        };
         let px = self.core.settings.read().thumbnail_px;
         let cache_epoch = self.core.cache.epoch();
         for folder in &mut self.browser.folder_covers[start..end] {
@@ -425,17 +423,9 @@ impl UiState {
         slot: usize,
         image: Option<&gimage_core::RgbaImage>,
     ) {
-        let start = self
+        if let Some(folder) = self
             .browser
-            .visible_folders
-            .start
-            .min(self.browser.folder_covers.len());
-        let end = self
-            .browser
-            .visible_folders
-            .end
-            .min(self.browser.folder_covers.len());
-        if let Some(folder) = self.browser.folder_covers[start..end]
+            .folder_covers
             .iter_mut()
             .find(|folder| folder.path == path)
             && let Some(complete) = folder.complete.get_mut(slot)

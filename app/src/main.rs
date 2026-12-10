@@ -207,7 +207,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let mut state = state.borrow_mut();
                     state.tick();
                     #[cfg(target_os = "macos")]
-                    state.open_system_files();
+                    {
+                        state.open_system_files();
+                        state.handle_macos_menu_actions();
+                    }
                     if ran_ui_action { state.sync_settings_window(); }
                     state.take_drag_paths()
                 };
