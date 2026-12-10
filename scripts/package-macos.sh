@@ -35,7 +35,15 @@ mkdir -p "$contents/MacOS" "$contents/Resources"
 install -m 755 "$binary" "$contents/MacOS/gimage"
 cp LICENSE THIRD_PARTY_LICENSES.md "$contents/Resources/"
 
-sips -s format icns ui/assets/gimage.png --out "$contents/Resources/GImage.icns" >/dev/null
+# Package exact native-size icon representations for Finder, Dock and Retina.
+iconset="$stage/GImage.iconset"
+mkdir "$iconset"
+for size in 16 32 128 256 512; do
+    sips -z "$size" "$size" ui/assets/gimage.png --out "$iconset/icon_${size}x${size}.png" >/dev/null
+    doubled=$((size * 2))
+    sips -z "$doubled" "$doubled" ui/assets/gimage.png --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns -o "$contents/Resources/GImage.icns" "$iconset"
 
 cat > "$contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
