@@ -112,6 +112,8 @@ pub struct AppCore {
     pub events_rx: Receiver<AppEvent>,
     thumbs: Sender<ThumbRequest>,
     thumbnail_batch: Mutex<ThumbnailBatch>,
+    visible_assets: RwLock<std::collections::HashSet<i64>>,
+    visible_folders: RwLock<std::collections::HashSet<String>>,
     pub renders: Sender<Option<RenderRequest>>,
     pub preview_buffer: crate::preview_buffer::PreviewBuffer,
     pub image_writes: RwLock<()>,
@@ -157,6 +159,8 @@ impl AppCore {
             events_rx,
             thumbs,
             thumbnail_batch: Mutex::default(),
+            visible_assets: RwLock::default(),
+            visible_folders: RwLock::default(),
             renders,
             preview_buffer: crate::preview_buffer::PreviewBuffer::new(),
             image_writes: RwLock::new(()),
@@ -197,6 +201,24 @@ impl AppCore {
             batch.progress.done += 1;
             batch.progress.failed += usize::from(failed);
         }
+    }
+
+    pub fn set_visible_assets(&self, ids: std::collections::HashSet<i64>) {
+        *self.visible_assets.write() = ids;
+    }
+
+    pub fn is_asset_visible(&self, id: i64) -> bool {
+        let visible = self.visible_assets.read();
+        visible.is_empty() || visible.contains(&id)
+    }
+
+    pub fn set_visible_folders(&self, paths: std::collections::HashSet<String>) {
+        *self.visible_folders.write() = paths;
+    }
+
+    pub fn is_folder_visible(&self, path: &str) -> bool {
+        let visible = self.visible_folders.read();
+        visible.is_empty() || visible.contains(path)
     }
 
     pub fn thumbnail_progress(&self, generation: u64) -> Option<ThumbnailProgress> {

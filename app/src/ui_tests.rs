@@ -1921,3 +1921,49 @@ fn macos_places_traffic_light_window_controls_on_the_top_left() {
     let settings_close = ElementHandle::find_by_accessible_label(&settings, "关闭设置").next().unwrap();
     assert!(settings_close.absolute_position().x < 40.0);
 }
+
+#[test]
+fn keyboard_navigation_keeps_focus_after_clicked_row_scrolls_out_of_listview() {
+    let window = window();
+    let app = window.global::<App>();
+    app.set_folder_path("D:\\Media".into());
+    app.set_columns(4);
+    let rows: Vec<GridRow> = (0..30)
+        .map(|row| GridRow {
+            cells: ModelRc::new(VecModel::from(
+                (0..4)
+                    .map(|col| {
+                        let id = row * 4 + col + 1;
+                        ImageCell { id, name: format!("img-{id}.png").into(), ..Default::default() }
+                    })
+                    .collect::<Vec<_>>(),
+            )),
+        })
+        .collect();
+    app.set_grid_rows(ModelRc::new(VecModel::from(rows)));
+
+    // Click the first card with the mouse, then navigate down past the first page
+    let first_card = ElementHandle::find_by_accessible_label(&window, "img-1.png").next().unwrap();
+    let pos = first_card.absolute_position();
+    let click = LogicalPosition::new(pos.x + 20.0, pos.y + 20.0);
+    pointer(&window, Button::Left, click, click);
+
+    let steps = Rc::new(RefCell::new(0i32));
+    let weak = window.as_weak();
+    let counter = Rc::clone(&steps);
+    app.on_browser_key(move |key, delta| {
+        if key == "step" && delta > 0 {
+            let mut n = counter.borrow_mut();
+            *n += 1;
+            if let Some(w) = weak.upgrade() {
+                w.global::<App>().set_reveal_grid_index(*n * 4);
+            }
+        }
+    });
+
+    for _ in 0..12 {
+        window.window().dispatch_event(WindowEvent::KeyPressed { text: Key::DownArrow.into() });
+        window.window().dispatch_event(WindowEvent::KeyReleased { text: Key::DownArrow.into() });
+    }
+    assert_eq!(*steps.borrow(), 12);
+}

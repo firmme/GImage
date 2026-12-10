@@ -33,7 +33,7 @@ component CardView inherits Rectangle {
     property <bool> drag-started: false;
 
     function open-file-menu(x: length, y: length) {
-        file-keys.focus();
+        App.focus-grid += 1;
         root.clicked(4);
         file-menu.show-at-pointer(x, y);
     }
@@ -115,7 +115,7 @@ component CardView inherits Rectangle {
                 width: parent.width;
                 height: parent.height;
                 mouse-cursor: App.drop-active ? (App.drop-valid ? MouseCursor.move : MouseCursor.not-allowed) : MouseCursor.pointer;
-                clicked => { parent.focus(); }
+                clicked => { App.focus-grid += 1; }
                 changed has-hover => {
                     if (self.has-hover && App.search-active && !App.search-loading) {
                         App.search-hit-text = "";
@@ -598,8 +598,8 @@ component FolderCard inherits Rectangle {
             directory: root.folder.path;
             inbox: App.inbox-path != "";
             browser-card: true;
-            context-requested(x, y) => { keys.focus(); App.folder-card-clicked(root.folder.path, 4); App.refresh-clipboard(); folder-menu.show-at-pointer(x, y); }
-            clicked => { if (!self.drag-started) { keys.focus(); App.folder-card-clicked(root.folder.path, self.click-mode); } }
+            context-requested(x, y) => { App.focus-grid += 1; App.folder-card-clicked(root.folder.path, 4); App.refresh-clipboard(); folder-menu.show-at-pointer(x, y); }
+            clicked => { if (!self.drag-started) { App.focus-grid += 1; App.folder-card-clicked(root.folder.path, self.click-mode); } }
             double-clicked => { if (!self.drag-started && self.click-mode == 0) { App.open-folder-path(root.folder.path); } }
         }
     }
@@ -618,7 +618,7 @@ component FolderCard inherits Rectangle {
         Icon { name: "check"; size: 15px; x: 2.5px; y: 2.5px; tint: Theme.on-accent; visible: root.folder.marked; }
         mark := TouchArea {
             mouse-cursor: pointer;
-            clicked => { keys.focus(); App.folder-card-clicked(root.folder.path, 1); }
+            clicked => { App.focus-grid += 1; App.folder-card-clicked(root.folder.path, 1); }
         }
     }
     folder-name := CardLabel {
@@ -1013,6 +1013,7 @@ export component BrowserStatusBar inherits Rectangle {
                 : App.search-loading ? "正在搜索素材…"
                 : !App.has-browser-source ? "未打开目录"
                 : "\{App.total-images} 个素材" + (App.marked-count > 0 ? " · 已选 \{App.marked-count} 个" : "")
+                    + (App.scanning && App.scan-in-place ? " · 正在后台扫描…" : "")
                     + (App.loading-more ? " · 正在载入…" : "");
             color: Theme.text-muted;
             font-size: 12px;
@@ -1047,20 +1048,16 @@ export component BrowserStatusBar inherits Rectangle {
             }
         }
         Rectangle { horizontal-stretch: 1; }
-        if App.total-images > 0 || App.child-folders.length > 0: AppButton {
+        if App.total-images > 0 || App.child-folders.length > 0 || App.marked-count > 0: AppButton {
             compact: true;
             ghost: true;
             height: 24px;
-            text: "全选";
-            enabled: !App.scanning;
-            clicked => { App.select-all(); }
-        }
-        if App.marked-count > 0: AppButton {
-            compact: true;
-            ghost: true;
-            height: 24px;
-            text: "取消选择";
-            clicked => { App.clear-marked(); }
+            text: App.marked-count > 0 ? "取消选择" : "全选";
+            enabled: App.marked-count > 0 || !App.scanning;
+            clicked => {
+                if (App.marked-count > 0) { App.clear-marked(); }
+                else { App.select-all(); }
+            }
         }
         if App.selected-id >= 0: Text {
             text: App.sel-format + "  ·  " + App.sel-dims + "  ·  " + App.sel-size;

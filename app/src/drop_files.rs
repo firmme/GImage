@@ -315,6 +315,9 @@ fn clear_drop(app: &App<'_>) {
     app.set_drop_highlight("".into());
     app.set_drop_tree_index(-1);
     app.set_drop_browser_area(false);
+    app.set_drop_thumb(slint::Image::default());
+    app.set_drop_count(0);
+    app.set_drop_is_folder(false);
 }
 
 pub fn wire(window: &MainWindow, queue: ActionQueue) -> Rc<RefCell<DragInput>> {

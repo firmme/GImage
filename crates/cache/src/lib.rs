@@ -188,6 +188,15 @@ impl ThumbnailCache {
         self.root.join(format!("{}.{CACHE_EXT}", key.file_stem()))
     }
 
+    /// Fast in-memory LRU lookup only (no disk I/O). Safe to call on the UI thread.
+    pub fn get_memory(&self, key: &ThumbKey) -> Option<Arc<RgbaImage>> {
+        let hit = self.mem.lock().unwrap().get(key);
+        if hit.is_some() {
+            self.counters.lock().unwrap().0 += 1;
+        }
+        hit
+    }
+
     /// Memory hit -> disk hit -> miss. Disk hits are promoted into memory.
     pub fn get(&self, key: &ThumbKey) -> Option<Arc<RgbaImage>> {
         let epoch = self.epoch();

@@ -46,6 +46,15 @@ fn thumb_worker(core: Arc<AppCore>, rx: Receiver<ThumbRequest>, disk: Sender<Cac
         {
             continue;
         }
+        let still_visible = match &request.target {
+            crate::core::ThumbTarget::Asset(id) => core.is_asset_visible(*id),
+            crate::core::ThumbTarget::Folder { path, .. } => core.is_folder_visible(path),
+            crate::core::ThumbTarget::Preview(_) => true,
+        };
+        if !still_visible {
+            core.finish_thumbnail(request.generation, request.cache_epoch, request.px, false);
+            continue;
+        }
         let key = ThumbKey::for_path(
             &request.path,
             request.size_bytes,

@@ -77,6 +77,7 @@ impl EditState {
 
 enum PendingConfirm {
     Recycle(Vec<PathBuf>),
+    RemoveLibrary(String),
     Update(updater::Update),
     Export(Vec<TaskItem>, ExportOptions),
     Conversion(ExportOptions),
@@ -1745,6 +1746,13 @@ impl UiState {
         };
         match pending {
             PendingConfirm::Recycle(paths) => self.perform_file_operation(paths, None, false),
+            PendingConfirm::RemoveLibrary(path) => {
+                let mut settings = self.core.settings_snapshot();
+                settings
+                    .library_roots
+                    .retain(|root| display_path(root) != path.as_str());
+                self.save_libraries(settings);
+            }
             PendingConfirm::Update(update) => self.download_update(update),
             PendingConfirm::SaveEdit => self.save_edit(),
             PendingConfirm::Conversion(options) => self.start_conversion(options),
@@ -2236,7 +2244,8 @@ impl UiState {
             source.set_toast_in_settings(false);
             return;
         };
-        let owns_confirm = source.get_confirm_open() && matches!(self.pending_confirm, Some(PendingConfirm::Update(_)));
+        let owns_confirm = source.get_confirm_open()
+            && matches!(self.pending_confirm, Some(PendingConfirm::Update(_) | PendingConfirm::RemoveLibrary(_)));
         source.set_confirm_in_settings(owns_confirm);
         let settings = window.global::<App>();
         let theme = self.ui.global::<Theme>();
@@ -2299,13 +2308,17 @@ impl UiState {
             self.browser.preview_items.set_vec(Vec::new());
         }
         self.page = page;
-        if page != 0 {
+        if page != 0 && page != 1 {
             self.update_thumbnail_viewport(0..0);
         }
         if let Some(app) = self.app() {
             app.set_page(page);
         }
         match page {
+            0 => {
+                self.request_folder_covers();
+                self.request_visible_thumbnails();
+            }
             1 => {
                 if let Some(id) = self.browser.selected {
                     self.open_preview(id);

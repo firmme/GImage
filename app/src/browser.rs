@@ -315,9 +315,25 @@ impl UiState {
         };
         let px = self.core.settings.read().thumbnail_px;
         let cache_epoch = self.core.cache.epoch();
+        let visible_paths: HashSet<String> = self.browser.folder_covers[start..end]
+            .iter()
+            .map(|folder| folder.path.clone())
+            .collect();
+        self.core.set_visible_folders(visible_paths);
         for folder in &mut self.browser.folder_covers[start..end] {
             for (slot, source) in folder.sources.iter().enumerate() {
                 if folder.complete[slot] || folder.requested[slot] == Some(self.generation) {
+                    continue;
+                }
+                let key = gimage_cache::ThumbKey::for_path(
+                    &source.path,
+                    source.size_bytes,
+                    source.modified_ns,
+                    px,
+                );
+                if let Some(image) = self.core.cache.get_memory(&key) {
+                    folder.complete[slot] = true;
+                    folder.images.set_row_data(slot, to_slint_image(&image));
                     continue;
                 }
                 let request = ThumbRequest {
@@ -406,6 +422,9 @@ impl UiState {
     }
 
     pub(super) fn set_folder_viewport(&mut self, visible: Range<usize>) {
+        if visible.is_empty() && self.page == 0 && !self.browser.folder_covers.is_empty() {
+            return;
+        }
         let previous = std::mem::replace(&mut self.browser.visible_folders, visible);
         for index in previous {
             if !self.browser.visible_folders.contains(&index)
@@ -473,6 +492,22 @@ impl UiState {
             return;
         }
         let px = self.core.settings.read().thumbnail_px;
+        let key_cache = gimage_cache::ThumbKey::for_path(
+            &entry.meta.path,
+            entry.meta.size_bytes,
+            entry.meta.modified_ns,
+            px,
+        );
+        if let Some(image) = self.core.cache.get_memory(&key_cache) {
+            let slint_img = to_slint_image(&image);
+            if let Some(entry) = self.browser.entries.get_mut(index) {
+                entry.thumb = Some(slint_img);
+                entry.state = 1;
+                entry.error = None;
+            }
+            self.refresh_row(index);
+            return;
+        }
         let key = (entry.meta.id, px);
         if !self.browser.requested.insert(key) {
             return;
@@ -484,18 +519,27 @@ impl UiState {
     }
 
     pub(super) fn request_visible_thumbnails(&mut self) {
-        let app = self.ui.global::<App>();
-        if self.page != 0 || (app.get_scanning() && app.get_scan_in_place()) {
+        if self.page != 0 || self.browser.entries.is_empty() {
             return;
         }
-        let start = self
-            .browser
-            .entries
-            .partition_point(|entry| entry.row < self.browser.visible_rows.start);
-        let end = self
-            .browser
-            .entries
-            .partition_point(|entry| entry.row < self.browser.visible_rows.end);
+        let (start, end) = if self.browser.visible_rows.is_empty() {
+            (0, self.browser.entries.len().min(self.browser.columns.max(1) * 4))
+        } else {
+            let start = self
+                .browser
+                .entries
+                .partition_point(|entry| entry.row < self.browser.visible_rows.start);
+            let end = self
+                .browser
+                .entries
+                .partition_point(|entry| entry.row < self.browser.visible_rows.end);
+            (start, end)
+        };
+        let visible_ids: HashSet<i64> = self.browser.entries[start..end]
+            .iter()
+            .map(|entry| entry.meta.id)
+            .collect();
+        self.core.set_visible_assets(visible_ids);
         for index in start..end {
             self.request_thumb_at(index);
         }

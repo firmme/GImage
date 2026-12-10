@@ -786,9 +786,7 @@ impl UiState {
             }
             "recycle" => {
                 if self.core.settings.read().library_roots.contains(&path) {
-                    let mut settings = self.core.settings_snapshot();
-                    settings.library_roots.retain(|root| root != &path);
-                    self.save_libraries(settings);
+                    self.confirm_remove_library(display_path(&path));
                 } else {
                     self.confirm_recycle(vec![path]);
                 }
@@ -943,6 +941,22 @@ impl UiState {
                 self.queue_file_operation(FileOperation::Rename { path, name: name.into() });
             }
         }
+    }
+
+    pub(super) fn confirm_remove_library(&mut self, path: String) {
+        if self.pending_confirm.is_some() || self.saving.is_some() {
+            return;
+        }
+        let name = actions::folder_display_name(Path::new(&path));
+        let app = self.ui.global::<App>();
+        app.set_confirm_title("移出资源库".into());
+        app.set_confirm_body(format!("将「{name}」从资源库列表中移出？\n不会删除磁盘上的任何文件。").into());
+        app.set_confirm_label("移出".into());
+        app.set_confirm_danger(false);
+        app.set_confirm_discard(false);
+        app.set_confirm_open(true);
+        self.pending_confirm = Some(PendingConfirm::RemoveLibrary(path));
+        self.sync_settings_window();
     }
 
     pub(super) fn confirm_recycle(&mut self, paths: Vec<PathBuf>) {
@@ -1472,11 +1486,7 @@ pub(super) fn wire(ui: &MainWindow, queue: ActionQueue) {
     action!(on_transfer_choice, |choice, remember| |s: &mut UiState|
         s.finish_transfer_drop(choice, remember));
     action!(on_remove_library, |path| |s: &mut UiState| {
-        let mut settings = s.core.settings_snapshot();
-        settings
-            .library_roots
-            .retain(|root| display_path(root) != path.as_str());
-        s.save_libraries(settings);
+        s.confirm_remove_library(path.to_string());
     });
     action!(on_file_history_action, |command| |s: &mut UiState| s.file_history_action(command.as_str()));
     action!(on_library_header_action, |command| |s: &mut UiState| s.library_header_action(command.as_str()));
@@ -1490,7 +1500,29 @@ pub(super) fn wire(ui: &MainWindow, queue: ActionQueue) {
         .browser_key(key.as_str(), delta));
     action!(on_drag_files, |id| |s: &mut UiState| {
         if s.page == 0 {
-            s.library.drag = s.selection_paths(Some(id as i64));
+            let id = id as i64;
+            let paths = if s.browser.marked.contains(&id) {
+                s.selection_paths(Some(id))
+            } else {
+                s.browser
+                    .entries
+                    .iter()
+                    .find(|entry| entry.meta.id == id && !entry.meta.missing)
+                    .map(|entry| vec![entry.meta.path.clone()])
+                    .unwrap_or_default()
+            };
+            let thumb = s
+                .browser
+                .entries
+                .iter()
+                .find(|entry| entry.meta.id == id)
+                .and_then(|entry| entry.thumb.clone())
+                .unwrap_or_default();
+            let app = s.ui.global::<App>();
+            app.set_drop_thumb(thumb);
+            app.set_drop_count(paths.len() as i32);
+            app.set_drop_is_folder(false);
+            s.library.drag = paths;
             s.library.drag_inbox = s.browsing_inbox();
         }
     });
@@ -1501,18 +1533,37 @@ pub(super) fn wire(ui: &MainWindow, queue: ActionQueue) {
                 .find(|folder| folder.path == path.as_str()).map(|folder| folder.source_path.clone()))
         };
         if let Some(source) = source.filter(|source| source.is_dir()) {
+            let app = s.ui.global::<App>();
+            app.set_drop_thumb(slint::Image::default());
+            app.set_drop_count(1);
+            app.set_drop_is_folder(true);
             s.library.drag = vec![source];
             s.library.drag_inbox = inbox;
         }
     });
     action!(on_drag_folder_selection, |path| |s: &mut UiState| {
         if s.page != 0 || s.pending_confirm.is_some() || s.browser.query_pending || s.browser.pending_reload.is_some() { return; }
-        s.library.drag = if s.browser.marked_folders.contains(path.as_str()) {
+        let paths = if s.browser.marked_folders.contains(path.as_str()) {
             s.selection_paths(None)
         } else {
             s.browser.folder_covers.iter().filter(|folder| folder.path == path.as_str())
                 .map(|folder| folder.source_path.clone()).collect()
         };
+        let thumb = s
+            .browser
+            .folder_covers
+            .iter()
+            .find(|folder| folder.path == path.as_str())
+            .and_then(|folder| (0..folder.images.row_count()).find_map(|i| {
+                let img = folder.images.row_data(i)?;
+                (img.size().width > 0).then_some(img)
+            }))
+            .unwrap_or_default();
+        let app = s.ui.global::<App>();
+        app.set_drop_thumb(thumb);
+        app.set_drop_count(paths.len() as i32);
+        app.set_drop_is_folder(true);
+        s.library.drag = paths;
         s.library.drag_inbox = s.browsing_inbox();
     });
     action!(on_file_rename_accepted, |name| |s: &mut UiState| s

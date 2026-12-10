@@ -176,7 +176,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         state.tick();
     }
 
-    thumbnails::spawn_thumbnail_workers(Arc::clone(&core), thumb_rx, 2);
+    let thumb_workers = settings.concurrency.clamp(2, 6) as usize;
+    thumbnails::spawn_thumbnail_workers(Arc::clone(&core), thumb_rx, thumb_workers);
     thumbnails::spawn_render_worker(Arc::clone(&core), render_rx);
     preview_buffer::spawn_prefetch_worker(Arc::clone(&core));
     thumbnails::spawn_probe_worker(Arc::clone(&core), probe_rx);

@@ -308,6 +308,9 @@ export global App {
     in-out property <bool> drop-valid: false;
     in-out property <length> drop-pointer-x: 0px;
     in-out property <length> drop-pointer-y: 0px;
+    in-out property <image> drop-thumb;
+    in-out property <int> drop-count: 0;
+    in-out property <bool> drop-is-folder: false;
     in-out property <string> file-rename: "";
     in-out property <string> file-name-title: "重命名素材";
     callback file-rename-accepted(string);
