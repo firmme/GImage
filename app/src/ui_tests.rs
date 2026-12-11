@@ -1418,8 +1418,19 @@ fn video_transport_centers_in_the_resized_video_viewport() {
     app.set_preview_video(true);
     app.set_preview_loading(false);
     app.set_video_duration(120.0);
+    app.set_preview_pos(12);
+    app.set_preview_total(243);
+    app.set_sel_format("MP4".into());
+    app.set_sel_size("126.4 MB".into());
+    app.set_preview_source_w(1920);
+    app.set_preview_source_h(1080);
     let transport = || ElementHandle::find_by_accessible_label(&window, "视频播放控制").next().unwrap();
-    for (left, right) in [(234.0, 276.0), (450.0, 210.0), (186.0, 510.0)] {
+    let description = "12 / 243  ·  MP4  ·  1920 × 1080  ·  126.4 MB";
+    for (left, right, left_open, window_width) in [
+        (234.0, 276.0, true, 1360), (450.0, 210.0, true, 1360), (186.0, 510.0, false, 940),
+    ] {
+        window.window().set_size(PhysicalSize::new(window_width, 780));
+        app.set_browser_left_open(left_open);
         app.set_browser_left_width(left);
         app.set_browser_right_width(right);
         i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(32));
@@ -1431,6 +1442,12 @@ fn video_transport_centers_in_the_resized_video_viewport() {
         assert!(viewport_width > 300.0);
         assert!((start + width / 2.0 - viewport_left - viewport_width / 2.0).abs() < 1.0);
         assert!(start >= viewport_left && start + width <= viewport_left + viewport_width);
+        let info = ElementHandle::find_by_accessible_label(&window, description).next().unwrap();
+        let info_x = info.absolute_position().x;
+        let info_width = info.size().width;
+        assert!(info_width > 160.0, "file info needs room at {window_width}px: {info_width}");
+        assert!((info.absolute_position().y - bar.absolute_position().y).abs() <= 5.0);
+        assert!(info_x + info_width <= start || info_x >= start + width);
     }
     let fill = ElementHandle::find_by_element_id(&window, "VideoControls::progress-fill").next().unwrap();
     app.set_video_time(30.0);

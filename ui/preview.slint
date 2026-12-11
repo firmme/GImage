@@ -104,7 +104,10 @@ component PreviewStatus inherits HorizontalLayout {
     horizontal-stretch: 1;
     min-width: 0px;
     spacing: 4px;
-    if App.preview-id >= 0: Text {
+    out property <length> text-width: caption.preferred-width;
+    caption := Text {
+        visible: App.preview-id >= 0;
+        accessible-label: self.text;
         min-width: 0px;
         horizontal-stretch: 1;
         text: "\{App.preview-pos} / \{App.preview-total}" + "  ·  " + App.sel-format
@@ -413,8 +416,20 @@ export component PreviewStatusBar inherits Rectangle {
         : self.width / 2;
     property <length> transport-left-limit: App.fullscreen ? 14px : 48px;
     property <length> transport-right-limit: self.width - (App.fullscreen ? 48px : 106px);
-    property <length> transport-half-width: max(0px,
-        min(self.video-center - self.transport-left-limit, self.transport-right-limit - self.video-center));
+    property <length> transport-base-half: max(0px, min(280px,
+        min((App.video-width > 0px ? App.video-width : self.width) / 2 - 12px,
+            min(self.video-center - self.transport-left-limit, self.transport-right-limit - self.video-center))));
+    property <length> info-left: App.fullscreen ? 12px : 44px;
+    property <length> info-width: min(video-info.text-width, max(0px, self.width - 180px));
+    property <length> half-with-info-left: min(self.transport-base-half,
+        max(0px, self.video-center - self.info-left - self.info-width - 8px));
+    property <length> half-with-info-right: min(self.transport-base-half,
+        max(0px, self.transport-right-limit - self.video-center - self.info-width - 8px));
+    // Reserve room for the metadata on the roomier side without moving the center.
+    property <bool> info-on-left: self.half-with-info-left >= self.half-with-info-right - 16px;
+    property <length> transport-half-width: App.preview-id < 0 ? self.transport-base-half
+        : min(self.transport-base-half, max(80px,
+            self.info-on-left ? self.half-with-info-left : self.half-with-info-right));
 
     Rectangle {
         x: 0px;
@@ -493,9 +508,18 @@ export component PreviewStatusBar inherits Rectangle {
         if !App.fullscreen: TaskStatus {}
     }
 
+    video-info := PreviewStatus {
+        visible: App.preview-video && App.preview-id >= 0;
+        x: root.info-on-left ? root.info-left : root.video-center + root.transport-half-width + 8px;
+        y: 0px;
+        width: max(0px, min(root.info-width, root.info-on-left
+            ? root.video-center - root.transport-half-width - 8px - self.x
+            : root.transport-right-limit - self.x));
+        height: parent.height;
+    }
+
     if App.preview-video: Rectangle {
-        width: min(560px, min(root.transport-half-width * 2,
-            max(0px, (App.video-width > 0px ? App.video-width : root.width) - 24px)));
+        width: root.transport-half-width * 2;
         height: parent.height - 6px;
         x: root.video-center - self.width / 2;
         y: 3px;
