@@ -2023,7 +2023,10 @@ fn status_bars_keep_current_file_facts_right_of_the_actions() {
     app.set_preview_total(10);
     app.set_preview_source_w(4000);
     app.set_preview_source_h(3000);
-    let image_file = find("3 / 10  ·  PNG  ·  4000 × 3000  ·  7.2 MB").unwrap();
+    let legend = "3 / 10  ·  PNG  ·  4000 × 3000  ·  7.2 MB";
+    let mut metadata = ElementHandle::find_by_accessible_label(&window, legend);
+    let image_file = metadata.next().expect("image preview should show file metadata");
+    assert!(metadata.next().is_none(), "image preview must not repeat file metadata in its centered controls");
     let image_tools = find("图片预览操作").unwrap();
     assert!((center(&image_tools) - 680.0).abs() < 1.0,
         "preview tools should be centered; center={}", center(&image_tools));
@@ -2031,6 +2034,11 @@ fn status_bars_keep_current_file_facts_right_of_the_actions() {
     assert!(zoom.absolute_position().x >= image_tools.absolute_position().x);
     assert!(zoom.absolute_position().x + zoom.size().width <= image_tools.absolute_position().x + image_tools.size().width);
     assert!(image_file.absolute_position().x > 950.0);
+    assert!(image_file.absolute_position().x > image_tools.absolute_position().x + image_tools.size().width);
+    assert!(image_file.absolute_position().y >= image_tools.absolute_position().y - 4.0);
+    for control in ["收藏", "缩放百分比", "放大", "缩小"] {
+        assert!(find(control).is_some(), "preview must keep its {control} control");
+    }
 
     app.set_page(2);
     app.set_edit_id(5);
