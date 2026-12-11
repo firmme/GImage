@@ -993,10 +993,11 @@ impl UiState {
     pub(super) fn clear_preview_buffer(&mut self) {
         self.video = None;
         self.video_pending = None;
+        self.animated_preview.clear();
         self.core.preview_buffer.clear();
         if let Some(app) = self.app() {
             app.set_preview_video(false);
-            app.set_video_menu_open(false);
+            app.set_video_play_overlay(false);
             app.set_preview_image(slint::Image::default());
         }
     }
@@ -1028,6 +1029,7 @@ impl UiState {
         self.leave_rename_if_open();
         let video = meta.format.is_video();
         self.video = None;
+        self.animated_preview.open(&meta.path);
         self.set_preview_window(id, meta.path.clone());
         let seq = if video {
             self.core.preview_buffer.prefetch();
@@ -1177,8 +1179,31 @@ impl UiState {
         }
     }
 
+    pub(super) fn tick_animated_preview(&mut self, now: std::time::Instant) {
+        if self.page != 1 {
+            return;
+        }
+        let was_active = self.animated_preview.active();
+        let Some(image) = self.animated_preview.tick(now) else { return };
+        if !was_active {
+            let (width, height) = (image.width(), image.height());
+            self.browser.preview.width = width;
+            self.browser.preview.height = height;
+            if let Some(app) = self.app() {
+                app.set_preview_w(width as i32);
+                app.set_preview_h(height as i32);
+                app.set_preview_loading(false);
+            }
+            self.core.preview_buffer.prefetch();
+        }
+        if let Some(app) = self.app() {
+            app.set_preview_image(slint::Image::from_rgba8(image));
+        }
+    }
+
     pub(super) fn set_preview_detail(&mut self, detail: bool) {
         if self.page != 1
+            || self.animated_preview.active()
             || self.browser.preview.detail_requested == detail
             || self.browser.preview.width == 0
         {

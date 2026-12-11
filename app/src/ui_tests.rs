@@ -1410,6 +1410,113 @@ fn filtering_invalidates_old_selection_before_delete() {
 }
 
 #[test]
+fn video_transport_centers_in_the_resized_video_viewport() {
+    let window = window();
+    let app = window.global::<App>();
+    app.set_page(1);
+    app.set_preview_id(42);
+    app.set_preview_video(true);
+    app.set_preview_loading(false);
+    app.set_video_duration(120.0);
+    app.set_preview_pos(12);
+    app.set_preview_total(243);
+    app.set_sel_format("MP4".into());
+    app.set_sel_size("126.4 MB".into());
+    app.set_preview_source_w(1920);
+    app.set_preview_source_h(1080);
+    let transport = || ElementHandle::find_by_accessible_label(&window, "视频播放控制").next().unwrap();
+    let description = "12 / 243  ·  MP4  ·  1920 × 1080  ·  126.4 MB";
+    for (left, right, left_open, window_width) in [
+        (234.0, 276.0, true, 1360), (450.0, 210.0, true, 1360), (186.0, 510.0, false, 940),
+    ] {
+        window.window().set_size(PhysicalSize::new(window_width, 780));
+        app.set_browser_left_open(left_open);
+        app.set_browser_left_width(left);
+        app.set_browser_right_width(right);
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(32));
+        let bar = transport();
+        let start = bar.absolute_position().x;
+        let width = bar.size().width;
+        let viewport_left = app.get_video_x();
+        let viewport_width = app.get_video_width();
+        assert!(viewport_width > 300.0);
+        assert!((start + width / 2.0 - viewport_left - viewport_width / 2.0).abs() < 1.0);
+        assert!(start >= viewport_left && start + width <= viewport_left + viewport_width);
+        let info = ElementHandle::find_by_accessible_label(&window, description).next().unwrap();
+        let info_x = info.absolute_position().x;
+        let info_width = info.size().width;
+        assert!(info_width > 160.0, "file info needs room at {window_width}px: {info_width}");
+        assert!((info.absolute_position().y - bar.absolute_position().y).abs() <= 5.0);
+        assert!(info_x + info_width <= start || info_x >= start + width);
+    }
+    let fill = ElementHandle::find_by_element_id(&window, "VideoControls::progress-fill").next().unwrap();
+    app.set_video_time(30.0);
+    let x = fill.absolute_position().x;
+    let quarter = fill.size().width;
+    app.set_video_time(90.0);
+    assert!((fill.absolute_position().x - x).abs() < 0.1);
+    assert!((fill.size().width - quarter * 3.0).abs() < 0.1);
+}
+
+#[test]
+fn video_play_target_tracks_the_viewport_and_hides_with_preview_chrome() {
+    let window = window();
+    let app = window.global::<App>();
+    app.set_page(1);
+    app.set_preview_id(42);
+    app.set_preview_video(true);
+    app.set_preview_loading(false);
+    let commands = Rc::new(RefCell::new(Vec::new()));
+    let capture = Rc::clone(&commands);
+    app.on_video_command(move |command, value| capture.borrow_mut().push((command, value)));
+    for (left, right) in [(true, false), (false, true), (true, true)] {
+        app.set_browser_left_open(left);
+        app.set_browser_right_open(right);
+        app.set_preview_activity(app.get_preview_activity() + 1);
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(32));
+        assert!(app.get_video_play_overlay());
+        let target = ElementHandle::find_by_accessible_label(&window, "播放视频").next().unwrap();
+        let at = target.absolute_position();
+        let bounds = target.size();
+        let center = LogicalPosition::new(at.x + bounds.width / 2.0, at.y + bounds.height / 2.0);
+        assert!((center.x - (app.get_video_x() + app.get_video_width() / 2.0)).abs() < 1.0);
+        assert!((center.y - (app.get_video_y() + app.get_video_height() / 2.0)).abs() < 1.0);
+        pointer(&window, Button::Left, center, center);
+        assert_eq!(commands.borrow().last(), Some(&("toggle".into(), 0.0)));
+        app.set_video_playing(true);
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(32));
+        assert!(!app.get_video_play_overlay());
+        app.set_video_playing(false);
+        window.window().dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(center.x - 100.0, center.y) });
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(1850));
+        assert!(!app.get_video_play_overlay());
+    }
+}
+
+#[test]
+fn video_right_click_does_not_toggle_playback_or_hide_its_paused_control() {
+    let window = window();
+    let app = window.global::<App>();
+    app.set_page(1);
+    app.set_preview_id(42);
+    app.set_preview_video(true);
+    app.set_preview_loading(false);
+    app.set_preview_activity(app.get_preview_activity() + 1);
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(32));
+    let video_commands = Rc::new(RefCell::new(Vec::new()));
+    let captured = Rc::clone(&video_commands);
+    app.on_video_command(move |command, _| captured.borrow_mut().push(command));
+    let center = LogicalPosition::new(
+        app.get_video_x() + app.get_video_width() / 2.0,
+        app.get_video_y() + app.get_video_height() / 2.0,
+    );
+    pointer(&window, Button::Right, center, center);
+    assert!(video_commands.borrow().is_empty());
+    assert!(app.get_preview_video());
+    assert!(app.get_video_play_overlay());
+}
+
+#[test]
 fn toolbox_does_not_overlap_the_native_video_surface() {
     let window = window();
     let app = window.global::<App>();
@@ -1534,6 +1641,48 @@ fn inline_directory_rename_selects_the_name_and_only_commits_once_on_blur() {
     window.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
     assert!(app.get_tree_rename().is_empty());
     assert_eq!(calls.borrow().len(), 1);
+}
+
+#[test]
+fn browser_and_preview_sidebars_resize_without_covering_the_center() {
+    let window = window();
+    let app = window.global::<App>();
+    let find = |label| ElementHandle::find_by_accessible_label(&window, label).next();
+    let drag = |label, dx| {
+        let grip = find(label).unwrap();
+        let at = grip.absolute_position();
+        let from = LogicalPosition::new(at.x + 3.0, at.y + 150.0);
+        pointer(&window, Button::Left, from, LogicalPosition::new(from.x + dx, from.y));
+    };
+    let left = app.get_media_grid_left();
+    let right = app.get_media_grid_right();
+    drag("调整左侧边栏宽度", 60.0);
+    assert!((app.get_media_grid_left() - left - 60.0).abs() <= 2.0);
+    assert_eq!(app.get_media_grid_right(), right);
+    app.set_page(1);
+    drag("调整右侧信息栏宽度", -55.0);
+    assert!((right - app.get_media_grid_right() - 55.0).abs() <= 2.0);
+    let before = app.get_media_grid_right();
+    window.window().dispatch_event(WindowEvent::KeyPressed { text: Key::RightArrow.into() });
+    window.window().dispatch_event(WindowEvent::KeyReleased { text: Key::RightArrow.into() });
+    assert!(app.get_media_grid_right() > before);
+
+    let wanted = app.get_browser_right_width();
+    app.set_browser_right_open(false);
+    assert!(find("调整右侧信息栏宽度").is_none());
+    app.set_browser_right_open(true);
+    assert_eq!(app.get_browser_right_width(), wanted);
+    window.window().set_size(PhysicalSize::new(940, 700));
+    drag("调整左侧边栏宽度", 600.0);
+    drag("调整右侧信息栏宽度", -600.0);
+    let constrained = find("素材预览区").unwrap().size().width;
+    assert!(constrained >= 359.0);
+
+    app.set_fullscreen(true);
+    assert!(find("调整左侧边栏宽度").is_none());
+    assert!(find("调整右侧信息栏宽度").is_none());
+    let fullscreen = find("素材预览区").unwrap().size().width;
+    assert!(fullscreen > constrained, "fullscreen should release sidebar space: {fullscreen} vs {constrained}");
 }
 
 #[test]
@@ -2112,4 +2261,76 @@ fn keyboard_navigation_keeps_focus_after_clicked_row_scrolls_out_of_listview() {
         window.window().dispatch_event(WindowEvent::KeyReleased { text: Key::DownArrow.into() });
     }
     assert_eq!(*steps.borrow(), 12);
+}
+
+#[test]
+fn animated_preview_advances_and_does_not_overwrite_the_next_still_image() {
+    use std::time::{Duration, Instant};
+
+    let temp = tempfile::tempdir().unwrap();
+    let gallery = temp.path().join("gallery");
+    std::fs::create_dir(&gallery).unwrap();
+    std::fs::write(gallery.join("motion.gif"), include_bytes!("../tests/fixtures/preview-animated.gif")).unwrap();
+    image::RgbaImage::from_pixel(20, 16, image::Rgba([255, 230, 4, 255]))
+        .save(gallery.join("still.png")).unwrap();
+    let mut catalog = Catalog::open_in_memory().unwrap();
+    let folder = catalog.upsert_folder(&gallery).unwrap();
+    let scan = scan_folder(&gallery, &ScanOptions::default(), &CancellationToken::new(), |_| {}).unwrap();
+    catalog.sync_scan(folder, &scan).unwrap();
+    let items = catalog.images_page(folder, &Default::default(), &Default::default(), 0, 10).unwrap().items;
+    let id = |name| items.iter().find(|item| item.path.ends_with(name)).unwrap().id as i32;
+
+    let (event_tx, event_rx) = crossbeam_channel::unbounded();
+    let (thumb_tx, _thumb_rx) = crossbeam_channel::unbounded();
+    let (render_tx, render_rx) = crossbeam_channel::unbounded();
+    let (probe_tx, _probe_rx) = crossbeam_channel::unbounded();
+    let core = Arc::new(AppCore::new(
+        Arc::new(RustImageEngine::new(EngineOptions::default())),
+        Arc::new(ThumbnailCache::new(temp.path().join("thumbs"), 1024 * 1024).unwrap()),
+        catalog, Settings::default(), event_tx, event_rx, thumb_tx, render_tx, probe_tx, temp.path().to_path_buf(),
+    ));
+    let window = window();
+    let mut state = ui::UiState::new(Arc::clone(&core), &window);
+    let queue: ui::ActionQueue = Rc::new(RefCell::new(Default::default()));
+    ui::wire(&window, Rc::clone(&queue));
+    let app = window.global::<App>();
+    let open = |id, state: &mut ui::UiState| {
+        app.invoke_file_action(id, "preview".into());
+        loop {
+            let Some(action) = queue.borrow_mut().pop_front() else { break };
+            action(state);
+        }
+        let request = render_rx.try_iter().flatten().last().unwrap();
+        let rendered = core.engine.render(&request.path, &request.params, request.max_edge).unwrap();
+        core.events.send(crate::events::AppEvent::RenderReady {
+            seq: request.seq, kind: request.kind, id: request.id, image: crate::util::pixel_buffer(&rendered),
+        }).unwrap();
+        state.tick();
+        assert_eq!(app.get_page(), 1);
+        assert!(!app.get_preview_loading());
+    };
+    open(id("motion.gif"), &mut state);
+    let center = || {
+        let pixels = app.get_preview_image().to_rgba8().unwrap();
+        pixels.as_slice()[pixels.width() as usize * 3 + 5]
+    };
+    let initial = center();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while center() == initial && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        state.tick();
+    }
+    assert_ne!(center(), initial, "preview should replace the first image with a later frame");
+    assert_eq!((app.get_preview_w(), app.get_preview_h()), (12, 8));
+
+    open(id("still.png"), &mut state);
+    let still = center();
+    assert_ne!(still, initial);
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        state.tick();
+        assert_eq!(center(), still, "the previous animation must stop when switching files");
+    }
+    assert_eq!((app.get_preview_w(), app.get_preview_h()), (20, 16));
 }

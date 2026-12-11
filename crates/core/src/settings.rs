@@ -117,6 +117,8 @@ pub struct Settings {
     pub explorer_menu_enabled: bool,
     pub external_drop_action: ExternalDropAction,
     pub favorite_formats: Vec<String>,
+    /// Preferred logical widths of the browser/preview sidebars, left then right.
+    pub browser_sidebar_widths: [u16; 2],
 }
 
 impl Default for Settings {
@@ -149,6 +151,7 @@ impl Default for Settings {
             explorer_menu_enabled: false,
             external_drop_action: ExternalDropAction::Ask,
             favorite_formats: Vec::new(),
+            browser_sidebar_widths: [234, 276],
         }
     }
 }
@@ -158,6 +161,10 @@ impl Settings {
 
     pub fn normalized(&self) -> Self {
         let mut out = self.clone();
+        out.browser_sidebar_widths = [
+            out.browser_sidebar_widths[0].clamp(180, 480),
+            out.browser_sidebar_widths[1].clamp(205, 520),
+        ];
         if !Self::THUMBNAIL_SIZES.contains(&out.thumbnail_px) {
             out.thumbnail_px = default_thumbnail_px();
         }
@@ -220,6 +227,16 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_widths_default_for_old_settings_and_round_trip() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.browser_sidebar_widths, [234, 276]);
+        let saved = Settings { browser_sidebar_widths: [0, 5000], ..old }.normalized();
+        let json = serde_json::to_string(&saved).unwrap();
+        let restored: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.browser_sidebar_widths, [180, 520]);
+    }
 
     #[test]
     fn normalization_clamps_extremes() {
