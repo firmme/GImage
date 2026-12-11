@@ -2113,3 +2113,75 @@ fn keyboard_navigation_keeps_focus_after_clicked_row_scrolls_out_of_listview() {
     }
     assert_eq!(*steps.borrow(), 12);
 }
+
+#[test]
+fn animated_preview_advances_and_does_not_overwrite_the_next_still_image() {
+    use std::time::{Duration, Instant};
+
+    let temp = tempfile::tempdir().unwrap();
+    let gallery = temp.path().join("gallery");
+    std::fs::create_dir(&gallery).unwrap();
+    std::fs::write(gallery.join("motion.gif"), include_bytes!("../tests/fixtures/preview-animated.gif")).unwrap();
+    image::RgbaImage::from_pixel(20, 16, image::Rgba([255, 230, 4, 255]))
+        .save(gallery.join("still.png")).unwrap();
+    let mut catalog = Catalog::open_in_memory().unwrap();
+    let folder = catalog.upsert_folder(&gallery).unwrap();
+    let scan = scan_folder(&gallery, &ScanOptions::default(), &CancellationToken::new(), |_| {}).unwrap();
+    catalog.sync_scan(folder, &scan).unwrap();
+    let items = catalog.images_page(folder, &Default::default(), &Default::default(), 0, 10).unwrap().items;
+    let id = |name| items.iter().find(|item| item.path.ends_with(name)).unwrap().id as i32;
+
+    let (event_tx, event_rx) = crossbeam_channel::unbounded();
+    let (thumb_tx, _thumb_rx) = crossbeam_channel::unbounded();
+    let (render_tx, render_rx) = crossbeam_channel::unbounded();
+    let (probe_tx, _probe_rx) = crossbeam_channel::unbounded();
+    let core = Arc::new(AppCore::new(
+        Arc::new(RustImageEngine::new(EngineOptions::default())),
+        Arc::new(ThumbnailCache::new(temp.path().join("thumbs"), 1024 * 1024).unwrap()),
+        catalog, Settings::default(), event_tx, event_rx, thumb_tx, render_tx, probe_tx, temp.path().to_path_buf(),
+    ));
+    let window = window();
+    let mut state = ui::UiState::new(Arc::clone(&core), &window);
+    let queue: ui::ActionQueue = Rc::new(RefCell::new(Default::default()));
+    ui::wire(&window, Rc::clone(&queue));
+    let app = window.global::<App>();
+    let open = |id, state: &mut ui::UiState| {
+        app.invoke_file_action(id, "preview".into());
+        loop {
+            let Some(action) = queue.borrow_mut().pop_front() else { break };
+            action(state);
+        }
+        let request = render_rx.try_iter().flatten().last().unwrap();
+        let rendered = core.engine.render(&request.path, &request.params, request.max_edge).unwrap();
+        core.events.send(crate::events::AppEvent::RenderReady {
+            seq: request.seq, kind: request.kind, id: request.id, image: crate::util::pixel_buffer(&rendered),
+        }).unwrap();
+        state.tick();
+        assert_eq!(app.get_page(), 1);
+        assert!(!app.get_preview_loading());
+    };
+    open(id("motion.gif"), &mut state);
+    let center = || {
+        let pixels = app.get_preview_image().to_rgba8().unwrap();
+        pixels.as_slice()[pixels.width() as usize * 3 + 5]
+    };
+    let initial = center();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while center() == initial && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        state.tick();
+    }
+    assert_ne!(center(), initial, "preview should replace the first image with a later frame");
+    assert_eq!((app.get_preview_w(), app.get_preview_h()), (12, 8));
+
+    open(id("still.png"), &mut state);
+    let still = center();
+    assert_ne!(still, initial);
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        state.tick();
+        assert_eq!(center(), still, "the previous animation must stop when switching files");
+    }
+    assert_eq!((app.get_preview_w(), app.get_preview_h()), (20, 16));
+}
