@@ -137,14 +137,13 @@ component NavItem inherits Rectangle {
 component SettingsPage inherits Rectangle {
     background: Theme.bg;
     callback dismiss();
-    property <bool> advanced: false;
     property <length> scroll-pos: -settings-scroll.content-y;
     property <length> max-scroll: max(0px, settings-scroll.content-height - settings-scroll.visible-height);
     property <int> active-section: root.max-scroll > 0px && root.scroll-pos >= root.max-scroll - 8px ? 8
         : root.scroll-pos + 36px >= sec-about.y ? 8
-        : root.advanced && root.scroll-pos + 36px >= sec-data.y ? 7
-        : root.advanced && App.windows && root.scroll-pos + 36px >= sec-context.y ? 6
-        : root.advanced && root.scroll-pos + 36px >= sec-cache.y ? 5
+        : root.scroll-pos + 36px >= sec-data.y ? 7
+        : App.windows && root.scroll-pos + 36px >= sec-context.y ? 6
+        : root.scroll-pos + 36px >= sec-cache.y ? 5
         : root.scroll-pos + 36px >= sec-drop.y ? 4
         : root.scroll-pos + 36px >= sec-watch.y ? 3
         : root.scroll-pos + 36px >= sec-library.y ? 2
@@ -237,19 +236,19 @@ component SettingsPage inherits Rectangle {
                         active: root.active-section == 4;
                         clicked => { root.scroll-to(sec-drop.y); }
                     }
-                    if root.advanced: NavItem {
+                    NavItem {
                         label: "内存与缓存";
                         icon: "tasks";
                         active: root.active-section == 5;
                         clicked => { root.scroll-to(sec-cache.y); }
                     }
-                    if root.advanced && App.windows: NavItem {
+                    if App.windows: NavItem {
                         label: "文件右键菜单";
                         icon: "menu";
                         active: root.active-section == 6;
                         clicked => { root.scroll-to(sec-context.y); }
                     }
-                    if root.advanced: NavItem {
+                    NavItem {
                         label: "数据";
                         icon: "folder";
                         active: root.active-section == 7;
@@ -264,46 +263,6 @@ component SettingsPage inherits Rectangle {
 
                     Rectangle { vertical-stretch: 1; }
 
-                    Rectangle { height: 1px; background: Theme.border; }
-                    Rectangle { height: 4px; }
-
-                    // Capsule toggle switch for Advanced Settings
-                    adv-pill := Rectangle {
-                        height: 36px;
-                        border-radius: 18px;
-                        border-width: 1px;
-                        border-color: root.advanced ? Theme.accent : Theme.border-strong;
-                        background: root.advanced ? Theme.accent-soft
-                            : adv-ta.has-hover ? Theme.hover : Theme.surface-alt;
-                        accessible-role: checkbox;
-                        accessible-label: "高级设置";
-                        accessible-checked: root.advanced;
-                        accessible-action-default => { root.advanced = !root.advanced; }
-
-                        HorizontalLayout {
-                            padding-left: 14px;
-                            padding-right: 8px;
-                            spacing: 8px;
-                            Text {
-                                text: "高级设置";
-                                color: root.advanced ? Theme.accent : Theme.text;
-                                font-size: 12px;
-                                font-weight: 600;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                            }
-                            VerticalLayout {
-                                alignment: center;
-                                AppToggle {
-                                    checked <=> root.advanced;
-                                }
-                            }
-                        }
-                        adv-ta := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.advanced = !root.advanced; }
-                        }
-                    }
                 }
             }
 
@@ -465,7 +424,6 @@ component SettingsPage inherits Rectangle {
 
                             sec-cache := SettingsSection {
                                 title: "内存与缓存";
-                                shown: root.advanced;
                                 SettingRow {
                                     label: "内存缓存上限（MB）";
                                     Stepper {
@@ -512,7 +470,7 @@ component SettingsPage inherits Rectangle {
 
                             sec-context := SettingsSection {
                                 title: "文件右键菜单";
-                                shown: root.advanced && App.windows;
+                                shown: App.windows;
                                 SettingRow {
                                     label: "添加到 Windows 资源管理器";
                                     hint: "Windows 11 中位于「显示更多选项」。支持单张图片或整个文件夹。";
@@ -546,7 +504,6 @@ component SettingsPage inherits Rectangle {
 
                             sec-data := SettingsSection {
                                 title: "数据";
-                                shown: root.advanced;
                                 Text {
                                     text: App.db_stats;
                                     color: Theme.text-dim;
@@ -567,7 +524,7 @@ component SettingsPage inherits Rectangle {
                                         wrap: word-wrap;
                                         vertical-alignment: center;
                                     }
-                                    if root.advanced && App.engine-detail != "": HelpMark { tip: App.engine-detail; }
+                                    if App.engine-detail != "": HelpMark { tip: App.engine-detail; }
                                     Rectangle { horizontal-stretch: 1; }
                                     if App.updater-available: AppButton {
                                         text: App.update-busy ? App.update-status : "检查更新";
@@ -580,7 +537,7 @@ component SettingsPage inherits Rectangle {
                                     label: "启动时检查更新";
                                     AppToggle { checked <=> App.settings-check-updates; }
                                 }
-                                if root.advanced: HorizontalLayout {
+                                HorizontalLayout {
                                     alignment: start;
                                     AboutSlint { width: 270px; height: 95px; }
                                 }

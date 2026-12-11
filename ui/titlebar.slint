@@ -356,7 +356,7 @@ export component TitleBar inherits Rectangle {
             changed open => { App.toolbar-menu-open = self.open; }
             width: 32px;
             menu-width: 220px;
-            shown-count: 4 + (App.page != 0 || App.fullscreen ? 1 : 0) + (App.fullscreen && App.active-tasks == 0 ? 1 : 0) + (root.preview-actions ? (App.preview-video ? 2 : 4) : App.page == 2 ? 1 : 0)
+            shown-count: 4 + (App.updater-available ? 1 : 0) + (App.page != 0 || App.fullscreen ? 1 : 0) + (App.fullscreen && App.active-tasks == 0 ? 1 : 0) + (root.preview-actions ? (App.preview-video ? 2 : 4) : App.page == 2 ? 1 : 0)
                 + (root.image-tools ? (App.native-tools ? 2 : 1) : 0) - (App.native-tools ? 0 : 1 + (root.preview-actions && !App.preview-video ? 1 : 0))
                 + (App.page == 2 && App.edit-dirty ? 1 : 0)
                 + (root.browser-actions ? 2 + (App.scanning ? 0 : 1) : 0);
@@ -375,6 +375,7 @@ export component TitleBar inherits Rectangle {
                 { label: "重新扫描", icon: "refresh", action: "refresh", shown: root.browser-actions && !App.scanning },
                 { label: Theme.dark ? "切换浅色主题" : "切换深色主题", icon: "theme", action: "theme", shown: true, divider: true },
                 { label: "任务", icon: "tasks", action: "tasks", shown: App.fullscreen && App.active-tasks == 0 },
+                { label: "检查更新", icon: "refresh", action: "check-updates", shown: App.updater-available },
                 { label: "设置", icon: "settings", action: "settings", shown: true },
                 { label: "文件关联", icon: "link", action: "association", shown: App.native-tools },
             ];
@@ -392,6 +393,7 @@ export component TitleBar inherits Rectangle {
                 else if (action == "refresh") { App.refresh(); }
                 else if (action == "theme") { App.theme-toggled(!Theme.dark); }
                 else if (action == "tasks") { App.page-requested(3); }
+                else if (action == "check-updates") { App.check-updates(); }
                 else if (action == "settings") { App.page-requested(4); }
                 else if (action == "association") { App.file-associations(); }
             }

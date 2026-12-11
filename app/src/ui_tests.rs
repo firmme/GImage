@@ -1959,7 +1959,31 @@ fn cut_and_paste_context_menus_work_on_file_folder_and_blank_area() {
 }
 
 #[test]
-fn settings_window_navigation_advanced_capsule_and_bottom_save() {
+fn feature_menu_exposes_manual_update_on_windows_and_macos() {
+    let window = window();
+    let app = window.global::<App>();
+    let requests = Rc::new(RefCell::new(0));
+    let capture = Rc::clone(&requests);
+    app.on_check_updates(move || *capture.borrow_mut() += 1);
+    let find = |label| ElementHandle::find_by_accessible_label(&window, label).next();
+    for macos in [false, true] {
+        app.set_macos(macos);
+        app.set_windows(!macos);
+        app.set_updater_available(true);
+        find("功能菜单").unwrap().mock_single_click(Button::Left);
+        assert!(app.get_toolbar_menu_open());
+        find("检查更新").unwrap().mock_single_click(Button::Left);
+        assert!(!app.get_toolbar_menu_open());
+    }
+    assert_eq!(*requests.borrow(), 2);
+    app.set_updater_available(false);
+    find("功能菜单").unwrap().mock_single_click(Button::Left);
+    assert!(find("检查更新").is_none());
+    assert!(find("设置").is_some());
+}
+
+#[test]
+fn settings_window_shows_all_sections_without_advanced_toggle() {
     i_slint_backend_testing::init_no_event_loop();
     let settings = crate::SettingsWindow::new().unwrap();
     settings.show().unwrap();
@@ -1968,22 +1992,26 @@ fn settings_window_navigation_advanced_capsule_and_bottom_save() {
     let applied = Rc::new(RefCell::new(false));
     let capture = Rc::clone(&applied);
     app.on_settings_apply(move || *capture.borrow_mut() = true);
+    let cleared = Rc::new(RefCell::new(false));
+    let capture = Rc::clone(&cleared);
+    app.on_cache_clear(move || *capture.borrow_mut() = true);
+    let find = |label| ElementHandle::find_by_accessible_label(&settings, label).next();
 
-    // Left navigation items exist; advanced nav items are hidden initially
-    assert!(ElementHandle::find_by_accessible_label(&settings, "外观").next().is_some());
-    assert!(ElementHandle::find_by_accessible_label(&settings, "扫描与性能").next().is_some());
-    assert!(ElementHandle::find_by_accessible_label(&settings, "关于").next().is_some());
-    assert!(ElementHandle::find_by_accessible_label(&settings, "内存与缓存").next().is_none());
+    for macos in [false, true] {
+        app.set_macos(macos);
+        app.set_windows(!macos);
+        for section in ["外观", "扫描与性能", "资源库", "监控目录", "文件拖拽", "内存与缓存", "数据", "关于"] {
+            assert!(find(section).is_some(), "missing {section}");
+        }
+        assert!(find("高级设置").is_none());
+        assert_eq!(find("文件右键菜单").is_some(), !macos);
+    }
 
-    // Toggle advanced settings capsule at bottom of left navigation
-    let adv = ElementHandle::find_by_accessible_label(&settings, "高级设置").next().unwrap();
-    assert_eq!(adv.accessible_checked(), Some(false));
-    adv.mock_single_click(Button::Left);
-    assert_eq!(adv.accessible_checked(), Some(true));
-    assert!(ElementHandle::find_by_accessible_label(&settings, "内存与缓存").next().is_some());
+    find("内存与缓存").unwrap().mock_single_click(Button::Left);
+    find("清理缩略图缓存").unwrap().mock_single_click(Button::Left);
+    assert!(*cleared.borrow());
 
-    // Bottom-right save button triggers settings-apply
-    let save = ElementHandle::find_by_accessible_label(&settings, "保存设置").next().unwrap();
+    let save = find("保存设置").unwrap();
     assert!(save.absolute_position().x > 600.0);
     assert!(save.absolute_position().y > 450.0);
     save.mock_single_click(Button::Left);

@@ -300,6 +300,7 @@ static void install_main_menu(NSApplication *app) {
     NSMenuItem *appItem = [bar addItemWithTitle:@"GImage" action:nil keyEquivalent:@""];
     NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"GImage"];
     add_menu_action(appMenu, @"设置", 1, @",", NSEventModifierFlagCommand);
+    add_menu_action(appMenu, @"检查更新", 16, @"", 0);
     [appMenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *hideItem = [appMenu addItemWithTitle:@"隐藏 GImage" action:@selector(hide:) keyEquivalent:@"h"];
     hideItem.target = app;

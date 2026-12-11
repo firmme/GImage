@@ -792,6 +792,7 @@ impl UiState {
                     app.invoke_theme_toggled(!dark);
                 }
                 15 => self.ui.invoke_toggle_fullscreen(),
+                16 => app.invoke_check_updates(),
                 _ => {}
             }
         }
