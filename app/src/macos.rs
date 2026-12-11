@@ -38,6 +38,7 @@ unsafe extern "C" {
         view: *mut c_void,
         rect: *const f32,
         hidden: bool,
+        show_play: bool,
         duration: *mut f32,
         time: *mut f32,
         playing: *mut bool,
@@ -210,14 +211,14 @@ impl Player {
             || app.get_transfer_open()
             || app.get_confirm_open()
             || app.get_export_open()
-            || app.get_toolbar_menu_open()
-            || app.get_video_menu_open();
+            || app.get_toolbar_menu_open();
         let (mut duration, mut time, mut playing) = (0.0, 0.0, false);
         match unsafe {
             gi_video_update(
                 self.view,
                 rect.as_ptr(),
                 hidden,
+                app.get_video_play_overlay(),
                 &mut duration,
                 &mut time,
                 &mut playing,
