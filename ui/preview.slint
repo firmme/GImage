@@ -406,6 +406,15 @@ export component PreviewStatusBar inherits Rectangle {
     background: Theme.surface;
     accessible-role: content-info;
     accessible-label: "状态栏";
+    // Native video already reports the bounds of the center pane in window coordinates.
+    // Center the transport in that pane, not between the status bar's side buttons.
+    property <length> video-center: App.video-width > 0px
+        ? App.video-x - self.absolute-position.x + App.video-width / 2
+        : self.width / 2;
+    property <length> transport-left-limit: App.fullscreen ? 14px : 48px;
+    property <length> transport-right-limit: self.width - (App.fullscreen ? 48px : 106px);
+    property <length> transport-half-width: max(0px,
+        min(self.video-center - self.transport-left-limit, self.transport-right-limit - self.video-center));
 
     Rectangle {
         x: 0px;
@@ -431,7 +440,7 @@ export component PreviewStatusBar inherits Rectangle {
             active: App.browser-left-open;
             clicked => { App.browser-left-open = !App.browser-left-open; }
         }
-        if App.preview-video: VideoControls {}
+        if App.preview-video: Rectangle { horizontal-stretch: 1; }
         if !App.preview-video: IconButton {
             icon: "info";
             tip: App.exif-open ? "关闭 EXIF 信息" : "EXIF 信息";
@@ -440,7 +449,7 @@ export component PreviewStatusBar inherits Rectangle {
             side: 24px;
             clicked => { App.exif-open = !App.exif-open; }
         }
-        PreviewStatus {}
+        if !App.preview-video: PreviewStatus {}
         if !App.preview-video && App.preview-id >= 0: IconButton {
             icon: "star"; tip: "收藏"; side: 24px; active: App.sel-favorite;
             clicked => { App.star-clicked(App.preview-id); }
@@ -482,6 +491,20 @@ export component PreviewStatusBar inherits Rectangle {
             clicked => { App.browser-right-open = !App.browser-right-open; }
         }
         if !App.fullscreen: TaskStatus {}
+    }
+
+    if App.preview-video: Rectangle {
+        width: min(560px, min(root.transport-half-width * 2,
+            max(0px, (App.video-width > 0px ? App.video-width : root.width) - 24px)));
+        height: parent.height - 6px;
+        x: root.video-center - self.width / 2;
+        y: 3px;
+        accessible-role: groupbox;
+        accessible-label: "视频播放控制";
+        VideoControls {
+            width: parent.width;
+            height: parent.height;
+        }
     }
 }
 
