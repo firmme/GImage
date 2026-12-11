@@ -136,6 +136,9 @@ export struct DirectorySlice {
 export global App {
     in property <bool> macos: false;
     in property <bool> windows: true;
+    out property <image> native-window-icon: windows
+        ? @image-url("assets/gimage-windows.png")
+        : @image-url("assets/gimage.png");
     out property <bool> native-tools: windows || macos;
     in property <bool> updater-available: true;
     out property <string> shortcut-modifier: macos ? "⌘" : "Ctrl+";

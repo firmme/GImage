@@ -47,7 +47,7 @@ component Toast inherits Rectangle {
 
 export component MainWindow inherits Window {
     title: "GImage · 素材管理";
-    icon: @image-url("assets/gimage.png");
+    icon: App.native-window-icon;
     no-frame: true;
     resize-border-width: root.window-maximized || App.fullscreen ? 0px : 6px;
     preferred-width: 1360px;
