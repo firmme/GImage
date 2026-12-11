@@ -65,6 +65,7 @@ pub fn file_version(path: &Path) -> std::io::Result<FileVersion> {
 
 #[derive(Debug)]
 pub struct AssetDetails {
+    pub video_dimensions: Option<(u32, u32)>,
     pub description: Vec<crate::ImageDescription>,
     pub created: String,
     pub accessed: String,
@@ -97,6 +98,8 @@ pub fn asset_details(path: &Path, video: bool) -> AssetDetails {
         if x == y { x } else { format!("{x} × {y}") }
     }).unwrap_or_else(|| "—".into());
     AssetDetails {
+        video_dimensions: video_details.as_ref().and_then(|details| details.dimensions)
+            .filter(|&(width, height)| width > 0 && height > 0),
         description: if video { Vec::new() } else { crate::native::image_description(path) },
         created: date(metadata.as_ref().and_then(|meta| meta.created().ok())),
         accessed: date(metadata.as_ref().and_then(|meta| meta.accessed().ok())),

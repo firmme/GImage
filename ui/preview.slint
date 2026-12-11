@@ -103,7 +103,7 @@ component ZoomField inherits Rectangle {
 component PreviewStatus inherits StatusMetadata {
     sequence: App.preview-pos > 0 && App.preview-total > 0 ? "\{App.preview-pos} / \{App.preview-total}" : "";
     file-format: App.sel-format;
-    dimensions: App.preview-source-w > 0 && App.preview-source-h > 0
+    dimensions: !App.preview-video && App.preview-source-w > 0 && App.preview-source-h > 0
         ? "\{App.preview-source-w} × \{App.preview-source-h}" : App.sel-dims;
     file-size: App.sel-size;
 }

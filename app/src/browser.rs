@@ -107,6 +107,8 @@ pub(super) struct BrowserState {
     pub(super) visible_rows: Range<usize>,
     pub(super) selected: Option<i64>,
     details_request: Option<(u64, ImageMeta)>,
+    // Cached only for the matching details request; cleared on path/version changes.
+    details_video_dimensions: Option<(u32, u32)>,
     details_active: bool,
     pub(super) marked: HashSet<i64>,
     pub(super) marked_folders: HashSet<String>,
@@ -140,6 +142,7 @@ impl BrowserState {
             visible_rows: 0..0,
             selected: None,
             details_request: None,
+            details_video_dimensions: None,
             details_active: false,
             marked: HashSet::new(),
             marked_folders: HashSet::new(),
@@ -660,6 +663,13 @@ impl UiState {
         if meta.width.is_none() && !meta.missing && !meta.format.is_video() {
             actions::request_probe(&self.core, id, meta.path.clone());
         }
+        let same_details_request = self.browser.details_request.as_ref().is_some_and(|(_, previous)| {
+            previous.id == meta.id && previous.path == meta.path && previous.modified_ns == meta.modified_ns
+                && previous.size_bytes == meta.size_bytes && previous.missing == meta.missing
+        });
+        if !same_details_request {
+            self.browser.details_video_dimensions = None;
+        }
         let Some(app) = self.app() else { return };
         app.set_selected_child_folder("".into());
         app.set_selected_id(id as i32);
@@ -670,7 +680,9 @@ impl UiState {
         app.set_sel_path(display_path(&meta.path).into());
         app.set_sel_format(meta.format.label().into());
         app.set_sel_dims(
-            meta.dimension_text()
+            self.browser.details_video_dimensions.filter(|_| meta.format.is_video())
+                .map(|(width, height)| format!("{width} × {height}"))
+                .or_else(|| meta.dimension_text())
                 .unwrap_or_else(|| "尺寸未知".to_string())
                 .into(),
         );
@@ -680,10 +692,7 @@ impl UiState {
         app.set_sel_missing(meta.missing);
         app.set_sel_status(actions::missing_text(&meta).into());
         app.set_sel_thumb(thumb.unwrap_or_default());
-        if !self.browser.details_request.as_ref().is_some_and(|(_, previous)| {
-            previous.id == meta.id && previous.path == meta.path && previous.modified_ns == meta.modified_ns
-                && previous.size_bytes == meta.size_bytes && previous.missing == meta.missing
-        }) {
+        if !same_details_request {
             app.set_sel_description(slint::ModelRc::default());
             app.set_sel_created("—".into());
             app.set_sel_accessed("—".into());
@@ -707,6 +716,7 @@ impl UiState {
     pub(super) fn clear_selection(&mut self) {
         self.browser.selected = None;
         self.browser.details_request = None;
+        self.browser.details_video_dimensions = None;
         if let Some(app) = self.app() {
             app.set_selected_id(-1);
             app.set_sel_description(slint::ModelRc::default());
@@ -1244,7 +1254,15 @@ impl UiState {
         {
             if *latest != revision {
                 self.request_asset_details();
-            } else if let Some(app) = self.app() {
+            } else {
+                let video = meta.format.is_video();
+                if video {
+                    self.browser.details_video_dimensions = details.video_dimensions;
+                }
+                let Some(app) = self.app() else { return };
+                if video && let Some((width, height)) = details.video_dimensions {
+                    app.set_sel_dims(format!("{width} × {height}").into());
+                }
                 app.set_sel_description(slint::ModelRc::new(slint::VecModel::from(details.description)));
                 app.set_sel_created(details.created.into());
                 app.set_sel_accessed(details.accessed.into());
@@ -1639,5 +1657,86 @@ impl UiState {
             self.browser.columns = columns;
             self.browser.pending_columns = Some(Instant::now() + Duration::from_millis(120));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_dimensions_follow_the_selected_file_and_its_probe_revision() {
+        let directory = tempfile::tempdir().unwrap();
+        let (events, event_rx) = crossbeam_channel::unbounded();
+        let (thumbs, _thumb_rx) = crossbeam_channel::unbounded();
+        let (renders, _render_rx) = crossbeam_channel::unbounded();
+        let (probes, _probe_rx) = crossbeam_channel::unbounded();
+        let core = Arc::new(AppCore::new(
+            Arc::new(gimage_engine::RustImageEngine::new(gimage_core::EngineOptions::default())),
+            Arc::new(gimage_cache::ThumbnailCache::new(directory.path().join("thumbs"), 1024 * 1024).unwrap()),
+            gimage_catalog::Catalog::open_in_memory().unwrap(), Settings::default(),
+            events, event_rx, thumbs, renders, probes, directory.path().to_path_buf(),
+        ));
+        i_slint_backend_testing::init_no_event_loop();
+        let window = MainWindow::new().unwrap();
+        let mut state = UiState::new(core, &window);
+        let app = window.global::<App>();
+        for id in [10, 11] {
+            let file_name = format!("{id}.mp4");
+            state.browser.entries.push(Entry {
+                meta: ImageMeta {
+                    id,
+                    path: directory.path().join(&file_name),
+                    dir: directory.path().to_path_buf(),
+                    file_name,
+                    width: None,
+                    height: None,
+                    modified_ns: 1,
+                    size_bytes: 1,
+                    format: ImageFormat::Other("mp4".into()),
+                    orientation: 1,
+                    favorite: false,
+                    missing: false,
+                },
+                thumb: None, state: 0, error: None, row: 0, col: 0,
+            });
+        }
+        let probe = |video_dimensions| AssetDetails {
+            video_dimensions,
+            description: Vec::new(),
+            created: "—".into(), accessed: "—".into(), encoding: "—".into(),
+            dpi: "—".into(), depth: "—".into(), exif: "—".into(),
+        };
+        state.browser.details_active = true;
+        state.select(10);
+        let first_revision = state.browser.details_request.as_ref().unwrap().0;
+        assert_eq!(app.get_sel_dims().as_str(), "尺寸未知");
+        state.finish_asset_details(first_revision, probe(Some((640, 320))));
+        assert_eq!(app.get_sel_dims().as_str(), "640 × 320");
+
+        state.open_preview(10);
+        assert_eq!(state.browser.details_request.as_ref().unwrap().0, first_revision);
+        assert_eq!(app.get_sel_dims().as_str(), "640 × 320");
+        state.set_page(0);
+        state.select(10);
+        assert_eq!(app.get_sel_dims().as_str(), "640 × 320");
+
+        state.browser.details_active = true;
+        state.open_preview(11);
+        let second_revision = state.browser.details_request.as_ref().unwrap().0;
+        assert_ne!(first_revision, second_revision);
+        assert_eq!(app.get_sel_dims().as_str(), "尺寸未知");
+        state.finish_asset_details(first_revision, probe(Some((640, 320))));
+        assert_eq!(app.get_sel_dims().as_str(), "尺寸未知");
+        state.finish_asset_details(second_revision, probe(Some((720, 480))));
+        assert_eq!(app.get_sel_dims().as_str(), "720 × 480");
+
+        state.browser.details_active = true;
+        state.browser.entries[1].meta.modified_ns += 1;
+        state.select(11);
+        assert_eq!(app.get_sel_dims().as_str(), "尺寸未知");
+        let changed_revision = state.browser.details_request.as_ref().unwrap().0;
+        state.finish_asset_details(changed_revision, probe(None));
+        assert_eq!(app.get_sel_dims().as_str(), "尺寸未知");
     }
 }
