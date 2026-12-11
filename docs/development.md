@@ -26,6 +26,13 @@ cargo +stable-x86_64-pc-windows-gnu test --workspace
 
 `scripts/package.ps1` 从 `Cargo.toml` 读取版本，并生成 `dist/GImage-<版本>-win64.zip`。安装 Visual Studio 2022 C++ Build Tools 和 MSVC Rust 工具链后，可给运行、打包脚本传 `-Skia`。可用 `CARGO_TARGET_DIR` 改变构建位置。
 
+Windows 和 macOS 的应用内更新都使用发布页上的 ZIP。Windows 包保留脚本生成的 `GImage-<版本>-win64/gimage.exe` 路径：更新器验证 ZIP 的 SHA-256，只提取该可执行文件，并在替换前再次校验。手动安装和 Scoop 使用同一个 Windows ZIP。
+
+**Windows 迁移：** 只支持 EXE 的旧版本不能自动安装 ZIP-only 发布。第一次发布包含新更新器的版本时，可额外保留一份同版本 EXE 作为一次性过渡，或者请旧版用户从发布页下载 ZIP 手动覆盖一次；之后的版本只需上传 Windows ZIP；跳过过渡版、仍在 EXE-only 版本上的用户需要手动更新一次。不要删除历史发布中的 EXE。
+
+在 Windows 上可运行 `powershell.exe -NoProfile -File scripts/test-update-zip.ps1` 验证更新包校验、提取和下载重试。
+
+
 ## 数据和缓存
 
 - Windows：设置、目录数据库和恢复记录放在 `%APPDATA%\GImage\`；缩略图与日志在 `%LOCALAPPDATA%\GImage\`。

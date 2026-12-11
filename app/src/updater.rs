@@ -94,7 +94,7 @@ pub(super) fn asset_suffix() -> &'static str {
     #[cfg(target_os = "macos")]
     let suffix = if cfg!(target_arch = "aarch64") { "macos-arm64.zip" } else { "macos-x86_64.zip" };
     #[cfg(not(target_os = "macos"))]
-    let suffix = "win64.exe";
+    let suffix = "win64.zip";
     suffix
 }
 
@@ -184,43 +184,38 @@ pub fn download(update: Update) -> Result<StagedUpdate, String> {
         .prefix(".gimage-update-")
         .tempdir_in(parent)
         .map_err(|error| format!("程序目录不可写：{error}"))?;
+    let entry = format!("GImage-{}-win64/gimage.exe", update.version);
     let output = powershell(concat!(
         include_str!("../../scripts/update-http.ps1"),
-        include_str!("../../scripts/update-sha256.ps1"), r#"
-        $ErrorActionPreference = 'Stop'
-        $timer = [Diagnostics.Stopwatch]::StartNew()
-        $size = [long]$env:GIMAGE_UPDATE_SIZE
-        $response = Open-UpdateResponse $env:GIMAGE_UPDATE_URL 20000
-        try {
-            $inputStream = $response.GetResponseStream()
-            $outputStream = [IO.File]::Open($env:GIMAGE_UPDATE_FILE, [IO.FileMode]::CreateNew)
-            try {
-                $buffer = [byte[]]::new(65536)
-                while (($count = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
-                    if ($timer.Elapsed.TotalSeconds -gt 90 -or $outputStream.Length + $count -gt $size) {
-                        throw 'Update download exceeded its time or size limit.'
-                    }
-                    $outputStream.Write($buffer, 0, $count)
-                }
-                if ($outputStream.Length -ne $size) { throw 'Unexpected update file size.' }
-            } finally { $outputStream.Dispose() }
-        } finally { $response.Dispose() }
-        if ((Get-UpdateSha256 $env:GIMAGE_UPDATE_FILE) -ine $env:GIMAGE_UPDATE_SHA256) {
-            throw 'Update SHA-256 verification failed'
-        }
-    "#))?.env("GIMAGE_UPDATE_URL", update.url)
-        .env("GIMAGE_UPDATE_FILE", directory.path().join("replacement.exe"))
-        .env("GIMAGE_UPDATE_SIZE", update.size.to_string())
-        .env("GIMAGE_UPDATE_SHA256", &update.sha256)
-        .output().map_err(|error| format!("无法启动更新下载：{error}"))?;
+        include_str!("../../scripts/update-sha256.ps1"),
+        include_str!("../../scripts/update-zip.ps1"),
+        include_str!("../../scripts/stage-update.ps1"),
+    ))?
+    .env("GIMAGE_UPDATE_URL", update.url)
+    .env("GIMAGE_UPDATE_DIRECTORY", directory.path())
+    .env("GIMAGE_UPDATE_ENTRY", entry)
+    .env("GIMAGE_UPDATE_SIZE", update.size.to_string())
+    .env("GIMAGE_UPDATE_SHA256", &update.sha256)
+    .output()
+    .map_err(|error| format!("无法启动更新下载：{error}"))?;
     if !output.status.success() {
-        tracing::warn!(error = %String::from_utf8_lossy(&output.stderr), "update download or validation failed");
-        return Err("更新下载或 SHA-256 校验失败，当前版本可继续使用".into());
+        tracing::warn!(error = %String::from_utf8_lossy(&output.stderr), "Windows update staging failed");
+        return Err(match output.status.code() {
+            Some(11) => "更新包下载失败或超时，请重试或从 GitHub 下载 Windows ZIP。",
+            Some(12) => "更新包 SHA-256 校验失败，未替换当前版本。",
+            Some(13) => "无法从更新包提取有效的 Windows 程序，未替换当前版本。",
+            _ => "无法准备 Windows 更新，未替换当前版本。",
+        }.into());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let sha256 = stdout.trim();
+    if sha256.len() != 64 || !sha256.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err("无法校验提取后的 Windows 程序，未替换当前版本。".into());
     }
     Ok(StagedUpdate {
         directory,
         executable,
-        sha256: update.sha256,
+        sha256: sha256.to_ascii_lowercase(),
     })
 }
 
@@ -253,23 +248,23 @@ mod tests {
         let installed = Version::parse("0.1.1").unwrap();
         let repo = "firmme/GImage";
         let asset =
-            format!("https://github.com/{repo}/releases/download/v0.1.2/GImage-0.1.2-win64.exe");
+            format!("https://github.com/{repo}/releases/download/v0.1.2/GImage-0.1.2-win64.zip");
         let mut release = serde_json::json!({
             "tag_name": "v0.1.2", "draft": false, "prerelease": false,
             "assets": [{
-                "name": "GImage-0.1.2-win64.exe", "browser_download_url": asset, "size": 48_000_000,
+                "name": "GImage-0.1.2-win64.zip", "browser_download_url": asset, "size": 48_000_000,
                 "digest": format!("sha256:{}", "a".repeat(64))
             }]
         });
         let parse = |json: &serde_json::Value| {
-            release_for_platform(&serde_json::to_vec(json).unwrap(), repo, &installed, "win64.exe")
+            release_for_platform(&serde_json::to_vec(json).unwrap(), repo, &installed, "win64.zip")
         };
         assert_eq!(
             parse(&release).unwrap().unwrap().version,
             Version::parse("0.1.2").unwrap()
         );
         release["assets"][0]["browser_download_url"] =
-            "https://example.org/GImage-0.1.2-win64.exe".into();
+            "https://example.org/GImage-0.1.2-win64.zip".into();
         assert!(parse(&release).is_err());
         release["assets"][0]["browser_download_url"] = asset.into();
         release["assets"][0]["digest"] = serde_json::Value::Null;
@@ -277,4 +272,29 @@ mod tests {
         release["tag_name"] = "v0.1.1".into();
         assert!(parse(&release).unwrap().is_none());
     }
+    #[cfg(windows)]
+    #[test]
+    fn windows_selects_zip_even_when_legacy_exe_is_also_present() {
+        let repo = "firmme/GImage";
+        let installed = Version::new(0, 3, 15);
+        let asset = |suffix| serde_json::json!({
+            "name": format!("GImage-0.3.16-{suffix}"),
+            "browser_download_url": format!("https://github.com/{repo}/releases/download/v0.3.16/GImage-0.3.16-{suffix}"),
+            "size": 1000,
+            "digest": format!("sha256:{}", "b".repeat(64)),
+        });
+        let exe = asset("win64.exe");
+        let zip = asset("win64.zip");
+        let mut release = serde_json::json!({
+            "tag_name": "v0.3.16", "draft": false, "prerelease": false,
+            "assets": [exe.clone(), zip],
+        });
+        let parse = |release: &serde_json::Value| {
+            release_from_json(&serde_json::to_vec(release).unwrap(), repo, &installed)
+        };
+        assert!(parse(&release).unwrap().unwrap().url.ends_with("-win64.zip"));
+        release["assets"] = serde_json::json!([exe]);
+        assert!(parse(&release).is_err());
+    }
+
 }
