@@ -1426,11 +1426,15 @@ fn video_transport_centers_in_the_resized_video_viewport() {
     app.set_preview_source_h(1080);
     let transport = || ElementHandle::find_by_accessible_label(&window, "视频播放控制").next().unwrap();
     let description = "12 / 243  ·  MP4  ·  1920 × 1080  ·  126.4 MB";
-    for (left, right, left_open, window_width) in [
-        (234.0, 276.0, true, 1360), (450.0, 210.0, true, 1360), (186.0, 510.0, false, 940),
+    for (left, right, left_open, right_open, window_width, centered) in [
+        (234.0, 276.0, true, true, 1360, true),
+        (450.0, 210.0, true, true, 1360, true),
+        (186.0, 510.0, false, true, 940, true),
+        (480.0, 205.0, true, false, 940, false),
     ] {
         window.window().set_size(PhysicalSize::new(window_width, 780));
         app.set_browser_left_open(left_open);
+        app.set_browser_right_open(right_open);
         app.set_browser_left_width(left);
         app.set_browser_right_width(right);
         i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(32));
@@ -1440,14 +1444,18 @@ fn video_transport_centers_in_the_resized_video_viewport() {
         let viewport_left = app.get_video_x();
         let viewport_width = app.get_video_width();
         assert!(viewport_width > 300.0);
-        assert!((start + width / 2.0 - viewport_left - viewport_width / 2.0).abs() < 1.0);
-        assert!(start >= viewport_left && start + width <= viewport_left + viewport_width);
+        if centered {
+            assert!((start + width / 2.0 - viewport_left - viewport_width / 2.0).abs() < 1.0);
+            assert!(start >= viewport_left && start + width <= viewport_left + viewport_width);
+        }
+        assert!(width >= 188.0);
         let info = ElementHandle::find_by_accessible_label(&window, description).next().unwrap();
         let info_x = info.absolute_position().x;
         let info_width = info.size().width;
         assert!(info_width > 160.0, "file info needs room at {window_width}px: {info_width}");
         assert!((info.absolute_position().y - bar.absolute_position().y).abs() <= 5.0);
-        assert!(info_x + info_width <= start || info_x >= start + width);
+        assert!(info_x >= start + width);
+        assert!((info_x + info_width - (window_width as f32 - 106.0)).abs() < 1.0);
     }
     let fill = ElementHandle::find_by_element_id(&window, "VideoControls::progress-fill").next().unwrap();
     app.set_video_time(30.0);
@@ -1456,6 +1464,11 @@ fn video_transport_centers_in_the_resized_video_viewport() {
     app.set_video_time(90.0);
     assert!((fill.absolute_position().x - x).abs() < 0.1);
     assert!((fill.size().width - quarter * 3.0).abs() < 0.1);
+    app.set_preview_video(false);
+    let image_info = ElementHandle::find_by_accessible_label(&window, description)
+        .find(|item| item.size().width > 0.0 && item.absolute_position().x > 470.0)
+        .expect("image preview metadata should be at the right edge too");
+    assert!(image_info.absolute_position().x + image_info.size().width > 750.0);
 }
 
 #[test]

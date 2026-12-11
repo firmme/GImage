@@ -117,6 +117,7 @@ component PreviewStatus inherits HorizontalLayout {
         font-size: 12px;
         color: Theme.text-muted;
         vertical-alignment: center;
+        horizontal-alignment: right;
         overflow: elide;
     }
 }
@@ -141,7 +142,7 @@ component VideoSurface inherits Rectangle {
 
 component VideoControls inherits HorizontalLayout {
     horizontal-stretch: 1;
-    spacing: 8px;
+    spacing: 4px;
     pure function clock(seconds: float) -> string {
         let whole = floor(max(0, seconds));
         let tail = mod(whole, 60);
@@ -159,11 +160,11 @@ component VideoControls inherits HorizontalLayout {
         horizontal-stretch: 1;
         property <bool> seekable: App.video-duration > 0 && App.video-error == "";
         property <float> fraction: !self.seekable ? 0 : clamp(App.video-time / App.video-duration, 0, 1);
-        property <float> pointer-fraction: clamp((seek.mouse-x - 5px) / max(1px, self.width - 10px), 0, 1);
+        property <float> pointer-fraction: clamp((seek.mouse-x - 3px) / max(1px, self.width - 6px), 0, 1);
         property <float> shown-fraction: seek.pressed ? self.pointer-fraction : self.fraction;
         rail := Rectangle {
-            x: 5px;
-            width: max(0px, parent.width - 10px);
+            x: 3px;
+            width: max(0px, parent.width - 6px);
             height: seek.has-hover ? 6px : 4px;
             y: (parent.height - self.height) / 2;
             background: Theme.border-strong;
@@ -193,14 +194,25 @@ component VideoControls inherits HorizontalLayout {
             }
         }
     }
-    Text {
-        color: Theme.text-muted;
-        font-size: 12px;
-        vertical-alignment: center;
-        width: 96px;
-        overflow: elide;
-        horizontal-alignment: right;
-        text: root.clock(App.video-time) + " / " + root.clock(App.video-duration);
+    Rectangle {
+        // Size against the total time so the seek rail never shifts as playback moves.
+        width: time-measure.preferred-width;
+        time-measure := Text {
+            visible: false;
+            text: root.clock(App.video-duration) + " / " + root.clock(App.video-duration);
+            font-family: "monospace";
+            font-size: 12px;
+        }
+        Text {
+            width: parent.width;
+            height: parent.height;
+            color: Theme.text-muted;
+            font-family: "monospace";
+            font-size: 12px;
+            vertical-alignment: center;
+            horizontal-alignment: left;
+            text: root.clock(App.video-time) + " / " + root.clock(App.video-duration);
+        }
     }
 }
 
@@ -409,27 +421,26 @@ export component PreviewStatusBar inherits Rectangle {
     background: Theme.surface;
     accessible-role: content-info;
     accessible-label: "状态栏";
-    // Native video already reports the bounds of the center pane in window coordinates.
-    // Center the transport in that pane, not between the status bar's side buttons.
-    property <length> video-center: App.video-width > 0px
-        ? App.video-x - self.absolute-position.x + App.video-width / 2
-        : self.width / 2;
-    property <length> transport-left-limit: App.fullscreen ? 14px : 48px;
-    property <length> transport-right-limit: self.width - (App.fullscreen ? 48px : 106px);
-    property <length> transport-base-half: max(0px, min(280px,
-        min((App.video-width > 0px ? App.video-width : self.width) / 2 - 12px,
-            min(self.video-center - self.transport-left-limit, self.transport-right-limit - self.video-center))));
-    property <length> info-left: App.fullscreen ? 12px : 44px;
-    property <length> info-width: min(video-info.text-width, max(0px, self.width - 180px));
-    property <length> half-with-info-left: min(self.transport-base-half,
-        max(0px, self.video-center - self.info-left - self.info-width - 8px));
-    property <length> half-with-info-right: min(self.transport-base-half,
-        max(0px, self.transport-right-limit - self.video-center - self.info-width - 8px));
-    // Reserve room for the metadata on the roomier side without moving the center.
-    property <bool> info-on-left: self.half-with-info-left >= self.half-with-info-right - 16px;
-    property <length> transport-half-width: App.preview-id < 0 ? self.transport-base-half
-        : min(self.transport-base-half, max(80px,
-            self.info-on-left ? self.half-with-info-left : self.half-with-info-right));
+    // Pin the metadata next to the right-side actions, as in the browser.
+    property <length> info-end: self.width - (App.fullscreen ? 48px : 106px);
+    property <length> info-width: App.preview-id < 0 ? 0px
+        : min(video-info.text-width, max(0px, self.info-end - 210px));
+    property <length> video-left: App.video-width > 0px
+        ? App.video-x - self.absolute-position.x : 0px;
+    property <length> video-span: App.video-width > 0px ? App.video-width : self.width;
+    property <length> video-center: self.video-left + self.video-span / 2;
+    property <length> transport-right: min(self.info-end - self.info-width - 10px,
+        self.video-left + self.video-span - 12px);
+    // In an unusually asymmetric, narrow window the bottom controls can use
+    // adjacent status-bar space. The central play overlay remains on the video.
+    property <length> transport-left: max(App.fullscreen ? 14px : 48px,
+        min(self.video-left + 12px, self.transport-right - 190px));
+    property <length> minimum-half: min(95px, max(0px, (self.transport-right - self.transport-left) / 2));
+    property <length> transport-center: clamp(self.video-center,
+        self.transport-left + self.minimum-half, max(self.transport-left + self.minimum-half,
+            self.transport-right - self.minimum-half));
+    property <length> transport-half-width: max(0px, min(240px,
+        min(self.transport-center - self.transport-left, self.transport-right - self.transport-center)));
 
     Rectangle {
         x: 0px;
@@ -455,7 +466,6 @@ export component PreviewStatusBar inherits Rectangle {
             active: App.browser-left-open;
             clicked => { App.browser-left-open = !App.browser-left-open; }
         }
-        if App.preview-video: Rectangle { horizontal-stretch: 1; }
         if !App.preview-video: IconButton {
             icon: "info";
             tip: App.exif-open ? "关闭 EXIF 信息" : "EXIF 信息";
@@ -464,7 +474,7 @@ export component PreviewStatusBar inherits Rectangle {
             side: 24px;
             clicked => { App.exif-open = !App.exif-open; }
         }
-        if !App.preview-video: PreviewStatus {}
+        Rectangle { horizontal-stretch: 1; }
         if !App.preview-video && App.preview-id >= 0: IconButton {
             icon: "star"; tip: "收藏"; side: 24px; active: App.sel-favorite;
             clicked => { App.star-clicked(App.preview-id); }
@@ -490,6 +500,7 @@ export component PreviewStatusBar inherits Rectangle {
             icon: "minus"; tip: "缩小"; side: 24px;
             clicked => { App.preview-set-percent(App.preview-zoom * App.dpi-scale * 83.33); }
         }
+        if !App.preview-video && App.preview-id >= 0: PreviewStatus { horizontal-stretch: 0; }
         IconButton {
             icon: App.fullscreen ? "fullscreen-exit" : "fullscreen";
             tip: App.fullscreen ? "退出全屏 · Esc" : "全屏 · F11";
@@ -510,18 +521,16 @@ export component PreviewStatusBar inherits Rectangle {
 
     video-info := PreviewStatus {
         visible: App.preview-video && App.preview-id >= 0;
-        x: root.info-on-left ? root.info-left : root.video-center + root.transport-half-width + 8px;
+        x: root.info-end - root.info-width;
         y: 0px;
-        width: max(0px, min(root.info-width, root.info-on-left
-            ? root.video-center - root.transport-half-width - 8px - self.x
-            : root.transport-right-limit - self.x));
+        width: root.info-width;
         height: parent.height;
     }
 
     if App.preview-video: Rectangle {
         width: root.transport-half-width * 2;
         height: parent.height - 6px;
-        x: root.video-center - self.width / 2;
+        x: root.transport-center - self.width / 2;
         y: 3px;
         accessible-role: groupbox;
         accessible-label: "视频播放控制";
