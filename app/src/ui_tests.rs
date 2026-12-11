@@ -1421,6 +1421,7 @@ fn video_transport_centers_in_the_resized_video_viewport() {
     app.set_preview_pos(12);
     app.set_preview_total(243);
     app.set_sel_format("MP4".into());
+    app.set_sel_dims("1920 × 1080".into());
     app.set_sel_size("126.4 MB".into());
     app.set_preview_source_w(1920);
     app.set_preview_source_h(1080);
