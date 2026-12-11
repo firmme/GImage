@@ -485,6 +485,7 @@ bool gi_drag(void *native, const char *const *paths, size_t count) {
 
 @interface GIVideoView : NSView
 @property AVPlayer *player;
+@property CAShapeLayer *playGlyph;
 @end
 @implementation GIVideoView
 - (NSView *)hitTest:(NSPoint)point { return nil; }
@@ -501,6 +502,22 @@ void *gi_video_open(void *native, const char *path) {
     view.player = [AVPlayer playerWithURL:url(path)];
     view.wantsLayer = YES;
     view.hidden = YES;
+    // It must be drawn in the native video layer tree, above AVPlayerLayer's picture.
+    CAShapeLayer *button = [CAShapeLayer layer];
+    button.bounds = CGRectMake(0, 0, 56, 56);
+    button.cornerRadius = 28;
+    button.backgroundColor = [NSColor colorWithWhite:0.07 alpha:0.78].CGColor;
+    button.fillColor = NSColor.whiteColor.CGColor;
+    CGMutablePathRef triangle = CGPathCreateMutable();
+    CGPathMoveToPoint(triangle, NULL, 23, 17);
+    CGPathAddLineToPoint(triangle, NULL, 39, 28);
+    CGPathAddLineToPoint(triangle, NULL, 23, 39);
+    CGPathCloseSubpath(triangle);
+    button.path = triangle;
+    CGPathRelease(triangle);
+    button.hidden = YES;
+    view.playGlyph = button;
+    [view.layer addSublayer:button];
     [parent addSubview:view];
     [view.player play];
     return (__bridge_retained void *)view;
@@ -512,7 +529,7 @@ void gi_video_close(void *handle) {
     [view removeFromSuperview];
 }
 
-int gi_video_update(void *handle, const float *rect, bool hidden, float *duration, float *time, bool *playing) {
+int gi_video_update(void *handle, const float *rect, bool hidden, bool show_play, float *duration, float *time, bool *playing) {
     GIVideoView *view = (__bridge GIVideoView *)handle;
     AVPlayerItem *item = view.player.currentItem;
     if (item.status == AVPlayerItemStatusFailed || view.player.status == AVPlayerStatusFailed) return -1;
@@ -526,6 +543,11 @@ int gi_video_update(void *handle, const float *rect, bool hidden, float *duratio
     *duration = isfinite(length) ? length : 0;
     *time = isfinite(position) ? position : 0;
     *playing = view.player.rate != 0;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    view.playGlyph.position = CGPointMake(CGRectGetMidX(view.bounds), CGRectGetMidY(view.bounds));
+    view.playGlyph.hidden = hidden || !show_play || *playing;
+    [CATransaction commit];
     return 1;
 }
 

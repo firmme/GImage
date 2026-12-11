@@ -996,7 +996,7 @@ impl UiState {
         self.core.preview_buffer.clear();
         if let Some(app) = self.app() {
             app.set_preview_video(false);
-            app.set_video_menu_open(false);
+            app.set_video_play_overlay(false);
             app.set_preview_image(slint::Image::default());
         }
     }

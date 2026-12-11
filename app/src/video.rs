@@ -15,8 +15,11 @@ mod win {
     };
     use std::time::{Duration, Instant};
     use windows::Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-        Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT},
+        Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Graphics::Gdi::{
+            BeginPaint, CreateEllipticRgn, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
+            GetStockObject, NULL_PEN, PAINTSTRUCT, Polygon, SelectObject, SetWindowRgn,
+        },
         Media::MediaFoundation::*,
         System::{
             Com::StructuredStorage::{PROPVARIANT, PropVariantClear, PropVariantToInt64},
@@ -279,6 +282,8 @@ mod win {
         rect: [i32; 4],
         next_poll: Instant,
         hidden: bool,
+        play_overlay: Option<HWND>,
+        play_overlay_rect: Option<[i32; 3]>,
     }
 
     unsafe extern "system" fn video_window(
@@ -295,6 +300,42 @@ mod win {
                 BeginPaint(hwnd, &mut paint);
                 let player = &*(reference as *const IMFPMediaPlayer);
                 let _ = player.UpdateVideo();
+                let _ = EndPaint(hwnd, &paint);
+            }
+            return LRESULT(0);
+        }
+        unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+    }
+
+    unsafe extern "system" fn play_overlay_window(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _: usize,
+        _: usize,
+    ) -> LRESULT {
+        if message == WM_PAINT {
+            let mut paint = PAINTSTRUCT::default();
+            unsafe {
+                let dc = BeginPaint(hwnd, &mut paint);
+                let mut rect = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rect);
+                let side = rect.right;
+                let dark = CreateSolidBrush(COLORREF(0x262626));
+                FillRect(dc, &rect, dark);
+                let _ = DeleteObject(dark.into());
+                let white = CreateSolidBrush(COLORREF(0xffffff));
+                let old_brush = SelectObject(dc, white.into());
+                let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+                let _ = Polygon(dc, &[
+                    POINT { x: side * 23 / 56, y: side * 17 / 56 },
+                    POINT { x: side * 39 / 56, y: side / 2 },
+                    POINT { x: side * 23 / 56, y: side * 39 / 56 },
+                ]);
+                SelectObject(dc, old_pen);
+                SelectObject(dc, old_brush);
+                let _ = DeleteObject(white.into());
                 let _ = EndPaint(hwnd, &paint);
             }
             return LRESULT(0);
@@ -394,7 +435,7 @@ mod win {
                         WINDOW_EX_STYLE(0),
                         w!("STATIC"),
                         PCWSTR::null(),
-                        WS_CHILD | WS_DISABLED,
+                        WS_CHILD | WS_DISABLED | WS_CLIPCHILDREN,
                         0,
                         0,
                         1,
@@ -438,6 +479,8 @@ mod win {
                             rect: [0; 4],
                             next_poll: Instant::now(),
                             hidden: true,
+                            play_overlay: None,
+                            play_overlay_rect: None,
                         };
                         let path = crate::transfer::wide_path(path);
                         unsafe {
@@ -481,8 +524,7 @@ mod win {
                 || app.get_transfer_open()
                 || app.get_confirm_open()
                 || app.get_export_open()
-                || app.get_toolbar_menu_open()
-                || app.get_video_menu_open();
+                || app.get_toolbar_menu_open();
             unsafe {
                 if hidden {
                     if !self.hidden {
@@ -515,7 +557,50 @@ mod win {
                     }
                 }
             }
+            self.update_play_overlay(!hidden && app.get_video_play_overlay() && !app.get_video_playing(), scale);
             Ok(())
+        }
+
+        fn update_play_overlay(&mut self, show: bool, scale: f32) {
+            unsafe {
+                if !show {
+                    if let Some(overlay) = self.play_overlay.filter(|_| self.play_overlay_rect.is_some()) {
+                        let _ = ShowWindow(overlay, SW_HIDE);
+                    }
+                    self.play_overlay_rect = None;
+                    return;
+                }
+                let side = (56.0 * scale).round() as i32;
+                let layout = [(self.rect[2] - side) / 2, (self.rect[3] - side) / 2, side];
+                if self.play_overlay_rect == Some(layout) {
+                    return;
+                }
+                // Slint owns the hit target; the disabled child is only the visual above MFPlay.
+                let overlay = if let Some(overlay) = self.play_overlay {
+                    overlay
+                } else {
+                    let Ok(overlay) = CreateWindowExW(
+                        WS_EX_TRANSPARENT,
+                        w!("STATIC"),
+                        PCWSTR::null(),
+                        WS_CHILD | WS_DISABLED,
+                        0, 0, 0, 0,
+                        Some(self.window), None, None, None,
+                    ) else { return; };
+                    if !SetWindowSubclass(overlay, Some(play_overlay_window), 1, 0).as_bool() {
+                        let _ = DestroyWindow(overlay);
+                        return;
+                    }
+                    self.play_overlay = Some(overlay);
+                    overlay
+                };
+                let region = CreateEllipticRgn(0, 0, side, side);
+                if SetWindowRgn(overlay, Some(region), true) == 0 {
+                    let _ = DeleteObject(region.into());
+                }
+                let _ = SetWindowPos(overlay, Some(HWND_TOP), layout[0], layout[1], side, side, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                self.play_overlay_rect = Some(layout);
+            }
         }
 
         pub fn command(&self, command: &str, value: f32) -> Result<(), String> {
