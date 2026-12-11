@@ -112,6 +112,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     core.restore_interrupted_tasks();
 
     let ui = MainWindow::new()?;
+    {
+        let app = ui.global::<App>();
+        app.set_browser_left_width(f32::from(settings.browser_sidebar_widths[0]));
+        app.set_browser_right_width(f32::from(settings.browser_sidebar_widths[1]));
+    }
     #[cfg(target_os = "macos")]
     macos::register_file_open();
     {
@@ -257,8 +262,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     ui.run()?;
 
-    // Persist window-independent settings on exit.
-    let settings = state.borrow().core.settings_snapshot();
+    // Keep the preferred widths, not the space-constrained widths of a small window.
+    let mut settings = state.borrow().core.settings_snapshot();
+    let app = ui.global::<App>();
+    settings.browser_sidebar_widths = [
+        app.get_browser_left_width().round() as u16,
+        app.get_browser_right_width().round() as u16,
+    ];
     if let Err(error) = settings.save(&settings_path) {
         tracing::warn!(%error, "failed to save settings on exit");
     }

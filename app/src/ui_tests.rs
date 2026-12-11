@@ -1537,6 +1537,48 @@ fn inline_directory_rename_selects_the_name_and_only_commits_once_on_blur() {
 }
 
 #[test]
+fn browser_and_preview_sidebars_resize_without_covering_the_center() {
+    let window = window();
+    let app = window.global::<App>();
+    let find = |label| ElementHandle::find_by_accessible_label(&window, label).next();
+    let drag = |label, dx| {
+        let grip = find(label).unwrap();
+        let at = grip.absolute_position();
+        let from = LogicalPosition::new(at.x + 3.0, at.y + 150.0);
+        pointer(&window, Button::Left, from, LogicalPosition::new(from.x + dx, from.y));
+    };
+    let left = app.get_media_grid_left();
+    let right = app.get_media_grid_right();
+    drag("调整左侧边栏宽度", 60.0);
+    assert!((app.get_media_grid_left() - left - 60.0).abs() <= 2.0);
+    assert_eq!(app.get_media_grid_right(), right);
+    app.set_page(1);
+    drag("调整右侧信息栏宽度", -55.0);
+    assert!((right - app.get_media_grid_right() - 55.0).abs() <= 2.0);
+    let before = app.get_media_grid_right();
+    window.window().dispatch_event(WindowEvent::KeyPressed { text: Key::RightArrow.into() });
+    window.window().dispatch_event(WindowEvent::KeyReleased { text: Key::RightArrow.into() });
+    assert!(app.get_media_grid_right() > before);
+
+    let wanted = app.get_browser_right_width();
+    app.set_browser_right_open(false);
+    assert!(find("调整右侧信息栏宽度").is_none());
+    app.set_browser_right_open(true);
+    assert_eq!(app.get_browser_right_width(), wanted);
+    window.window().set_size(PhysicalSize::new(940, 700));
+    drag("调整左侧边栏宽度", 600.0);
+    drag("调整右侧信息栏宽度", -600.0);
+    let constrained = find("素材预览区").unwrap().size().width;
+    assert!(constrained >= 359.0);
+
+    app.set_fullscreen(true);
+    assert!(find("调整左侧边栏宽度").is_none());
+    assert!(find("调整右侧信息栏宽度").is_none());
+    let fullscreen = find("素材预览区").unwrap().size().width;
+    assert!(fullscreen > constrained, "fullscreen should release sidebar space: {fullscreen} vs {constrained}");
+}
+
+#[test]
 fn sidebar_section_divider_resizes_and_heading_collapses() {
     let window = window();
     let app = window.global::<App>();

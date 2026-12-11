@@ -726,9 +726,69 @@ component FolderPane inherits Rectangle {
     }
 }
 
+component SidebarWidthGrip inherits Rectangle {
+    in property <string> label;
+    in property <length> pane-width;
+    in property <bool> on-left: true;
+    callback resized(length);
+
+    width: 7px;
+    background: Theme.surface;
+    accessible-role: slider;
+    accessible-label: root.label;
+    accessible-value: "\{round(root.pane-width / 1px)} px";
+    forward-focus: keys;
+    Tooltip { text: @markdown("\{root.label}"); }
+
+    Rectangle {
+        width: hit.has-hover || hit.pressed || keys.has-focus ? 2px : 1px;
+        x: (parent.width - self.width) / 2;
+        background: hit.has-hover || hit.pressed || keys.has-focus ? Theme.accent : Theme.border;
+    }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.LeftArrow || event.text == Key.RightArrow) {
+                let delta = event.text == Key.RightArrow ? 16px : -16px;
+                root.resized(root.pane-width + (root.on-left ? delta : -delta));
+                return accept;
+            }
+            return reject;
+        }
+    }
+    hit := TouchArea {
+        property <length> starting-x;
+        property <length> starting-width;
+        mouse-cursor: ew-resize;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                keys.focus();
+                self.starting-x = self.absolute-position.x + self.mouse-x;
+                self.starting-width = root.pane-width;
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                let delta = self.absolute-position.x + self.mouse-x - self.starting-x;
+                root.resized(self.starting-width + (root.on-left ? delta : -delta));
+            }
+        }
+    }
+}
+
 export component BrowserPage inherits Rectangle {
     background: Theme.bg;
     callback fullscreen-requested();
+    property <length> left-minimum: 180px;
+    property <length> right-minimum: 205px;
+    property <length> sidebar-budget: root.width - 360px;
+    property <length> left-target: App.browser-left-open && !App.fullscreen
+        ? clamp(App.browser-left-width, root.left-minimum, 480px) : 0px;
+    property <length> right-target: App.browser-right-open && !App.fullscreen
+        ? clamp(App.browser-right-width, root.right-minimum, 520px) : 0px;
+    property <length> left-width: root.left-target == 0px ? 0px
+        : min(root.left-target, max(root.left-minimum, root.sidebar-budget - root.right-target));
+    property <length> right-width: root.right-target == 0px ? 0px
+        : min(root.right-target, max(root.right-minimum, root.sidebar-budget - root.left-width));
     property <length> grid-left: grid-host.absolute-position.x;
     property <length> grid-right: grid-left + grid-host.width;
     property <length> grid-top: grid-host.absolute-position.y;
@@ -751,11 +811,21 @@ export component BrowserPage inherits Rectangle {
         HorizontalLayout {
             spacing: 0;
 
-            if App.browser-left-open && !App.fullscreen: LibrarySidebar { width: 234px; }
+            if root.left-width > 0px: LibrarySidebar { width: root.left-width - 7px; }
+            if root.left-width > 0px: SidebarWidthGrip {
+                label: "调整左侧边栏宽度";
+                pane-width: root.left-width;
+                resized(value) => {
+                    App.browser-left-width = clamp(value, root.left-minimum,
+                        max(root.left-minimum, min(480px, root.sidebar-budget - root.right-width)));
+                }
+            }
 
             grid-host := Rectangle {
                 horizontal-stretch: 1;
                 background: Theme.bg;
+                accessible-role: main;
+                accessible-label: App.page == 1 ? "素材预览区" : "素材浏览区";
 
                 blank-menu := BrowserBlankMenu {
                     width: parent.width;
@@ -973,7 +1043,16 @@ export component BrowserPage inherits Rectangle {
                 }
             }
 
-            if App.browser-right-open && !App.fullscreen: Inspector { width: 276px; }
+            if root.right-width > 0px: SidebarWidthGrip {
+                label: "调整右侧信息栏宽度";
+                on-left: false;
+                pane-width: root.right-width;
+                resized(value) => {
+                    App.browser-right-width = clamp(value, root.right-minimum,
+                        max(root.right-minimum, min(520px, root.sidebar-budget - root.left-width)));
+                }
+            }
+            if root.right-width > 0px: Inspector { width: root.right-width - 7px; }
         }
     }
 }
