@@ -1721,6 +1721,124 @@ fn refresh_keeps_the_visible_grid_and_replaces_external_renames() {
 }
 
 #[test]
+fn renaming_keeps_the_extension_and_visible_asset_identity() {
+    use std::time::{Duration, Instant};
+
+    let temp = match std::env::var_os("GIMAGE_SMB_TEST_ROOT") {
+        Some(root) => tempfile::tempdir_in(root).unwrap(),
+        None => tempfile::tempdir().unwrap(),
+    };
+    let root = temp.path().canonicalize().unwrap();
+    let folder = root.join("gallery");
+    std::fs::create_dir(&folder).unwrap();
+    let old = folder.join("旧素材.原稿.png");
+    std::fs::write(&old, b"fixture").unwrap();
+    let mut catalog = Catalog::open_in_memory().unwrap();
+    let folder_id = catalog.upsert_folder(&folder).unwrap();
+    let scan = scan_folder(&folder, &ScanOptions::default(), &CancellationToken::new(), |_| {}).unwrap();
+    catalog.sync_scan(folder_id, &scan).unwrap();
+    catalog.touch_folder_scan(folder_id).unwrap();
+    let items = catalog.images_page(folder_id, &Default::default(), &Default::default(), 0, 10).unwrap().items;
+    let image = items[0].id;
+    let (events, event_rx) = crossbeam_channel::unbounded();
+    let (thumbs, _thumb_rx) = crossbeam_channel::unbounded();
+    let (renders, _render_rx) = crossbeam_channel::unbounded();
+    let (probes, _probe_rx) = crossbeam_channel::unbounded();
+    let cache = tempfile::tempdir().unwrap();
+    let core = Arc::new(AppCore::new(
+        Arc::new(RustImageEngine::new(EngineOptions::default())),
+        Arc::new(ThumbnailCache::new(cache.path().join("thumbs"), 1024 * 1024).unwrap()),
+        catalog, Settings::default(), events, event_rx, thumbs, renders, probes, cache.path().to_owned(),
+    ));
+    core.set_session(Some(crate::core::FolderSession {
+        id: folder_id, generation: 0, path: folder.clone(), sort: Default::default(),
+        filter: Default::default(), total: 1, temporary_catalog: None,
+    }));
+
+    let window = window();
+    let app = window.global::<App>();
+    let mut state = ui::UiState::new(Arc::clone(&core), &window);
+    let queue: ui::ActionQueue = Rc::new(RefCell::new(Default::default()));
+    ui::wire(&window, Rc::clone(&queue));
+    app.set_folder_path(crate::util::display_path(&folder).into());
+    core.emit(crate::events::AppEvent::PageReady { generation: 0, offset: 0, total: 1, items });
+    state.tick();
+    let pump = |state: &mut ui::UiState| {
+        loop {
+            let Some(action) = queue.borrow_mut().pop_front() else { break };
+            action(state);
+        }
+        state.tick();
+    };
+    let cell = || app.get_grid_rows().iter().find_map(|row| row.cells.row_data(0)).unwrap();
+    let wait = |state: &mut ui::UiState, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !done() {
+            assert!(Instant::now() < deadline, "rename did not finish");
+            pump(state);
+            assert_eq!(i64::from(cell().id), image);
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    };
+    let key = |text: slint::SharedString| {
+        window.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        window.window().dispatch_event(WindowEvent::KeyReleased { text });
+    };
+
+    app.invoke_file_action(image as i32, "rename".into());
+    pump(&mut state);
+    assert_eq!(app.get_file_name_selection_end() as usize, "旧素材.原稿".len());
+    let warning = app.invoke_file_name_error("素材.unknown".into(), true);
+    assert!(!warning.is_empty());
+    assert_eq!(app.invoke_file_name_error("目录.unknown".into(), false), "");
+    app.set_file_rename("素材.unknown".into());
+    assert!(ElementHandle::find_by_element_id(&window, "MainWindow::name-warning").next().is_some());
+    key(Key::Return.into());
+    assert_eq!(app.get_file_rename(), "素材.unknown");
+    app.set_file_rename("".into());
+    app.invoke_file_action(image as i32, "rename".into());
+    pump(&mut state);
+    key("新".into());
+    key(Key::Return.into());
+    wait(&mut state, &|| cell().name == "新.png" && !app.get_scanning());
+    assert_eq!(std::fs::read(folder.join("新.png")).unwrap(), b"fixture");
+    assert!(!old.exists());
+
+    app.invoke_directory_action(crate::util::display_path(&folder).into(), "rename".into());
+    pump(&mut state);
+    assert_eq!(app.get_file_rename(), "gallery");
+    app.invoke_file_rename_accepted("renamed".into());
+    app.set_file_rename("".into());
+    let new_folder = root.join("renamed");
+    let display = crate::util::display_path(&new_folder);
+    wait(&mut state, &|| app.get_folder_path() == display && !app.get_scanning());
+    assert_eq!(std::fs::read(new_folder.join("新.png")).unwrap(), b"fixture");
+    assert_eq!(core.catalog.lock().image_at_path(&new_folder.join("新.png")).unwrap().unwrap().id, image);
+}
+
+#[test]
+fn clipboard_path_notice_has_separate_preview_and_dismiss_actions() {
+    let window = window();
+    let app = window.global::<App>();
+    let label = "剪贴板中的素材「图.png」\n点击预览";
+    app.set_clipboard_path_message(label.into());
+    let previewed = Rc::new(std::cell::Cell::new(false));
+    let activation = Rc::clone(&previewed);
+    app.on_clipboard_path_preview(move || activation.set(true));
+    let dismissed = Rc::new(std::cell::Cell::new(false));
+    let dismissal = Rc::clone(&dismissed);
+    app.on_clipboard_path_dismissed(move || dismissal.set(true));
+    ElementHandle::find_by_accessible_label(&window, label)
+        .find(|element| element.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::Button))
+        .unwrap().mock_single_click(Button::Left);
+    assert!(previewed.get());
+    assert!(!dismissed.get());
+    ElementHandle::find_by_accessible_label(&window, "关闭提示")
+        .next().unwrap().mock_single_click(Button::Left);
+    assert!(dismissed.get());
+}
+
+#[test]
 fn browser_status_bar_spans_the_window_below_both_sidebars() {
     let window = window();
     let app = window.global::<App>();

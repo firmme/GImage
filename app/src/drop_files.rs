@@ -330,6 +330,9 @@ pub fn wire(window: &MainWindow, queue: ActionQueue) -> Rc<RefCell<DragInput>> {
     let drag = Rc::new(RefCell::new(DragInput::default()));
     let input = Rc::clone(&drag);
     window.window().on_winit_window_event(move |native, event| {
+        if let WindowEvent::Focused(active) = *event {
+            push(&queue, move |state| state.clipboard_window_focus(active));
+        }
         if let Some(window) = window_ref.upgrade()
             && input.borrow_mut().handle(&window, f64::from(native.scale_factor()), event, &queue)
         {

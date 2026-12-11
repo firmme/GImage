@@ -99,6 +99,7 @@ pub struct Settings {
     /// Disables non-essential animations for slow machines.
     pub low_power: bool,
     pub check_updates_on_startup: bool,
+    pub clipboard_path_previews: bool,
     /// Refuse to decode images above this pixel count (decompression bombs).
     pub max_decode_pixels: u64,
     pub sort: SortSpec,
@@ -131,6 +132,7 @@ impl Default for Settings {
             include_hidden: false,
             low_power: false,
             check_updates_on_startup: true,
+            clipboard_path_previews: true,
             max_decode_pixels: default_max_decode(),
             sort: SortSpec { key: SortKey::Name, direction: SortDirection::Ascending },
             last_folder: None,
@@ -247,6 +249,7 @@ mod tests {
             theme: Theme::Light,
             thumbnail_px: 160,
             check_updates_on_startup: true,
+            clipboard_path_previews: false,
             library_root_sort: FolderSort::ModifiedDescending,
             watch_directories: vec![WatchDirectory { path: dir.clone(), recursive: false }],
             ..Default::default()

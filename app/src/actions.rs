@@ -31,6 +31,19 @@ pub(super) fn open_catalog(core: &AppCore) -> parking_lot::MutexGuard<'_, gimage
     core.catalog.lock()
 }
 
+pub fn remap_indexed_path(core: &AppCore, old: &std::path::Path, new: &std::path::Path) -> Result<(), gimage_catalog::CatalogError> {
+    let mut catalog = core.catalog.lock();
+    if old.parent() == new.parent()
+        && let Some(session) = core.current_session()
+        && (old.starts_with(&session.path) || session.path.starts_with(old))
+        && let Some(scan) = core.scan_cancel.lock().as_ref()
+    {
+        // A scan may have enumerated the old name while the rename was running.
+        scan.cancel();
+    }
+    catalog.remap_path(old, new)
+}
+
 /// Start a new scan generation. Cancels any in-flight scan and clears the UI
 /// state through the caller (the caller owns the UI thread).
 pub fn show_folder_descendants(has_folders: bool, has_direct_media: bool) -> bool {
@@ -334,6 +347,13 @@ fn spawn_scan(
                 let mut catalog = open_catalog(&core);
                 // A replaced scan must not overwrite a newer folder session.
                 if !core.is_current(generation) {
+                    return;
+                }
+                if cancel.is_cancelled() {
+                    core.emit(AppEvent::ScanFinished { generation, report: Ok(ScanReport {
+                        added: 0, updated: 0, removed: 0, canceled: true, truncated: false, errors: 0,
+                        max_image_depth: 0, total: 0, elapsed_ms: started.elapsed().as_millis() as u64,
+                    }) });
                     return;
                 }
                 match catalog.sync_scan(folder_id, &output) {
@@ -853,11 +873,11 @@ pub fn start_rename(core: &Arc<AppCore>, items: Vec<TaskItem>, options: RenameOp
                     let new_name = item.rename_target.as_ref().ok_or("缺少预览确认的文件名")?;
                     let destination = item.path.with_file_name(new_name);
                     let source = item.path.canonicalize().unwrap_or_else(|_| item.path.clone());
-                    crate::native::rename_without_replace(&item.path, &destination).map_err(|error| {
+                    crate::transfer::move_exact(&item.path, &destination).map_err(|error| {
                         format!("{} → {new_name}：{error}", item.path.display())
                     })?;
                     let destination = destination.canonicalize().unwrap_or(destination);
-                    let permanent = core_for_work.catalog.lock().remap_path(&source, &destination);
+                    let permanent = remap_indexed_path(&core_for_work, &source, &destination);
                     let temporary = if item.id >= crate::core::FIRST_TEMP_IMAGE_ID {
                         temp_catalog.as_ref().map(|catalog| catalog.lock().remap_path(&source, &destination)).transpose()
                     } else {

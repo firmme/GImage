@@ -389,6 +389,11 @@ component SettingsPage inherits Rectangle {
 
                             sec-library := SettingsSection {
                                 title: "资源库";
+                                SettingRow {
+                                    label: "从剪贴板识别远程路径";
+                                    hint: "窗口切回前台时读取剪贴板并提示可预览的路径";
+                                    AppToggle { checked <=> App.settings-clipboard-path-previews; }
+                                }
                                 for library in App.libraries: SettingRow {
                                     label: library.name;
                                     hint: library.path;

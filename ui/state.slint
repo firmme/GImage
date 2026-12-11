@@ -316,6 +316,9 @@ export global App {
     in-out property <bool> drop-is-folder: false;
     in-out property <string> file-rename: "";
     in-out property <string> file-name-title: "重命名素材";
+    in-out property <bool> file-name-is-asset: false;
+    in-out property <int> file-name-selection-end: 0;
+    pure callback file-name-error(string, bool) -> string;
     callback file-rename-accepted(string);
     in-out property <bool> can-go-back: false;
     in-out property <bool> can-go-forward: false;
@@ -475,6 +478,7 @@ export global App {
     in-out property <bool> settings-hidden: false;
     in-out property <bool> settings-low-power: false;
     in-out property <bool> settings-check-updates: true;
+    in-out property <bool> settings-clipboard-path-previews: true;
     in-out property <int> context-browse: 0;
     in-out property <int> context-convert: 0;
     in-out property <int> context-rename: 1;
@@ -539,6 +543,9 @@ export global App {
     // ---- toast ------------------------------------------------------------
     in-out property <string> toast-message: "";
     in-out property <bool> toast-error: false;
+    in-out property <string> clipboard-path-message: "";
+    callback clipboard-path-preview();
+    callback clipboard-path-dismissed();
 
     // ---- generic confirmation --------------------------------------------
     in-out property <bool> confirm-in-settings: false;

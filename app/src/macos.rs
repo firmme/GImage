@@ -25,6 +25,7 @@ unsafe extern "C" {
     fn gi_video_open(view: *mut c_void, path: *const c_char) -> *mut c_void;
     fn gi_mount_smb(
         address: *const c_char,
+        allow_mount: bool,
         receive: unsafe extern "C" fn(*mut c_void, *const c_char),
         context: *mut c_void,
     ) -> i32;
@@ -262,15 +263,25 @@ pub fn drop_point(window: &slint::Window) -> Option<(f32, f32)> {
     unsafe { gi_drop_point(view, &mut x, &mut y) }.then_some((x, y))
 }
 
-pub fn mount_smb(address: &str) -> Result<PathBuf, String> {
+fn smb_mount_path(address: &str, allow_mount: bool) -> (i32, PathBuf) {
     unsafe extern "C" fn receive(context: *mut c_void, path: *const c_char) {
         let path = unsafe { CStr::from_ptr(path) };
         let result = unsafe { &mut *context.cast::<PathBuf>() };
         *result = PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes()));
     }
-    let address = CString::new(address.trim()).map_err(|_| "SMB 地址无效。")?;
     let mut path = PathBuf::new();
-    let status = unsafe { gi_mount_smb(address.as_ptr(), receive, (&raw mut path).cast()) };
+    let Ok(address) = CString::new(address.trim()) else { return (-libc::EINVAL, path); };
+    let status = unsafe { gi_mount_smb(address.as_ptr(), allow_mount, receive, (&raw mut path).cast()) };
+    (status, path)
+}
+
+pub fn mounted_smb_item(address: &str) -> Option<PathBuf> {
+    let (status, path) = smb_mount_path(address, false);
+    (status == 0).then_some(path)
+}
+
+pub fn mount_smb(address: &str) -> Result<PathBuf, String> {
+    let (status, path) = smb_mount_path(address, true);
     match status {
         0 => path.canonicalize().ok().filter(|path| path.is_dir())
             .ok_or_else(|| "共享已连接，但无法访问指定目录。".into()),

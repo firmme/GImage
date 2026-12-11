@@ -211,6 +211,14 @@ fn valid_leaf_name(name: &str) -> Result<&str, String> {
     Ok(name)
 }
 
+fn valid_dialog_name(name: &str, asset: bool) -> Result<&str, String> {
+    let name = valid_leaf_name(name)?;
+    if asset && ImageFormat::from_media_path(Path::new(name)).is_none() {
+        return Err("GImage 不支持此后缀名，请保留或改用支持的素材后缀名。".into());
+    }
+    Ok(name)
+}
+
 pub(super) fn remap_under(item: &Path, old: &Path, new: &Path) -> Option<PathBuf> {
     let suffix = item.strip_prefix(old).ok()?;
     Some(if suffix.as_os_str().is_empty() { new.to_owned() } else { new.join(suffix) })
@@ -221,7 +229,7 @@ fn renamed_path(path: &Path, name: &str) -> Result<PathBuf, String> {
     let parent = path.parent().ok_or("无法重命名驱动器根目录。")?;
     let destination = parent.join(name);
     if destination != path {
-        crate::native::rename_without_replace(path, &destination)
+        crate::transfer::move_exact(path, &destination)
             .map_err(|error| format!("重命名失败：{error}"))?;
     }
     Ok(destination)
@@ -665,6 +673,26 @@ impl UiState {
 
     pub(super) fn remap_library_paths(&mut self, path: &Path, destination: &Path, preserve_inbox: bool) {
         let remap = |item: &Path| remap_under(item, path, destination);
+        if path.parent() == destination.parent() {
+            let app = self.ui.global::<App>();
+            let focus = app.get_tree_focus();
+            let mut changed = false;
+            for (path, row) in self.library.tree.iter_mut().zip(self.library.tree_rows.iter_mut()) {
+                if let Some(new) = remap(path) {
+                    let display = display_path(&new);
+                    if focus == row.path {
+                        app.set_tree_focus(display.as_str().into());
+                    }
+                    row.path = display.into();
+                    row.name = actions::folder_display_name(&new).into();
+                    *path = new;
+                    changed = true;
+                }
+            }
+            if changed {
+                app.set_library_tree(ModelRc::new(VecModel::from(self.library.tree_rows.clone())));
+            }
+        }
         let mut settings = self.core.settings_snapshot();
         for root in &mut settings.library_roots {
             if let Some(new) = remap(root) {
@@ -767,14 +795,7 @@ impl UiState {
                 if paths.is_empty() {
                     return;
                 }
-                let message = Self::clipboard_toast(&paths, cut);
-                match crate::transfer::put_clipboard(&paths, cut) {
-                    Ok(()) => {
-                        self.ui.global::<App>().set_clipboard_has_files(true);
-                        self.toast(message, false);
-                    }
-                    Err(error) => self.toast(error, true),
-                }
+                self.copy_files_to_clipboard(&paths, cut);
             }
             "paste" => {
                 match crate::transfer::get_clipboard() {
@@ -911,9 +932,17 @@ impl UiState {
     }
 
     fn name_dialog(&mut self, operation: NameOperation, title: &str, value: String) {
+        let asset = matches!(&operation, NameOperation::File(_));
+        let selection_end = if asset {
+            Path::new(&value).file_stem().and_then(|stem| stem.to_str()).map_or(value.len(), str::len)
+        } else {
+            value.len()
+        };
         self.library.name_operation = Some(operation);
         let app = self.ui.global::<App>();
         app.set_file_name_title(title.into());
+        app.set_file_name_is_asset(asset);
+        app.set_file_name_selection_end(selection_end as i32);
         app.set_file_rename(value.into());
     }
 
@@ -926,16 +955,15 @@ impl UiState {
         let Some(operation) = self.library.name_operation.take() else {
             return;
         };
+        let name = match valid_dialog_name(name, matches!(&operation, NameOperation::File(_))) {
+            Ok(name) => name,
+            Err(error) => { self.toast(error, true); return; }
+        };
         match operation {
             NameOperation::Directory(path) => self.rename_directory(path, name),
             NameOperation::Child(parent) => {
-                match valid_leaf_name(name) {
-                    Ok(name) => {
-                        self.library.expanded.insert(parent.clone());
-                        self.queue_file_operation(FileOperation::CreateDirectory(parent.join(name)));
-                    }
-                    Err(error) => self.toast(error, true),
-                }
+                self.library.expanded.insert(parent.clone());
+                self.queue_file_operation(FileOperation::CreateDirectory(parent.join(name)));
             }
             NameOperation::File(path) => {
                 self.queue_file_operation(FileOperation::Rename { path, name: name.into() });
@@ -1067,14 +1095,7 @@ impl UiState {
                 if paths.is_empty() {
                     return;
                 }
-                let message = Self::clipboard_toast(&paths, cut);
-                match crate::transfer::put_clipboard(&paths, cut) {
-                    Ok(()) => {
-                        self.ui.global::<App>().set_clipboard_has_files(true);
-                        self.toast(message, false);
-                    }
-                    Err(error) => self.toast(error, true),
-                }
+                self.copy_files_to_clipboard(&paths, cut);
             }
             "paste" => {
                 if !crate::transfer::has_clipboard_files() {
@@ -1250,7 +1271,7 @@ impl UiState {
                         for (old, new) in &result.moves {
                             changes.merge(FolderChanges::path(old.clone()));
                             changes.merge(FolderChanges::path(new.clone()));
-                            let permanent = core.catalog.lock().remap_path(old, new);
+                            let permanent = actions::remap_indexed_path(&core, old, new);
                             let temporary = job.temporary_catalog.as_ref()
                                 .map(|catalog| catalog.lock().remap_path(old, new)).transpose();
                             if let Err(error) = permanent.and(temporary) {
@@ -1566,6 +1587,7 @@ pub(super) fn wire(ui: &MainWindow, queue: ActionQueue) {
         s.library.drag = paths;
         s.library.drag_inbox = s.browsing_inbox();
     });
+    app.on_file_name_error(|name, asset| valid_dialog_name(name.as_str(), asset).err().unwrap_or_default().into());
     action!(on_file_rename_accepted, |name| |s: &mut UiState| s
         .accept_name(name.as_str()));
     action!(on_directory_action, |path, command| |s: &mut UiState| {

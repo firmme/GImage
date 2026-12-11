@@ -32,6 +32,8 @@ pub(crate) mod rename_page;
 use rename_page::RenameState;
 #[path = "library.rs"]
 mod library;
+#[path = "clipboard_preview.rs"]
+pub(crate) mod clipboard_preview;
 #[path = "inbox.rs"]
 pub(crate) mod inbox;
 #[path = "browser.rs"]
@@ -133,6 +135,7 @@ pub struct UiState {
     toast_until: Option<Instant>,
     pending_edit_render: Option<Instant>,
     clipboard: Option<arboard::Clipboard>,
+    clipboard_preview: clipboard_preview::ClipboardPreview,
     mark_draft: Draft,
 }
 
@@ -185,6 +188,7 @@ impl UiState {
             toast_until: None,
             pending_edit_render: None,
             clipboard: None,
+            clipboard_preview: clipboard_preview::ClipboardPreview::default(),
             mark_draft: Draft::default(),
         };
         state.install(ui);
@@ -249,6 +253,7 @@ impl UiState {
         app.set_settings_hidden(settings.include_hidden);
         app.set_settings_low_power(settings.low_power);
         app.set_settings_check_updates(settings.check_updates_on_startup);
+        app.set_settings_clipboard_path_previews(settings.clipboard_path_previews);
 
         let caps = &self.core.capabilities;
         let formats: Vec<ExportFormat> = ExportFormat::all()
@@ -991,6 +996,7 @@ impl UiState {
             | AppEvent::LibraryUpdated { .. } | AppEvent::Toast { .. } | AppEvent::UpdateChecked { .. }
             | AppEvent::UpdateDownloaded(_));
         match event {
+            AppEvent::ClipboardPaths(items) => self.clipboard_paths_ready(items),
             AppEvent::LibraryValidated { smb, result } => self.finish_library_validation(smb, result),
             AppEvent::LibraryTreeReady { serial, rows, paths, libraries } => {
                 self.finish_library_tree(serial, rows, paths, libraries);
@@ -1016,8 +1022,13 @@ impl UiState {
                     let preview = PathBuf::from(self.ui.global::<App>().get_sel_path().as_str());
                     preview.starts_with(PathBuf::from(display_path(old)))
                 });
-                for (old, new) in result.moves {
-                    self.remap_library_paths(&old, &new, preserve_inbox);
+                let renamed_current = result.error.is_none() && self.page <= 1
+                    && active.as_ref().is_some_and(|path| {
+                        !result.moves.is_empty() && result.moves.iter().all(|(old, new)| old.parent() == new.parent())
+                            && result.moves.iter().any(|(old, _)| old.starts_with(path) || path.starts_with(old))
+                    });
+                for (old, new) in &result.moves {
+                    self.remap_library_paths(old, new, preserve_inbox);
                 }
                 if !intake {
                     if let Some(error) = result.error {
@@ -1026,7 +1037,9 @@ impl UiState {
                         self.toast(format!("已{} {} 个项目", replay_label.unwrap_or("处理"), result.count), false);
                     }
                 }
-                if self.page <= 1 && let Some(path) = relocated {
+                if renamed_current {
+                    self.refresh_after_rename(&result.moves, changes, preview_moved);
+                } else if self.page <= 1 && let Some(path) = relocated {
                     let previewing = self.page == 1;
                     self.invalidate_library_tree(changes);
                     self.open_folder_visit(path, false, false);
@@ -2047,6 +2060,7 @@ impl UiState {
         settings.include_hidden = draft.get_settings_hidden();
         settings.low_power = draft.get_settings_low_power();
         settings.check_updates_on_startup = draft.get_settings_check_updates();
+        settings.clipboard_path_previews = draft.get_settings_clipboard_path_previews();
         settings.file_menu_positions = [
             draft.get_settings_context_browse(), draft.get_settings_context_convert(), draft.get_settings_context_rename(),
         ].map(|position| position.clamp(0, 2) as u8);
@@ -2079,6 +2093,7 @@ impl UiState {
         app.set_context_convert(convert);
         app.set_context_rename(rename);
         app.set_settings_external_drop(settings.external_drop_action.index());
+        app.set_settings_clipboard_path_previews(settings.clipboard_path_previews);
         app.set_scan_depth_limit(i32::from(settings.effective_scan_depth()));
         theme.set_dark(matches!(settings.theme, gimage_core::Theme::Dark));
         theme.set_low_power(settings.low_power);
@@ -2103,6 +2118,9 @@ impl UiState {
         );
         app.set_toast_error(false);
         self.toast_until = Some(Instant::now() + Duration::from_secs(4));
+        if !settings.clipboard_path_previews {
+            self.clear_clipboard_previews();
+        }
         if settings.thumbnail_px != previous.thumbnail_px {
             self.reset_thumbnails();
         }
@@ -2219,6 +2237,7 @@ impl UiState {
             app.set_settings_hidden(settings.include_hidden);
             app.set_settings_low_power(settings.low_power);
             app.set_settings_check_updates(settings.check_updates_on_startup);
+            app.set_settings_clipboard_path_previews(settings.clipboard_path_previews);
             app.set_settings_explorer_menu(settings.explorer_menu_enabled);
             let [browse, convert, rename] = settings.file_menu_positions.map(i32::from);
             app.set_settings_context_browse(browse);
@@ -2431,13 +2450,27 @@ impl UiState {
             copy(self.clipboard.as_mut().unwrap())
         })();
         match result {
-            Ok(()) => self.toast(message.to_owned(), false),
+            Ok(()) => {
+                self.record_clipboard_write();
+                self.toast(message.to_owned(), false);
+            }
             Err(error) => self.toast(format!("无法写入剪贴板：{error}"), true),
         }
     }
 
     fn copy_text(&mut self, text: String) {
         self.copy_to_clipboard("已复制", |clipboard| clipboard.set_text(text));
+    }
+
+    fn copy_files_to_clipboard(&mut self, paths: &[PathBuf], cut: bool) {
+        match crate::transfer::put_clipboard(paths, cut) {
+            Ok(()) => {
+                self.record_clipboard_write();
+                self.ui.global::<App>().set_clipboard_has_files(true);
+                self.toast(Self::clipboard_toast(paths, cut), false);
+            }
+            Err(error) => self.toast(error, true),
+        }
     }
 
     fn file_action(&mut self, id: i64, action: &str) {
@@ -2508,14 +2541,7 @@ impl UiState {
                 if paths.is_empty() {
                     return;
                 }
-                let message = Self::clipboard_toast(&paths, cut);
-                match crate::transfer::put_clipboard(&paths, cut) {
-                    Ok(()) => {
-                        self.ui.global::<App>().set_clipboard_has_files(true);
-                        self.toast(message, false);
-                    }
-                    Err(error) => self.toast(error, true),
-                }
+                self.copy_files_to_clipboard(&paths, cut);
             }
             "copy-image" => {
                 let core = Arc::clone(&self.core);
@@ -2730,6 +2756,8 @@ pub fn wire(ui: &MainWindow, queue: ActionQueue) {
     simple!(on_open_image, |s| s.open_image_dialog());
     simple!(on_save_edit, |s| s.confirm_save_edit());
     simple!(on_exit_requested, |s| s.request_exit());
+    simple!(on_clipboard_path_preview, |s| s.clipboard_path_action(true));
+    simple!(on_clipboard_path_dismissed, |s| s.clipboard_path_action(false));
     {
         let queue = Rc::clone(&queue);
         app.on_preview_detail_changed(move |detail| {

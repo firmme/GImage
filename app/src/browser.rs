@@ -421,6 +421,77 @@ impl UiState {
         self.reload_view();
     }
 
+    pub(super) fn refresh_after_rename(&mut self, moves: &[(PathBuf, PathBuf)], changes: FolderChanges, preview_moved: bool) {
+        let remap = |path: &std::path::Path| {
+            moves.iter().fold(path.to_owned(), |path, (old, new)| {
+                library::remap_under(&path, old, new).unwrap_or(path)
+            })
+        };
+        let remap_display = |path: &str| {
+            if path.is_empty() { return String::new(); }
+            for (old, new) in moves {
+                if let Some(path) = library::remap_under(path.as_ref(), display_path(old).as_ref(), display_path(new).as_ref()) {
+                    return display_path(&path);
+                }
+            }
+            path.to_owned()
+        };
+        for entry in &mut self.browser.entries {
+            let path = remap(&entry.meta.path);
+            if path == entry.meta.path { continue; }
+            if path.extension() != entry.meta.path.extension()
+                && let Some(format) = ImageFormat::from_media_path(&path)
+            {
+                entry.meta.format = format;
+            }
+            entry.meta.file_name = file_name_of(&path);
+            entry.meta.dir = path.parent().unwrap_or(&path).to_owned();
+            entry.meta.path = path;
+        }
+        for cover in &mut self.browser.folder_covers {
+            cover.source_path = remap(&cover.source_path);
+            cover.path = display_path(&cover.source_path);
+            for source in &mut cover.sources {
+                source.path = remap(&source.path);
+            }
+        }
+        self.browser.folder_order_revision = self.browser.folder_order_revision.wrapping_add(1);
+        let app = self.ui.global::<App>();
+        for (index, mut folder) in app.get_child_folders().iter().enumerate() {
+            let path = remap_display(folder.path.as_str());
+            if folder.path != path {
+                folder.name = actions::folder_display_name(path.as_ref()).into();
+                folder.path = path.into();
+                self.browser.child_folder_model.set_row_data(index, folder);
+            }
+        }
+        self.browser.marked_folders = self.browser.marked_folders.iter().map(|path| remap_display(path)).collect();
+        if let Some(GridItem::Folder(path)) = &mut self.browser.selection_anchor {
+            *path = remap_display(path);
+        }
+        app.set_selected_child_folder(remap_display(app.get_selected_child_folder().as_str()).into());
+        app.set_child_folder_scope(remap_display(app.get_child_folder_scope().as_str()).into());
+        self.browser.filter.directory_prefix = self.browser.filter.directory_prefix.as_deref().map(remap);
+        if let Some(mut session) = self.core.current_session() {
+            let path = remap(&session.path);
+            if path != session.path {
+                app.set_folder_name(actions::folder_display_name(&path).into());
+                app.set_folder_path(display_path(&path).into());
+                session.path = path;
+                self.core.set_session(Some(session));
+                self.sync_navigation();
+            }
+        }
+        self.invalidate_library_tree(changes);
+        self.reload_view_with_policy(false);
+        self.rebuild_rows();
+        if preview_moved {
+            self.show_current_history_preview();
+        } else if self.page == 0 && let Some(id) = self.browser.selected {
+            self.select(id);
+        }
+    }
+
     pub(super) fn set_folder_viewport(&mut self, visible: Range<usize>) {
         if visible.is_empty() && self.page == 0 && !self.browser.folder_covers.is_empty() {
             return;
@@ -1262,6 +1333,10 @@ impl UiState {
     }
 
     pub(super) fn reload_view(&mut self) {
+        self.reload_view_with_policy(true);
+    }
+
+    fn reload_view_with_policy(&mut self, force_scan: bool) {
         if let Some(mut session) = self.core.current_session() {
             if session.temporary_catalog.is_some() {
                 self.generation = self.core.next_generation();
@@ -1273,7 +1348,8 @@ impl UiState {
                 actions::load_page(&self.core, self.generation, 0);
                 return;
             }
-            self.generation = actions::begin_scan(
+            let begin_scan = if force_scan { actions::begin_scan } else { actions::begin_folder_scan };
+            self.generation = begin_scan(
                 &self.core,
                 session.path.clone(),
                 self.browser.sort.clone(),

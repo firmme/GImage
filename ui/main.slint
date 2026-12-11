@@ -17,6 +17,9 @@ import { AppButton, IconButton, TextField, WindowOutline } from "widgets.slint";
 component Toast inherits Rectangle {
     in property <string> message;
     in property <bool> error: false;
+    in property <bool> actionable: false;
+    callback activated();
+    callback dismissed();
 
     height: max(40px, toast-text.preferred-height + 18px);
     border-radius: 8px;
@@ -35,13 +38,23 @@ component Toast inherits Rectangle {
         wrap: word-wrap;
     }
 
+    if root.actionable: TouchArea {
+        width: parent.width - 32px;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.activated(); }
+        accessible-role: button;
+        accessible-label: root.message;
+        accessible-action-default => { root.activated(); }
+    }
+
     IconButton {
         x: parent.width - 28px;
         y: (parent.height - self.height) / 2;
         side: 24px;
         icon: "close";
         tip: "关闭提示";
-        clicked => { App.toast-message = ""; }
+        clicked => { root.dismissed(); }
     }
 }
 
@@ -294,9 +307,9 @@ export component MainWindow inherits Window {
             height: parent.height;
             background: #00000065;
             TouchArea { clicked => { App.file-rename = ""; } }
-            Rectangle {
+            name-dialog := Rectangle {
                 width: 360px;
-                height: 140px;
+                height: max(140px, name-layout.preferred-height);
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 border-radius: 8px;
@@ -304,7 +317,7 @@ export component MainWindow inherits Window {
                 border-color: Theme.border-strong;
                 background: Theme.elevated;
                 TouchArea {}
-                VerticalLayout {
+                name-layout := VerticalLayout {
                     padding: 14px;
                     spacing: 8px;
                     Text { text: App.file-name-title; color: Theme.text; font-weight: 600; }
@@ -314,16 +327,25 @@ export component MainWindow inherits Window {
                         color: Theme.text;
                         vertical-alignment: center;
                         text: App.file-rename;
-                        init => { self.focus(); self.select-all(); }
-                        accepted => { App.file-rename-accepted(self.text); App.file-rename = ""; }
+                        init => { self.focus(); self.set-selection-offsets(0, App.file-name-selection-end); }
+                        accepted => {
+                            if (name-error == "") { App.file-rename-accepted(self.text); App.file-rename = ""; }
+                        }
                     }
+                    if name-error != "": name-warning := Text { text: name-error; color: Theme.danger; wrap: word-wrap; }
                     HorizontalLayout {
                         alignment: end;
                         spacing: 6px;
                         AppButton { text: "取消"; clicked => { App.file-rename = ""; } }
-                        AppButton { text: "保存"; primary: true; clicked => { App.file-rename-accepted(field.text); App.file-rename = ""; } }
+                        AppButton {
+                            text: "保存";
+                            primary: true;
+                            enabled: name-error == "";
+                            clicked => { App.file-rename-accepted(field.text); App.file-rename = ""; }
+                        }
                     }
                 }
+                property <string> name-error: App.file-name-error(field.text, App.file-name-is-asset);
             }
         }
         if App.drop-active: Rectangle {
@@ -400,13 +422,26 @@ export component MainWindow inherits Window {
             x: app-root.width - self.width - 18px;
             y: app-root.height - self.height - (App.page <= 1 && !App.fullscreen ? Theme.status-bar-h + 14px : 18px);
         }
-        if App.toast-message != "" && !App.toast-in-settings: Toast {
+        operation-toast := Toast {
+            visible: App.toast-message != "" && !App.toast-in-settings;
             width: min(self.error ? 560px : 360px, app-root.width - 48px);
             x: app-root.width - self.width - 18px;
             y: App.task-notice-open ? notice.y - self.height - 8px
                 : app-root.height - self.height - (App.page <= 1 && !App.fullscreen ? Theme.status-bar-h + 14px : 18px);
             message: App.toast-message;
             error: App.toast-error;
+            dismissed => { App.toast-message = ""; }
+        }
+        if App.clipboard-path-message != "": Toast {
+            width: min(360px, app-root.width - 48px);
+            x: app-root.width - self.width - 18px;
+            y: operation-toast.visible ? operation-toast.y - self.height - 8px
+                : App.task-notice-open ? notice.y - self.height - 8px
+                : app-root.height - self.height - (App.page <= 1 && !App.fullscreen ? Theme.status-bar-h + 14px : 18px);
+            message: App.clipboard-path-message;
+            actionable: true;
+            activated => { App.clipboard-path-preview(); }
+            dismissed => { App.clipboard-path-dismissed(); }
         }
     }
     }

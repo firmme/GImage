@@ -492,6 +492,9 @@ impl Catalog {
             let Ok(relative) = Path::new(&old).strip_prefix(source) else { continue };
             let new = if relative.as_os_str().is_empty() { destination.to_owned() } else { destination.join(relative) };
             let name = new.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+            let format = (Path::new(&old).extension() != new.extension())
+                .then(|| ImageFormat::from_media_path(&new)).flatten()
+                .map(|format| format.as_str().to_owned());
             let new = path_to_string(&new)?;
             let collision = tx.query_row(
                 "SELECT id FROM images WHERE canonical_path = ?1 AND id != ?2",
@@ -506,8 +509,9 @@ impl Catalog {
                 tx.execute("DELETE FROM images WHERE id = ?1", [collision])?;
             }
             tx.execute(
-                "UPDATE images SET canonical_path = ?1, file_name = ?2, missing = 0 WHERE id = ?3",
-                params![new, name, id],
+                "UPDATE images SET canonical_path = ?1, file_name = ?2, missing = 0,
+                 format = COALESCE(?4, format) WHERE id = ?3",
+                params![new, name, id, format],
             )?;
             tx.execute(
                 "UPDATE folder_images SET missing = 0 WHERE image_id = ?1",

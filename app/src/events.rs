@@ -67,6 +67,7 @@ pub struct DirectoryStats {
 
 #[derive(Debug)]
 pub enum AppEvent {
+    ClipboardPaths(Vec<crate::ui::clipboard_preview::ClipboardItem>),
     LibraryTreeReady { serial: u64, rows: Vec<crate::LibraryRow>, paths: Vec<PathBuf>, libraries: Vec<crate::LibraryRow> },
     LibraryValidated { smb: bool, result: Result<PathBuf, String> },
     TreeBranchesReady { serial: u64, branches: Vec<PathBuf> },

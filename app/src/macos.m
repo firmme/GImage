@@ -32,7 +32,7 @@ static NSSet<NSString *> *smb_host_addresses(NSString *host) {
     return result;
 }
 
-static NSString *mounted_smb_path(NSURL *share, NSString *name) {
+static NSString *mounted_smb_path(NSURL *share, NSString *name, bool resolve_aliases) {
     NSMutableArray<NSURL *> *aliases = [NSMutableArray array];
     NSMutableArray<NSString *> *aliasPaths = [NSMutableArray array];
     for (NSURL *volume in [NSFileManager.defaultManager mountedVolumeURLsIncludingResourceValuesForKeys:
@@ -49,7 +49,7 @@ static NSString *mounted_smb_path(NSURL *share, NSString *name) {
         [aliasPaths addObject:volume.path];
     }
 
-    if (aliases.count == 0) return nil;
+    if (!resolve_aliases || aliases.count == 0) return nil;
     NSSet<NSString *> *requested = smb_host_addresses(share.host);
     if (requested.count == 0) return nil;
 
@@ -63,7 +63,7 @@ static NSString *mounted_smb_path(NSURL *share, NSString *name) {
     return matched;
 }
 
-int gi_mount_smb(const char *address, void (*receive)(void *, const char *), void *context) {
+int gi_mount_smb(const char *address, bool allow_mount, void (*receive)(void *, const char *), void *context) {
     @autoreleasepool {
         NSString *text = [NSString stringWithUTF8String:address];
         NSMutableCharacterSet *allowed = [NSCharacterSet.URLFragmentAllowedCharacterSet mutableCopy];
@@ -89,8 +89,9 @@ int gi_mount_smb(const char *address, void (*receive)(void *, const char *), voi
         NSURL *share = components.URL;
         if (!share) return -EINVAL;
 
-        NSString *mounted = mounted_smb_path(share, parts.firstObject);
+        NSString *mounted = mounted_smb_path(share, parts.firstObject, allow_mount);
         if (!mounted) {
+            if (!allow_mount) return ENOENT;
             CFArrayRef mountpoints = NULL;
             NSMutableDictionary *options = [@{(__bridge NSString *)kNAUIOptionKey:
                 (__bridge NSString *)kNAUIOptionAllowUI} mutableCopy];
@@ -98,7 +99,7 @@ int gi_mount_smb(const char *address, void (*receive)(void *, const char *), voi
                 (__bridge CFMutableDictionaryRef)options, NULL, &mountpoints);
             NSArray<NSString *> *paths = CFBridgingRelease(mountpoints);
             if (status != 0 && status != EEXIST) return status;
-            mounted = paths.firstObject ?: mounted_smb_path(share, parts.firstObject);
+            mounted = paths.firstObject ?: mounted_smb_path(share, parts.firstObject, true);
             if (!mounted) return status ?: ENOENT;
         }
         for (NSUInteger i = 1; i < parts.count; ++i) {
