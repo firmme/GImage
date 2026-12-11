@@ -10,6 +10,7 @@ mod marks;
 mod native;
 #[cfg(target_os = "macos")]
 mod macos;
+mod animated_preview;
 mod preview_buffer;
 mod search_index;
 mod task_journal;

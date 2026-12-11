@@ -116,6 +116,7 @@ pub struct UiState {
     inbox: inbox::InboxState,
     video: Option<crate::video::Player>,
     video_pending: Option<PathBuf>,
+    animated_preview: crate::animated_preview::AnimatedPreview,
     generation: u64,
     page: i32,
     drop_request: u64,
@@ -169,6 +170,7 @@ impl UiState {
             inbox: inbox::InboxState::default(),
             video: None,
             video_pending: None,
+            animated_preview: Default::default(),
             generation: 0,
             page: 0,
             drop_request: 0,
@@ -281,7 +283,7 @@ impl UiState {
         );
         app.set_engine_detail(
             format!(
-                "图像引擎：{} {}\n可读：{}\n可写：{}\n单帧显示：{}",
+                "图像引擎：{} {}\n可读：{}\n可写：{}\n编辑、导出按单帧处理：{}\n预览可播放 GIF、动态 WebP 和 APNG",
                 caps.engine_name,
                 caps.engine_version,
                 caps.readable.iter().map(|f| f.label()).collect::<Vec<_>>().join(" / "),
@@ -935,6 +937,7 @@ impl UiState {
         self.refresh_inbox_browser();
         self.drain_events();
         let now = Instant::now();
+        self.tick_animated_preview(now);
         self.tick_conversion(now);
         self.tick_rename(now);
         self.tick_task_status(now);
@@ -1422,7 +1425,7 @@ impl UiState {
                 match kind {
                     RenderKind::Conversion => self.conversion_preview_ready(seq, image),
                     RenderKind::Preview => {
-                        if self.page != 1 || seq != self.browser.preview.seq {
+                        if self.page != 1 || seq != self.browser.preview.seq || self.animated_preview.active() {
                             return;
                         }
                         self.browser.preview.width = width;
@@ -1465,7 +1468,7 @@ impl UiState {
                         self.conversion_preview_failed(seq, error);
                         return;
                     }
-                    RenderKind::Preview => self.page == 1 && seq == self.browser.preview.seq,
+                    RenderKind::Preview => self.page == 1 && seq == self.browser.preview.seq && !self.animated_preview.active(),
                     RenderKind::Editor => seq == self.edit.seq,
                 };
                 if !current {
@@ -2158,7 +2161,7 @@ impl UiState {
                 .unwrap_or_else(|error| format!("索引不可用：{error}"));
             let caps = &core.capabilities;
             let engine = format!(
-                "图像引擎：{} {}\n可读：{}\n可写：{}\n单帧显示：{}",
+                "图像引擎：{} {}\n可读：{}\n可写：{}\n编辑、导出按单帧处理：{}\n预览可播放 GIF、动态 WebP 和 APNG",
                 caps.engine_name,
                 caps.engine_version,
                 caps.readable.iter().map(|f| f.label()).collect::<Vec<_>>().join(" / "),
