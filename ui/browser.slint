@@ -487,8 +487,6 @@ component FileInspector inherits InspectorScroll {
 
 component Inspector inherits Rectangle {
     background: Theme.surface;
-    border-width: 1px;
-    border-color: Theme.border;
 
     if App.page == 0 && App.selected-id < 0 && App.folder-path != "": DirectoryInspector {
         x: 0px;
@@ -742,7 +740,7 @@ component SidebarWidthGrip inherits Rectangle {
 
     Rectangle {
         width: hit.has-hover || hit.pressed || keys.has-focus ? 2px : 1px;
-        x: (parent.width - self.width) / 2;
+        x: root.on-left ? parent.width - self.width : 0px;
         background: hit.has-hover || hit.pressed || keys.has-focus ? Theme.accent : Theme.border;
     }
     keys := FocusScope {

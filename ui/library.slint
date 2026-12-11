@@ -326,8 +326,6 @@ component InboxEntry inherits Rectangle {
 
 export component LibrarySidebar inherits Rectangle {
     background: Theme.surface;
-    border-width: 1px;
-    border-color: Theme.border;
     property <length> tree-top: tree.absolute-position.y;
     property <length> tree-bottom: tree-top + (App.library-collapsed ? 0px : tree.visible-height);
     property <length> tree-scroll: tree.content-y;
