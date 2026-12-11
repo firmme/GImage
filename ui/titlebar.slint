@@ -244,12 +244,12 @@ export component TitleBar inherits Rectangle {
             maximize-clicked => { root.maximize(); }
         }
         WindowMoveArea {
-            width: 30px;
+            width: App.windows ? 34px : 30px;
             enabled: !App.fullscreen;
             Image {
-                source: @image-url("assets/gimage.png");
-                width: 23px;
-                height: 23px;
+                source: App.native-window-icon;
+                width: App.windows ? 28px : 23px;
+                height: App.windows ? 28px : 23px;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
             }

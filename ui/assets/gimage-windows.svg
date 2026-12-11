@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="1024" height="1024">
+  <!-- Compact Windows mark: the two photo cards stand on their own at small sizes. -->
+  <defs>
+    <linearGradient id="orange" x2="0%" y2="100%">
+      <stop stop-color="#ffab81"/>
+      <stop offset="1" stop-color="#ef7044"/>
+    </linearGradient>
+    <linearGradient id="blue" x2="0%" y2="100%">
+      <stop stop-color="#49b2ed"/>
+      <stop offset="1" stop-color="#2476cf"/>
+    </linearGradient>
+  </defs>
+  <g transform="rotate(-12 51 54)">
+    <rect x="12" y="13" width="78" height="82" rx="15" fill="url(#orange)" stroke="#d85c3d" stroke-width="2"/>
+  </g>
+  <g transform="rotate(10 75 76)">
+    <rect x="35" y="33" width="82" height="86" rx="14" fill="url(#blue)" stroke="#1666bd" stroke-width="2"/>
+    <path d="M50 95l16-24a4 4 0 0 1 7 0l8 12 7-9a4 4 0 0 1 7 0l10 21a4 4 0 0 1-4 5H54a4 4 0 0 1-4-5z" fill="#fff"/>
+    <path d="M83 49a3 3 0 0 1 5-3l13 8a3.5 3.5 0 0 1 0 6l-13 8a3 3 0 0 1-5-3z" fill="#fff"/>
+  </g>
+</svg>
