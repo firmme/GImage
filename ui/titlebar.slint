@@ -244,12 +244,14 @@ export component TitleBar inherits Rectangle {
             maximize-clicked => { root.maximize(); }
         }
         WindowMoveArea {
-            width: App.windows ? 34px : 30px;
+            width: App.windows || App.macos ? 34px : 30px;
             enabled: !App.fullscreen;
             Image {
-                source: App.native-window-icon;
-                width: App.windows ? 28px : 23px;
-                height: App.windows ? 28px : 23px;
+                // Rasterize the mark at the toolbar size, independently of the native icon.
+                source: App.windows || App.macos
+                    ? @image-url("assets/gimage-windows.svg") : App.native-window-icon;
+                width: App.windows || App.macos ? 28px : 23px;
+                height: self.width;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
             }
