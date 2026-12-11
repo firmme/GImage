@@ -165,7 +165,7 @@ component VideoControls inherits HorizontalLayout {
             y: (parent.height - self.height) / 2;
             background: Theme.border-strong;
             border-radius: self.height / 2;
-            Rectangle {
+            progress-fill := Rectangle {
                 width: parent.width * progress.shown-fraction;
                 height: parent.height;
                 background: Theme.accent;
