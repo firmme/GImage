@@ -1445,7 +1445,7 @@ fn video_play_target_tracks_the_viewport_and_hides_with_preview_chrome() {
 }
 
 #[test]
-fn right_click_at_the_video_play_target_opens_file_actions() {
+fn video_right_click_does_not_toggle_playback_or_hide_its_paused_control() {
     let window = window();
     let app = window.global::<App>();
     app.set_page(1);
@@ -1453,16 +1453,18 @@ fn right_click_at_the_video_play_target_opens_file_actions() {
     app.set_preview_video(true);
     app.set_preview_loading(false);
     app.set_preview_activity(app.get_preview_activity() + 1);
-    let center = LogicalPosition::new(app.get_video_x() + app.get_video_width() / 2.0,
-        app.get_video_y() + app.get_video_height() / 2.0);
     i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(32));
+    let video_commands = Rc::new(RefCell::new(Vec::new()));
+    let captured = Rc::clone(&video_commands);
+    app.on_video_command(move |command, _| captured.borrow_mut().push(command));
+    let center = LogicalPosition::new(
+        app.get_video_x() + app.get_video_width() / 2.0,
+        app.get_video_y() + app.get_video_height() / 2.0,
+    );
+    pointer(&window, Button::Right, center, center);
+    assert!(video_commands.borrow().is_empty());
+    assert!(app.get_preview_video());
     assert!(app.get_video_play_overlay());
-    window.window().dispatch_event(WindowEvent::PointerMoved { position: center });
-    window.window().dispatch_event(WindowEvent::PointerPressed { position: center, button: Button::Right });
-    use slint::private_unstable_api::re_exports::{WindowInner, WindowKind};
-    assert!(WindowInner::from_pub(window.window()).active_popups().iter()
-        .any(|popup| matches!(popup.window_kind, WindowKind::Menu)));
-
 }
 
 #[test]
