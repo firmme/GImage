@@ -2,7 +2,7 @@ import { Theme } from "theme.slint";
 import { App } from "state.slint";
 import { FileMenu } from "context.slint";
 import { TaskStatus } from "tasks.slint";
-import { AppButton, EmptyHint, IconButton, VideoBadge } from "widgets.slint";
+import { AppButton, EmptyHint, IconButton, StatusMetadata, VideoBadge } from "widgets.slint";
 import { Icon } from "icons.slint";
 
 component ZoomField inherits Rectangle {
@@ -100,26 +100,12 @@ component ZoomField inherits Rectangle {
     }
 }
 
-component PreviewStatus inherits HorizontalLayout {
-    horizontal-stretch: 1;
-    min-width: 0px;
-    spacing: 4px;
-    out property <length> text-width: caption.preferred-width;
-    caption := Text {
-        visible: App.preview-id >= 0;
-        accessible-label: self.text;
-        min-width: 0px;
-        horizontal-stretch: 1;
-        text: "\{App.preview-pos} / \{App.preview-total}" + "  ·  " + App.sel-format
-            + (App.preview-source-w > 0 && App.preview-source-h > 0
-                ? "  ·  \{App.preview-source-w} × \{App.preview-source-h}" : "")
-            + (App.sel-size != "" ? "  ·  " + App.sel-size : "");
-        font-size: 12px;
-        color: Theme.text-muted;
-        vertical-alignment: center;
-        horizontal-alignment: right;
-        overflow: elide;
-    }
+component PreviewStatus inherits StatusMetadata {
+    sequence: App.preview-pos > 0 && App.preview-total > 0 ? "\{App.preview-pos} / \{App.preview-total}" : "";
+    file-format: App.sel-format;
+    dimensions: App.preview-source-w > 0 && App.preview-source-h > 0
+        ? "\{App.preview-source-w} × \{App.preview-source-h}" : App.sel-dims;
+    file-size: App.sel-size;
 }
 
 component VideoSurface inherits Rectangle {
@@ -475,32 +461,10 @@ export component PreviewStatusBar inherits Rectangle {
             clicked => { App.exif-open = !App.exif-open; }
         }
         Rectangle { horizontal-stretch: 1; }
-        if !App.preview-video && App.preview-id >= 0: IconButton {
-            icon: "star"; tip: "收藏"; side: 24px; active: App.sel-favorite;
-            clicked => { App.star-clicked(App.preview-id); }
+        image-info := PreviewStatus {
+            visible: !App.preview-video && App.preview-id >= 0;
+            width: self.visible ? min(self.text-width, 280px) : 0px;
         }
-        if !App.preview-video && App.preview-id >= 0: IconButton {
-            icon: App.preview-fit-mode ? "" : "fit";
-            glyph: "1:1";
-            tip: App.preview-fit-mode ? "切换到 100% 实际像素" : "适应窗口";
-            side: 24px;
-            clicked => { App.preview-toggle-fit(); }
-        }
-        if !App.preview-video && App.preview-id >= 0: ZoomField {
-            percent: max(1, round(App.preview-zoom * App.dpi-scale * 100));
-            apply(percent) => { App.preview-set-percent(percent); }
-            actual => { App.preview-actual-size(); }
-            fit => { App.preview-fit-image(); }
-        }
-        if !App.preview-video && App.preview-id >= 0: IconButton {
-            icon: "plus"; tip: "放大"; side: 24px;
-            clicked => { App.preview-set-percent(App.preview-zoom * App.dpi-scale * 120); }
-        }
-        if !App.preview-video && App.preview-id >= 0: IconButton {
-            icon: "minus"; tip: "缩小"; side: 24px;
-            clicked => { App.preview-set-percent(App.preview-zoom * App.dpi-scale * 83.33); }
-        }
-        if !App.preview-video && App.preview-id >= 0: PreviewStatus { horizontal-stretch: 0; }
         IconButton {
             icon: App.fullscreen ? "fullscreen-exit" : "fullscreen";
             tip: App.fullscreen ? "退出全屏 · Esc" : "全屏 · F11";
@@ -517,6 +481,47 @@ export component PreviewStatusBar inherits Rectangle {
             clicked => { App.browser-right-open = !App.browser-right-open; }
         }
         if !App.fullscreen: TaskStatus {}
+    }
+
+    if !App.preview-video && App.preview-id >= 0: Rectangle {
+        width: image-tools.preferred-width;
+        height: parent.height - 6px;
+        x: max(78px, min((parent.width - self.width) / 2,
+            image-info.absolute-position.x - root.absolute-position.x - self.width - 10px));
+        y: 3px;
+        accessible-role: groupbox;
+        accessible-label: "图片预览操作";
+        image-tools := HorizontalLayout {
+            width: parent.width;
+            height: parent.height;
+            spacing: 5px;
+            IconButton {
+                icon: "star"; tip: "收藏"; side: 24px; active: App.sel-favorite;
+                clicked => { App.star-clicked(App.preview-id); }
+            }
+            IconButton {
+                icon: App.preview-fit-mode ? "" : "fit";
+                glyph: "1:1";
+                tip: App.preview-fit-mode ? "切换到 100% 实际像素" : "适应窗口";
+                side: 24px;
+                clicked => { App.preview-toggle-fit(); }
+            }
+            ZoomField {
+                percent: max(1, round(App.preview-zoom * App.dpi-scale * 100));
+                apply(percent) => { App.preview-set-percent(percent); }
+                actual => { App.preview-actual-size(); }
+                fit => { App.preview-fit-image(); }
+            }
+            IconButton {
+                icon: "plus"; tip: "放大"; side: 24px;
+                clicked => { App.preview-set-percent(App.preview-zoom * App.dpi-scale * 120); }
+            }
+            IconButton {
+                icon: "minus"; tip: "缩小"; side: 24px;
+                clicked => { App.preview-set-percent(App.preview-zoom * App.dpi-scale * 83.33); }
+            }
+            PreviewStatus { horizontal-stretch: 0; }
+        }
     }
 
     video-info := PreviewStatus {

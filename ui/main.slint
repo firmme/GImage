@@ -3,7 +3,7 @@ import { Theme } from "theme.slint";
 import { App, ChildFolder, ConvertRow, FolderRow, FormatChip, GridRow, ImageCell, InboxFolderRow, LibraryRow, RenameRow, TaskRow } from "state.slint";
 import { BrowserPage, BrowserStatusBar } from "browser.slint";
 import { PreviewStatusBar } from "preview.slint";
-import { EditorPage } from "editor.slint";
+import { EditorPage, EditorStatusBar } from "editor.slint";
 import { TasksPage, TaskNotice } from "tasks.slint";
 export { SettingsWindow } from "settings.slint";
 import { ConvertPage } from "convert.slint";
@@ -212,6 +212,7 @@ export component MainWindow inherits Window {
                 fullscreen-requested => { root.toggle-fullscreen(); }
             }
             if App.page == 2: EditorPage { vertical-stretch: 1; }
+            if App.page == 2: EditorStatusBar { width: app-root.width; }
             if App.page == 3: TasksPage { vertical-stretch: 1; }
             if App.page == 5: ConvertPage { vertical-stretch: 1; }
             if App.page == 6: RenamePage { vertical-stretch: 1; }

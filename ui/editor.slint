@@ -2,7 +2,7 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { App } from "state.slint";
 import {
-    AppButton, Divider, EmptyHint, FloatSlider, IconButton, SectionTitle, Stepper, TextField,
+    AppButton, Divider, EmptyHint, FloatSlider, IconButton, SectionTitle, StatusMetadata, Stepper, TextField,
 } from "widgets.slint";
 
 export component EditorPage inherits Rectangle {
@@ -443,19 +443,65 @@ export component EditorPage inherits Rectangle {
                             reset => { App.edit-param-changed("temperature", 0); }
                         }
 
-                        Divider {}
-
-                        Text {
-                            text: App.edit-info;
-                            color: Theme.text-dim;
-                            font-size: 11px;
-                            wrap: word-wrap;
-                        }
-
                     }
                 }
             }
         }
     }
+    }
+}
+
+
+export component EditorStatusBar inherits Rectangle {
+    height: Theme.status-bar-h;
+    background: Theme.surface;
+    accessible-role: content-info;
+    accessible-label: "编辑状态栏";
+
+    Rectangle { width: parent.width; height: 1px; background: Theme.border; y: 0px; }
+
+    Text {
+        x: 12px;
+        width: min(self.preferred-width, parent.width * 0.3);
+        height: parent.height;
+        text: App.edit-id < 0 ? "未打开图片" : App.edit-saving ? "正在保存…"
+            : App.edit-loading ? "正在应用编辑…" : App.edit-dirty ? "有未保存的更改" : "无未保存的更改";
+        accessible-label: self.text;
+        color: Theme.text-muted;
+        font-size: 12px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    if App.edit-id >= 0: HorizontalLayout {
+        x: (parent.width - self.width) / 2;
+        y: 3px;
+        height: parent.height - 6px;
+        width: self.preferred-width;
+        spacing: 6px;
+        IconButton {
+            side: 24px;
+            icon: "undo";
+            tip: "撤销 · " + App.shortcut-modifier + "Z";
+            enabled: App.can-undo && !App.edit-saving;
+            clicked => { App.undo(); }
+        }
+        IconButton {
+            side: 24px;
+            icon: "redo";
+            tip: "重做 · " + App.shortcut-modifier + "Y";
+            enabled: App.can-redo && !App.edit-saving;
+            clicked => { App.redo(); }
+        }
+    }
+
+    if App.edit-id >= 0: StatusMetadata {
+        x: parent.width - self.width - 12px;
+        height: parent.height;
+        width: min(self.text-width, parent.width / 2 - 58px);
+        file-format: App.sel-format;
+        dimensions: App.edit-original-size != "" ? "原始 " + App.edit-original-size : "";
+        file-size: App.sel-size;
+        edited-dimensions: App.edit-info != "" ? "编辑后 " + App.edit-info : "";
     }
 }

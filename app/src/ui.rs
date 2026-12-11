@@ -396,10 +396,27 @@ impl UiState {
         self.edit_render_now();
     }
 
+    fn sync_edit_size_info(&self) {
+        if let Some(app) = self.app() {
+            let (width, height) = (self.edit.base_width, self.edit.base_height);
+            app.set_edit_original_size(if width > 0 && height > 0 {
+                format!("{width} × {height}").into()
+            } else {
+                "".into()
+            });
+            app.set_edit_info(
+                self.edit.params.edited_dimensions(width, height)
+                    .map(|(w, h)| format!("{w} × {h}").into())
+                    .unwrap_or_default(),
+            );
+        }
+    }
+
     fn edit_render_now(&mut self) {
         if self.edit.id < 0 {
             return;
         }
+        self.sync_edit_size_info();
         let seq = actions::request_render(
             &self.core, RenderKind::Editor, self.edit.id, self.edit.path.clone(),
             self.edit.params.clone(), Some(1800),
@@ -452,6 +469,7 @@ impl UiState {
             app.set_temperature(self.edit.params.temperature);
             app.set_edit_dirty(!self.edit.params.is_identity());
         }
+        self.sync_edit_size_info();
         self.schedule_edit_render();
     }
 
@@ -496,6 +514,7 @@ impl UiState {
             app.set_has_crop(self.edit.params.crop.is_some());
             app.set_edit_dirty(!self.edit.params.is_identity());
         }
+        self.sync_edit_size_info();
     }
 
     fn flush_history(&mut self) {
@@ -1418,6 +1437,7 @@ impl UiState {
                     } else {
                         (info.width, info.height)
                     };
+                    self.sync_edit_size_info();
                 }
             }
             AppEvent::RenderReady { seq, kind, id, image } => {
@@ -1451,7 +1471,6 @@ impl UiState {
                             app.set_edit_w(width as i32);
                             app.set_edit_h(height as i32);
                             app.set_edit_loading(false);
-                            app.set_edit_info(format!("{width} × {height}").into());
                         }
                     }
                 }

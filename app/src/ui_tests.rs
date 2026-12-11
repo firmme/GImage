@@ -2001,6 +2001,57 @@ fn clipboard_path_notice_has_separate_preview_and_dismiss_actions() {
 }
 
 #[test]
+fn status_bars_keep_current_file_facts_right_of_the_actions() {
+    let window = window();
+    let app = window.global::<App>();
+    app.set_folder_path("D:/Samples".into());
+    app.set_total_images(10);
+    app.set_selected_id(5);
+    app.set_sel_format("PNG".into());
+    app.set_sel_dims("4000 × 3000".into());
+    app.set_sel_size("7.2 MB".into());
+    let find = |label| ElementHandle::find_by_accessible_label(&window, label).next();
+    let center = |item: &ElementHandle| item.absolute_position().x + item.size().width / 2.0;
+    let center_action = find("全选").unwrap();
+    assert!((center(&center_action) - 680.0).abs() < 1.0);
+    let browser_file = find("PNG  ·  4000 × 3000  ·  7.2 MB").unwrap();
+    assert!(browser_file.absolute_position().x > 1000.0);
+
+    app.set_page(1);
+    app.set_preview_id(5);
+    app.set_preview_pos(3);
+    app.set_preview_total(10);
+    app.set_preview_source_w(4000);
+    app.set_preview_source_h(3000);
+    let image_file = find("3 / 10  ·  PNG  ·  4000 × 3000  ·  7.2 MB").unwrap();
+    let image_tools = find("图片预览操作").unwrap();
+    assert!((center(&image_tools) - 680.0).abs() < 1.0,
+        "preview tools should be centered; center={}", center(&image_tools));
+    let zoom = find("缩放百分比").unwrap();
+    assert!(zoom.absolute_position().x >= image_tools.absolute_position().x);
+    assert!(zoom.absolute_position().x + zoom.size().width <= image_tools.absolute_position().x + image_tools.size().width);
+    assert!(image_file.absolute_position().x > 950.0);
+
+    app.set_page(2);
+    app.set_edit_id(5);
+    app.set_edit_dirty(true);
+    app.set_can_undo(true);
+    app.set_edit_original_size("4000 × 3000".into());
+    app.set_edit_info("1800 × 2500".into());
+    let editor_status = find("有未保存的更改").unwrap();
+    assert!(editor_status.absolute_position().x < 30.0);
+    let editor_file = find("PNG  ·  原始 4000 × 3000  ·  7.2 MB  ·  编辑后 1800 × 2500").unwrap();
+    assert!(editor_file.absolute_position().x > 880.0);
+    let undo = find(if app.get_macos() { "撤销 · ⌘Z" } else { "撤销 · Ctrl+Z" }).unwrap();
+    assert!((center(&undo) - 680.0).abs() < 45.0);
+    let calls = Rc::new(RefCell::new(0));
+    let captured = Rc::clone(&calls);
+    app.on_undo(move || *captured.borrow_mut() += 1);
+    undo.mock_single_click(Button::Left);
+    assert_eq!(*calls.borrow(), 1);
+}
+
+#[test]
 fn browser_status_bar_spans_the_window_below_both_sidebars() {
     let window = window();
     let app = window.global::<App>();

@@ -291,14 +291,6 @@ export component TitleBar inherits Rectangle {
             enabled: !App.file-history-busy && App.file-redo-label != "";
             clicked => { App.file-history-action("redo"); }
         }
-        if App.page == 2: IconButton {
-            icon: "undo"; tip: "撤销 · " + App.shortcut-modifier + "Z"; enabled: App.can-undo && !App.edit-saving;
-            clicked => { App.undo(); }
-        }
-        if App.page == 2: IconButton {
-            icon: "redo"; tip: "重做 · " + App.shortcut-modifier + "Y"; enabled: App.can-redo && !App.edit-saving;
-            clicked => { App.redo(); }
-        }
         if App.page == 2: AppButton {
             compact: true;
             primary: true;

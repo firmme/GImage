@@ -170,6 +170,25 @@ impl Default for EditParams {
 }
 
 impl EditParams {
+    /// Geometry after edits, before the UI-only thumbnail limit or export resizing.
+    /// Input dimensions have already been oriented by the image decoder.
+    pub fn edited_dimensions(&self, width: u32, height: u32) -> Option<(u32, u32)> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let (mut width, mut height) = match self.crop.map(|crop| crop.clamped()) {
+            Some(crop) if crop.is_usable() && !crop.is_full() => {
+                let (_, _, w, h) = crop.to_pixels(width, height);
+                (w, h)
+            }
+            _ => (width, height),
+        };
+        if self.rotation.swaps_axes() {
+            std::mem::swap(&mut width, &mut height);
+        }
+        Some((width, height))
+    }
+
     pub fn is_identity(&self) -> bool {
         self.annotations.is_empty()
             && self.rotation == Rotation::None
@@ -233,6 +252,18 @@ impl Default for EditSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edited_dimensions_are_full_resolution_and_match_crop_then_rotation() {
+        let params = EditParams {
+            rotation: Rotation::Cw90,
+            crop: Some(CropRect { x: 0.1, y: 0.1, width: 0.5, height: 0.8 }),
+            ..Default::default()
+        };
+        assert_eq!(params.edited_dimensions(4000, 3000), Some((2400, 2000)));
+        assert_eq!(params.edited_dimensions(0, 3000), None);
+        assert_eq!(EditParams::default().edited_dimensions(4000, 3000), Some((4000, 3000)));
+    }
 
     #[test]
     fn rotation_cycles() {

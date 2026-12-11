@@ -8,7 +8,7 @@ import { PreviewPage, PreviewOverlay } from "preview.slint";
 import { Icon } from "icons.slint";
 import { BrowserBlankMenu, DirectoryMenu, FileMenu, IconMenu } from "context.slint";
 import {
-    AppButton, Badge, Chip, Divider, EmptyHint, FullName, HProgress, IconButton, MetaRow, SectionTitle, SlimScrollbar,
+    AppButton, Badge, Chip, Divider, EmptyHint, FullName, HProgress, IconButton, MetaRow, SectionTitle, SlimScrollbar, StatusMetadata,
 } from "widgets.slint";
 
 component CardLabel inherits FullName {
@@ -1097,6 +1097,7 @@ export component BrowserStatusBar inherits Rectangle {
             color: Theme.text-muted;
             font-size: 12px;
             vertical-alignment: center;
+            width: min(self.preferred-width, max(0px, root.width / 2 - 160px));
             overflow: elide;
         }
         if App.folder-path != "": depth-menu := IconMenu {
@@ -1127,22 +1128,11 @@ export component BrowserStatusBar inherits Rectangle {
             }
         }
         Rectangle { horizontal-stretch: 1; }
-        if App.total-images > 0 || App.child-folders.length > 0 || App.marked-count > 0: AppButton {
-            compact: true;
-            ghost: true;
-            height: 24px;
-            text: App.marked-count > 0 ? "取消选择" : "全选";
-            enabled: App.marked-count > 0 || !App.scanning;
-            clicked => {
-                if (App.marked-count > 0) { App.clear-marked(); }
-                else { App.select-all(); }
-            }
-        }
-        if App.selected-id >= 0: Text {
-            text: App.sel-format + "  ·  " + App.sel-dims + "  ·  " + App.sel-size;
-            color: Theme.text-muted;
-            font-size: 12px;
-            vertical-alignment: center;
+        if App.selected-id >= 0: StatusMetadata {
+            file-format: App.sel-format;
+            dimensions: App.sel-dims;
+            file-size: App.sel-size;
+            width: min(self.text-width, 280px);
         }
         IconButton {
             side: 24px;
@@ -1153,5 +1143,20 @@ export component BrowserStatusBar inherits Rectangle {
             clicked => { App.browser-right-open = !App.browser-right-open; }
         }
         TaskStatus {}
+    }
+
+    if App.total-images > 0 || App.child-folders.length > 0 || App.marked-count > 0: AppButton {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 96px;
+        height: 24px;
+        compact: true;
+        ghost: true;
+        text: App.marked-count > 0 ? "取消选择" : "全选";
+        enabled: App.marked-count > 0 || !App.scanning;
+        clicked => {
+            if (App.marked-count > 0) { App.clear-marked(); }
+            else { App.select-all(); }
+        }
     }
 }
