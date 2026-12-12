@@ -31,7 +31,7 @@ export component SearchBox inherits Rectangle {
     Icon { x: 8px; y: 8px; name: "search"; size: 15px; }
     pills := ScrollView {
         x: 28px;
-        width: min(146px, tokens.preferred-width);
+        width: min(146px, max(0px, root.width - 108px), tokens.preferred-width);
         height: root.height;
         content-width: tokens.preferred-width;
         content-height: self.height;

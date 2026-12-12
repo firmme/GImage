@@ -124,6 +124,10 @@ fn probe_paths(
     items
 }
 
+// Clipboard contents and remote volume latency are outside our control.
+const MAX_PATHS: usize = 128;
+const MAX_PATH_BYTES: usize = 4096;
+
 fn read_candidates() -> Vec<String> {
     let Ok(mut clipboard) = arboard::Clipboard::new() else {
         return Vec::new();
@@ -133,9 +137,14 @@ fn read_candidates() -> Vec<String> {
         .file_list()
         .unwrap_or_default()
         .into_iter()
+        .take(MAX_PATHS)
         .map(|path| display_path(&path))
+        .filter(|path| path.len() <= MAX_PATH_BYTES)
         .collect();
-    if let Ok(text) = clipboard.get_text() {
+    if paths.len() < MAX_PATHS && let Ok(text) = clipboard.get_text()
+        && text.len() <= MAX_PATHS * MAX_PATH_BYTES
+    {
+        let remaining = MAX_PATHS - paths.len();
         paths.extend(
             text.lines()
                 .map(|line| {
@@ -154,6 +163,8 @@ fn read_candidates() -> Vec<String> {
                             .get(..6)
                             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("smb://"))
                 })
+                .filter(|line| line.len() <= MAX_PATH_BYTES)
+                .take(remaining)
                 .map(str::to_owned),
         );
     }
@@ -195,7 +206,7 @@ impl UiState {
             return;
         }
         if self.clipboard_preview.jobs.is_none() {
-            let (send, receive) = crossbeam_channel::unbounded();
+            let (send, receive) = crossbeam_channel::bounded(1);
             let core = Arc::clone(&self.core);
             let spawned = std::thread::Builder::new()
                 .name("gimage-clipboard-preview".into())
@@ -210,6 +221,10 @@ impl UiState {
                             }
                             settings.library_roots.clone()
                         };
+                        if seen.len() >= MAX_PATHS * 8 {
+                            seen.clear();
+                            resolved.clear();
+                        }
                         let items = probe_paths(
                             candidates,
                             &roots,
@@ -230,23 +245,31 @@ impl UiState {
                 }
             }
         }
-        if self
-            .clipboard_preview
-            .jobs
-            .as_ref()
-            .is_some_and(|jobs| jobs.send(candidates.clone()).is_ok())
-        {
-            self.clipboard_preview.previous = candidates;
-        } else {
-            self.clipboard_preview.jobs = None;
+        if let Some(jobs) = &self.clipboard_preview.jobs {
+            match jobs.try_send(candidates.clone()) {
+                Ok(()) => self.clipboard_preview.previous = candidates,
+                Err(crossbeam_channel::TrySendError::Full(_)) => {}
+                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                    self.clipboard_preview.jobs = None;
+                }
+            }
         }
     }
 
     pub(super) fn clipboard_paths_ready(&mut self, items: Vec<ClipboardItem>) {
-        if !self.core.settings.read().clipboard_path_previews {
-            return;
+        {
+            let settings = self.core.settings.read();
+            if !settings.clipboard_path_previews {
+                return;
+            }
+            // The library may have been removed while a network probe was pending.
+            let roots: Vec<_> = settings.library_roots.iter().map(|root| path_key(root)).collect();
+            let pending = &mut self.clipboard_preview.pending;
+            pending.extend(items.into_iter().filter(|item| {
+                let key = path_key(&item.path);
+                roots.iter().any(|root| key.starts_with(root))
+            }).take(MAX_PATHS.saturating_sub(pending.len())));
         }
-        self.clipboard_preview.pending.extend(items);
         self.show_clipboard_path();
     }
 
@@ -297,6 +320,26 @@ mod tests {
         assert!(preview.is_own_write(Some(12)));
         assert!(!preview.is_own_write(Some(13)));
         assert!(!preview.is_own_write(None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_links_cannot_escape_the_library() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let library = root.join("remote");
+        std::fs::create_dir(&library).unwrap();
+        let outside = root.join("private.png");
+        std::fs::write(&outside, b"fixture").unwrap();
+        let link = library.join("link.png");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(probe_paths(
+            vec![display_path(&link), display_path(&library.join("../private.png"))],
+            &[library],
+            &mut HashSet::new(),
+            &mut HashSet::new(),
+            |_| true,
+        ).is_empty());
     }
 
     #[test]

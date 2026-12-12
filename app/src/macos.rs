@@ -14,6 +14,7 @@ unsafe extern "C" {
     fn gi_open_with(path: *const c_char) -> bool;
     fn gi_associate() -> bool;
     fn gi_register_file_open();
+    fn gi_navigation(view: *mut c_void, mask: u32);
     fn gi_take_open_files(
         append: unsafe extern "C" fn(*mut c_void, i32, *const c_char),
         ctx: *mut c_void,
@@ -122,6 +123,22 @@ pub fn take_open_files() -> Vec<(i32, PathBuf)> {
     let mut paths = Vec::new();
     unsafe { gi_take_open_files(append, (&mut paths as *mut Vec<(i32, PathBuf)>).cast()) };
     paths
+}
+
+pub fn sync_navigation(window: &crate::MainWindow) {
+    use slint::ComponentHandle;
+    let app = window.global::<crate::App>();
+    let mask = if crate::ui::drop_files::navigation_ready(window) {
+        u32::from(app.get_can_go_back())
+            | (u32::from(app.get_can_go_forward()) << 1)
+            | (u32::from(app.get_can_go_up()) << 2)
+    } else {
+        0
+    };
+    if let Some(view) = ns_view(window.window()) {
+        // AppKit stores only a weak reference to the owning window.
+        unsafe { gi_navigation(view, mask) };
+    }
 }
 
 pub fn take_menu_actions() -> Vec<i32> {

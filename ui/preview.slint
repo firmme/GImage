@@ -218,10 +218,16 @@ export component PreviewPage inherits Rectangle {
     property <bool> useful-detail: !App.preview-fit-mode && App.preview-w > 0
         && max(root.source-w, root.source-h) > App.preview-base-edge
         && App.preview-zoom * App.dpi-scale * max(root.source-w, root.source-h) > App.preview-base-edge * 1.08;
+    property <length> canvas-x: canvas.absolute-position.x;
+    property <length> canvas-y: canvas.absolute-position.y;
+    changed canvas-x => { App.preview-canvas-x = root.canvas-x; }
+    changed canvas-y => { App.preview-canvas-y = root.canvas-y; }
     property <length> canvas-w: canvas.width;
     property <length> canvas-h: canvas.height;
 
     init => {
+        App.preview-canvas-x = root.canvas-x;
+        App.preview-canvas-y = root.canvas-y;
         App.preview-canvas-w = canvas.width;
         App.preview-canvas-h = canvas.height;
     }
@@ -325,8 +331,9 @@ export component PreviewPage inherits Rectangle {
                     }
                     double-clicked => { if (!App.preview-video) { App.preview-toggle-fit(); } }
                     scroll-event(event) => {
-                        if (App.preview-video || event.delta-y == 0px) { return reject; }
-                        App.preview-zoom-at(App.preview-zoom * (event.delta-y > 0px ? 1.16 : 0.86), self.mouse-x, self.mouse-y);
+                        if (App.preview-video || event.delta-y == 0px || abs(event.delta-x) > abs(event.delta-y)) { return reject; }
+                        let step = App.macos ? min(0.16, abs(event.delta-y) / 360px) : 0.16;
+                        App.preview-zoom-at(App.preview-zoom * (event.delta-y > 0px ? 1 + step : 1 / (1 + step)), self.mouse-x, self.mouse-y);
                         return accept;
                     }
                 }

@@ -235,7 +235,7 @@ export component TitleBar inherits Rectangle {
         padding-right: 6px;
         padding-top: 4px;
         padding-bottom: 4px;
-        spacing: 3px;
+        spacing: root.width < 1050px ? 2px : 3px;
 
         if App.macos && !App.fullscreen: MacWindowControls {
             maximized: root.maximized;
@@ -243,7 +243,7 @@ export component TitleBar inherits Rectangle {
             minimize-clicked => { root.minimize(); }
             maximize-clicked => { root.maximize(); }
         }
-        WindowMoveArea {
+        if !root.browser-actions || root.width >= 1050px: WindowMoveArea {
             width: App.windows || App.macos ? 34px : 30px;
             enabled: !App.fullscreen;
             Image {
@@ -268,15 +268,15 @@ export component TitleBar inherits Rectangle {
         }
         if !App.fullscreen: ToolboxTrigger {}
         if App.page <= 1 && !App.fullscreen: IconButton {
-            icon: "previous"; tip: "后退 · Alt+←"; enabled: App.can-go-back;
+            icon: "previous"; tip: App.macos ? "后退 · ⌘[" : "后退 · Alt+←"; enabled: App.can-go-back;
             clicked => { App.folder-navigation("back"); }
         }
         if App.page <= 1 && !App.fullscreen: IconButton {
-            icon: "next"; tip: "前进 · Alt+→"; enabled: App.can-go-forward;
+            icon: "next"; tip: App.macos ? "前进 · ⌘]" : "前进 · Alt+→"; enabled: App.can-go-forward;
             clicked => { App.folder-navigation("forward"); }
         }
         if App.page <= 1 && !App.fullscreen: IconButton {
-            icon: "arrow-up"; tip: "上一级 · Alt+↑"; enabled: App.can-go-up;
+            icon: "arrow-up"; tip: App.macos ? "上一级 · ⌘↑" : "上一级 · Alt+↑"; enabled: App.can-go-up;
             clicked => { App.folder-navigation("up"); }
         }
         if App.page <= 1 && !App.fullscreen: IconButton {
@@ -304,7 +304,7 @@ export component TitleBar inherits Rectangle {
             property <bool> showing-search: root.browser-actions && App.search-active;
             property <string> path-tip: self.showing-search ? self.text
                 : App.page == 0 ? (App.inbox-path != "" ? App.inbox-path : App.folder-path) : App.page < 3 ? App.sel-path : "";
-            min-width: 65px;
+            min-width: root.width < 1050px ? 40px : 65px;
             horizontal-stretch: 1;
             text: self.showing-search ? (App.search-loading || App.scanning ? "搜索中：[" : "搜索结果：[") + App.search-expression + "]"
                 : App.page == 0 ? (App.has-browser-source ? App.folder-name : "素材库")
@@ -321,7 +321,7 @@ export component TitleBar inherits Rectangle {
         }
 
         if root.browser-actions: SearchBox {
-            width: 266px;
+            width: clamp(root.width - 865px, 150px, 266px);
         }
         if root.browser-actions: Segmented {
             width: 136px;

@@ -830,3 +830,57 @@ pub fn wallpaper(_: &crate::core::AppCore, _: &gimage_core::RgbaImage) -> Result
 pub fn print(_: &gimage_core::RgbaImage, _: &str, _: usize) -> Result<bool, String> {
     Err("当前系统不支持打印".into())
 }
+
+// A remote display change can bypass the platform's interactive resize limits.
+// Recheck the live size after the resize burst, outside the native event callback.
+pub fn guard_size<C: slint::ComponentHandle + 'static>(
+    component: &C,
+    timer: &slint::Timer,
+    event: &slint::winit_030::winit::event::WindowEvent,
+    minimum: (f32, f32),
+) {
+    use slint::winit_030::{WinitWindowAccessor, winit::event::WindowEvent};
+    if !matches!(event, WindowEvent::Focused(true) | WindowEvent::Resized(_)
+        | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(false)) {
+        return;
+    }
+    let weak = component.as_weak();
+    let refresh = !matches!(event, WindowEvent::Resized(_));
+    timer.start(slint::TimerMode::SingleShot, std::time::Duration::from_millis(100), move || {
+        let Some(component) = weak.upgrade() else { return };
+        let window = component.window();
+        if !window.is_visible() || window.is_fullscreen() || window.is_minimized() {
+            return;
+        }
+        window.with_winit_window(|native| {
+            use slint::winit_030::winit::dpi::LogicalSize;
+            if native.is_minimized() == Some(true) || native.is_maximized() {
+                return;
+            }
+            let min = LogicalSize::new(minimum.0, minimum.1).to_physical::<u32>(native.scale_factor());
+            if refresh || corrected_size(native.inner_size(), min).is_some() {
+                native.set_min_inner_size(Some(min));
+                // AppKit can resize synchronously when applying the limit.
+                if let Some(size) = corrected_size(native.inner_size(), min) {
+                    let _ = native.request_inner_size(size);
+                }
+            }
+        });
+    });
+}
+
+use slint::winit_030::winit::dpi::PhysicalSize as WindowSize;
+
+fn corrected_size(size: WindowSize<u32>, min: WindowSize<u32>) -> Option<WindowSize<u32>> {
+    let target = WindowSize::new(size.width.max(min.width), size.height.max(min.height));
+    (target != size).then_some(target)
+}
+
+#[test]
+fn remote_resize_preserves_the_unaffected_axis_at_retina_scale() {
+    let min = WindowSize::new(1880, 1200);
+    assert_eq!(corrected_size(WindowSize::new(0, 0), min), Some(min));
+    assert_eq!(corrected_size(WindowSize::new(2048, 12), min), Some(WindowSize::new(2048, 1200)));
+    assert_eq!(corrected_size(WindowSize::new(12, 1400), min), Some(WindowSize::new(1880, 1400)));
+    assert_eq!(corrected_size(min, min), None);
+}

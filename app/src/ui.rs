@@ -782,6 +782,7 @@ impl UiState {
 
     #[cfg(target_os = "macos")]
     pub fn handle_macos_menu_actions(&mut self) {
+        crate::macos::sync_navigation(&self.ui);
         let actions = crate::macos::take_menu_actions();
         if actions.is_empty() {
             return;
@@ -814,6 +815,10 @@ impl UiState {
                 }
                 15 => self.ui.invoke_toggle_fullscreen(),
                 16 => app.invoke_check_updates(),
+                20..=22 if drop_files::navigation_ready(&self.ui) => {
+                    let command = match tag { 20 => "back", 21 => "forward", _ => "up" };
+                    app.invoke_folder_navigation(command.into());
+                }
                 _ => {}
             }
         }
@@ -1787,7 +1792,9 @@ impl UiState {
                 settings
                     .library_roots
                     .retain(|root| display_path(root) != path.as_str());
-                self.save_libraries(settings);
+                if self.save_libraries(settings) {
+                    self.clear_clipboard_previews();
+                }
             }
             PendingConfirm::Update(update) => self.download_update(update),
             PendingConfirm::SaveEdit => self.save_edit(),
@@ -2244,6 +2251,15 @@ impl UiState {
             forward!(on_confirm_accepted, invoke_confirm_accepted);
             forward!(on_confirm_discarded, invoke_confirm_discarded);
             forward!(on_confirm_canceled, invoke_confirm_canceled);
+            use slint::winit_030::{EventResult, WinitWindowAccessor};
+            let weak = window.as_weak();
+            let size_timer = slint::Timer::default();
+            window.window().on_winit_window_event(move |_, event| {
+                if let Some(window) = weak.upgrade() {
+                    crate::native::guard_size(&window, &size_timer, event, (window.get_minimum_w(), window.get_minimum_h()));
+                }
+                EventResult::Propagate
+            });
             self.settings_window = Some(window);
         }
         let window = self.settings_window.as_ref().unwrap();

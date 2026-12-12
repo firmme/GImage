@@ -268,11 +268,26 @@ static void open_urls(__unused id delegate, __unused SEL command, __unused NSApp
     }
 }
 
-@interface GIMenuTarget : NSObject
+static __weak NSWindow *browserWindow;
+static unsigned navigationMask;
+
+void gi_navigation(void *view, unsigned mask) {
+    browserWindow = ((__bridge NSView *)view).window;
+    navigationMask = mask;
+}
+
+static bool canNavigate(NSInteger tag) {
+    return browserWindow && browserWindow.isKeyWindow && (navigationMask & (1u << (tag - 20)));
+}
+
+@interface GIMenuTarget : NSObject <NSMenuItemValidation>
 @property NSMutableArray<NSNumber *> *pending;
 - (void)menuAction:(NSMenuItem *)sender;
 @end
 @implementation GIMenuTarget
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    return item.tag < 20 || item.tag > 22 || canNavigate(item.tag);
+}
 - (void)menuAction:(NSMenuItem *)sender {
     [self.pending addObject:@(sender.tag)];
 }
@@ -347,6 +362,13 @@ static void install_main_menu(NSApplication *app) {
     add_menu_action(viewMenu, @"切换全屏", 15, @"f", NSEventModifierFlagCommand | NSEventModifierFlagControl);
     viewItem.submenu = viewMenu;
 
+    NSMenuItem *go = [bar addItemWithTitle:@"前往" action:nil keyEquivalent:@""];
+    NSMenu *navigation = [[NSMenu alloc] initWithTitle:@"前往"];
+    add_menu_action(navigation, @"后退", 20, @"[", NSEventModifierFlagCommand);
+    add_menu_action(navigation, @"前进", 21, @"]", NSEventModifierFlagCommand);
+    add_menu_action(navigation, @"上一级", 22, @"\uF700", NSEventModifierFlagCommand);
+    go.submenu = navigation;
+
     // Window menu
     NSMenuItem *winItem = [bar addItemWithTitle:@"窗口" action:nil keyEquivalent:@""];
     NSMenu *winMenu = [[NSMenu alloc] initWithTitle:@"窗口"];
@@ -378,6 +400,51 @@ void gi_register_file_open(void) {
     menu_target = [GIMenuTarget new];
     menu_target.pending = [NSMutableArray new];
     attach_file_open(NSApp);
+    // Winit merges touch and momentum phases. Inspect them separately so a
+    // single flick cannot consume two history entries.
+    __block CGFloat dx = 0, dy = 0;
+    __block BOOL horizontal = NO, vertical = NO, fired = NO;
+    __block NSTimeInterval last = 0;
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskScrollWheel | NSEventMaskSwipe
+        handler:^NSEvent *(NSEvent *event) {
+            if (!browserWindow || event.window != browserWindow || !browserWindow.isKeyWindow ||
+                (event.modifierFlags & (NSEventModifierFlagShift | NSEventModifierFlagControl |
+                    NSEventModifierFlagOption | NSEventModifierFlagCommand)) || NSEvent.pressedMouseButtons) {
+                return event;
+            }
+            if (event.type == NSEventTypeSwipe) {
+                if (fabs(event.deltaX) <= fabs(event.deltaY)) return event;
+                NSInteger tag = event.deltaX > 0 ? 20 : 21;
+                if (!canNavigate(tag)) return event;
+                [menu_target.pending addObject:@(tag)];
+                return nil;
+            }
+            if (!event.hasPreciseScrollingDeltas) return event;
+            if (event.momentumPhase != NSEventPhaseNone) return horizontal ? nil : event;
+            if (event.phase == NSEventPhaseBegan || event.phase == NSEventPhaseMayBegin ||
+                event.timestamp - last > 0.25) {
+                dx = dy = 0;
+                horizontal = vertical = fired = NO;
+            }
+            last = event.timestamp;
+            if (event.phase == NSEventPhaseEnded || event.phase == NSEventPhaseCancelled)
+                return horizontal ? nil : event;
+            if (vertical || (!horizontal && !(navigationMask & 3))) return event;
+            dx += event.scrollingDeltaX;
+            dy += fabs(event.scrollingDeltaY);
+            if (!horizontal) {
+                if (dy >= 6 && fabs(dx) < dy * 1.6) vertical = YES;
+                if (fabs(dx) < 6 || fabs(dx) < dy * 1.6)
+                    return fabs(dx) > dy ? nil : event;
+                horizontal = YES;
+            }
+            if (!fired && fabs(dx) >= 64) {
+                fired = YES;
+                NSInteger tag = dx > 0 ? 20 : 21;
+                if (canNavigate(tag)) [menu_target.pending addObject:@(tag)];
+            }
+            return nil;
+        }];
     [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationWillFinishLaunchingNotification
         object:nil queue:nil usingBlock:^(NSNotification *notification) {
             attach_file_open(notification.object);

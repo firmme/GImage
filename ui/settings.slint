@@ -306,8 +306,7 @@ component SettingsPage inherits Rectangle {
                                     }
                                 }
                                 SettingRow {
-                                    label: "缩略图生成尺寸";
-                                    hint: "最长边像素，浏览网格尺寸不变";
+                                    label: "缩略图最长边";
                                     Segmented {
                                         options: ["160 px", "320 px", "640 px"];
                                         current: App.settings-thumb-px <= 160 ? 0 : App.settings-thumb-px >= 640 ? 2 : 1;
@@ -326,12 +325,11 @@ component SettingsPage inherits Rectangle {
                                 title: "扫描与性能";
                                 SettingRow {
                                     label: "显示子目录中的素材";
-                                    hint: "仅影响「子素材」，目录统计包含全部层级";
+                                    hint: "目录统计始终包含所有层级";
                                     AppToggle { checked <=> App.settings-recursive; }
                                 }
                                 SettingRow {
-                                    label: "显示隐藏文件";
-                                    hint: "显示具有隐藏属性或以「.」开头的文件和目录";
+                                    label: "显示隐藏文件和目录";
                                     AppToggle { checked <=> App.settings-hidden; }
                                 }
                                 SettingRow {
@@ -349,8 +347,8 @@ component SettingsPage inherits Rectangle {
                             sec-library := SettingsSection {
                                 title: "资源库";
                                 SettingRow {
-                                    label: "从剪贴板识别远程路径";
-                                    hint: "窗口切回前台时读取剪贴板并提示可预览的路径";
+                                    label: "预览剪贴板中的远程路径";
+                                    hint: "切回窗口时读取，仅限已添加的远程资源库";
                                     AppToggle { checked <=> App.settings-clipboard-path-previews; }
                                 }
                                 for library in App.libraries: SettingRow {
@@ -599,8 +597,10 @@ export component SettingsWindow inherits Window {
     icon: App.native-window-icon;
     preferred-width: 820px;
     preferred-height: 560px;
-    min-width: 680px;
-    min-height: 460px;
+    out property <length> minimum-w: 680px;
+    out property <length> minimum-h: 460px;
+    min-width: root.minimum-w;
+    min-height: root.minimum-h;
     no-frame: true;
     resize-border-width: 6px;
     background: Theme.bg;

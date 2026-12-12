@@ -65,8 +65,10 @@ export component MainWindow inherits Window {
     resize-border-width: root.window-maximized || App.fullscreen ? 0px : 6px;
     preferred-width: 1360px;
     preferred-height: 860px;
-    min-width: 940px;
-    min-height: 600px;
+    out property <length> minimum-w: 940px;
+    out property <length> minimum-h: 600px;
+    min-width: root.minimum-w;
+    min-height: root.minimum-h;
     background: Theme.bg;
     default-font-family: Theme.font;
     default-font-size: 13px;
@@ -101,7 +103,8 @@ export component MainWindow inherits Window {
             }
             if (App.inbox-move-open && event.text == Key.Escape) { App.inbox-folder-move-choice(0); return accept; }
             if (App.confirm-open || App.export-open || App.inbox-move-open) { return reject; }
-            if (App.smb-open && event.text == Key.Escape) {
+            if (App.smb-open) {
+                if (event.text != Key.Escape) { return reject; }
                 if (!App.smb-pending) { App.smb-open = false; }
                 return accept;
             }

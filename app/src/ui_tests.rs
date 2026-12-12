@@ -2407,3 +2407,22 @@ fn animated_preview_advances_and_does_not_overwrite_the_next_still_image() {
     }
     assert_eq!((app.get_preview_w(), app.get_preview_h()), (20, 16));
 }
+
+#[test]
+fn minimum_width_keeps_navigation_search_and_window_controls_visible() {
+    let window = window();
+    let app = window.global::<App>();
+    app.set_folder_path("/素材".into());
+    window.window().set_size(PhysicalSize::new(940, 600));
+    slint::platform::update_timers_and_animations();
+    for mac in [true, false] {
+        app.set_windows(!mac);
+        app.set_macos(mac);
+        for label in ["搜索素材", "功能菜单", "关闭", if mac { "后退 · ⌘[" } else { "后退 · Alt+←" }] {
+            let item = ElementHandle::find_by_accessible_label(&window, label).next().unwrap();
+            let x = item.absolute_position().x;
+            let width = item.size().width;
+            assert!(x >= 0. && width > 0. && x + width <= 940., "{label} at {x}, width {width}, mac={mac}");
+        }
+    }
+}

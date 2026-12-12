@@ -121,19 +121,7 @@ impl BoxInput {
         let app = window.global::<App>();
         // Native box selection runs before Slint dispatches clicks. Let popups
         // and dialogs handle both halves of a click over the grid.
-        let overlay_open = app.get_toolbox_open()
-            || app.get_search_open()
-            || app.get_card_size_open()
-            || app.get_transfer_open()
-            || app.get_confirm_open()
-            || app.get_export_open()
-            || app.get_inbox_move_open()
-            || app.get_smb_open()
-            || !app.get_file_rename().is_empty()
-            || WindowInner::from_pub(window.window())
-                .active_popups()
-                .iter()
-                .any(|popup| !matches!(popup.window_kind, WindowKind::ToolTip));
+        let overlay_open = overlay_open(window);
         if overlay_open && self.start.take().is_some() {
             app.set_box_visible(false);
         }
@@ -320,6 +308,73 @@ fn clear_drop(app: &App<'_>) {
     app.set_drop_is_folder(false);
 }
 
+fn overlay_open(window: &MainWindow) -> bool {
+    let app = window.global::<App>();
+    app.get_toolbox_open()
+        || app.get_search_open()
+        || app.get_card_size_open()
+        || app.get_transfer_open()
+        || app.get_confirm_open()
+        || app.get_export_open()
+        || app.get_inbox_move_open()
+        || app.get_smb_open()
+        || !app.get_file_rename().is_empty()
+        || WindowInner::from_pub(window.window())
+            .active_popups()
+            .iter()
+            .any(|popup| !matches!(popup.window_kind, WindowKind::ToolTip))
+        || !app.get_tree_rename().is_empty()
+        || app.get_toolbar_menu_open()
+}
+
+pub(crate) fn navigation_ready(window: &MainWindow) -> bool {
+    let app = window.global::<App>();
+    app.get_page() <= 1 && !app.get_drop_active() && !app.get_box_visible() && !overlay_open(window)
+}
+
+#[derive(Default)]
+struct NavigationInput {
+    cursor: Option<(f32, f32)>,
+}
+
+impl NavigationInput {
+    fn handle(&mut self, window: &MainWindow, scale: f64, event: &WindowEvent) -> bool {
+        use slint::winit_030::winit::event::{ElementState, MouseButton};
+        let app = window.global::<App>();
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                let point = position.to_logical::<f32>(scale);
+                self.cursor = Some((point.x, point.y));
+            }
+            WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false) => self.cursor = None,
+            WindowEvent::MouseInput { state: ElementState::Pressed,
+                button: button @ (MouseButton::Back | MouseButton::Forward), .. }
+                if navigation_ready(window) => {
+                app.invoke_folder_navigation(if *button == MouseButton::Back { "back" } else { "forward" }.into());
+                return true;
+            }
+            WindowEvent::PinchGesture { .. } | WindowEvent::DoubleTapGesture { .. }
+                if app.get_page() == 1 && !app.get_preview_video() && navigation_ready(window) => {
+                let Some((x, y)) = self.cursor else { return false };
+                let x = x - app.get_preview_canvas_x();
+                let y = y - app.get_preview_canvas_y();
+                if !(0.0..app.get_preview_canvas_w()).contains(&x)
+                    || !(0.0..app.get_preview_canvas_h()).contains(&y) { return false; }
+                if let WindowEvent::PinchGesture { delta, .. } = event {
+                    if delta.is_finite() && *delta != 0.0 {
+                        app.invoke_preview_zoom_at(app.get_preview_zoom() * delta.clamp(-1.0, 1.0).exp() as f32, x, y);
+                    }
+                } else {
+                    app.invoke_preview_toggle_fit();
+                }
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
 pub fn wire(window: &MainWindow, queue: ActionQueue) -> Rc<RefCell<DragInput>> {
     let pending = Rc::new(RefCell::new(Vec::new()));
     let timer = slint::Timer::default();
@@ -329,7 +384,15 @@ pub fn wire(window: &MainWindow, queue: ActionQueue) -> Rc<RefCell<DragInput>> {
     let selection = RefCell::new(BoxInput::default());
     let drag = Rc::new(RefCell::new(DragInput::default()));
     let input = Rc::clone(&drag);
+    let size_timer = slint::Timer::default();
+    let mut navigation = NavigationInput::default();
     window.window().on_winit_window_event(move |native, event| {
+        if let Some(window) = window_ref.upgrade() {
+            crate::native::guard_size(&window, &size_timer, event, (window.get_minimum_w(), window.get_minimum_h()));
+            if navigation.handle(&window, f64::from(native.scale_factor()), event) {
+                return EventResult::PreventDefault;
+            }
+        }
         if let WindowEvent::Focused(active) = *event {
             push(&queue, move |state| state.clipboard_window_focus(active));
         }
@@ -371,23 +434,6 @@ pub fn wire(window: &MainWindow, queue: ActionQueue) -> Rc<RefCell<DragInput>> {
                     let app = window.global::<App>();
                     app.set_drop_highlight("".into());
                     app.set_drop_browser_area(false);
-                }
-                #[cfg(windows)]
-                WindowEvent::MouseInput {
-                    state: slint::winit_030::winit::event::ElementState::Pressed,
-                    button:
-                        button @ (slint::winit_030::winit::event::MouseButton::Back
-                        | slint::winit_030::winit::event::MouseButton::Forward),
-                    ..
-                } => {
-                    let command = if *button == slint::winit_030::winit::event::MouseButton::Back {
-                        "back"
-                    } else {
-                        "forward"
-                    };
-                    window
-                        .global::<App>()
-                        .invoke_folder_navigation(command.into());
                 }
                 _ => {}
             }
@@ -867,6 +913,60 @@ mod tests {
     use slint::platform::{PointerEventButton, WindowEvent as UiEvent};
     use slint::winit_030::winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
     use slint::{ComponentHandle, LogicalPosition, ModelRc, PhysicalSize, VecModel};
+
+    #[test]
+    fn side_buttons_navigate_once_and_respect_dialogs_and_renaming() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = MainWindow::new().unwrap();
+        let app = window.global::<App>();
+        let mut input = super::NavigationInput::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.on_folder_navigation(move |command| tx.send(command.to_string()).unwrap());
+        let mut send = |state, button| input.handle(&window, 1.0, &WindowEvent::MouseInput {
+            state, button, device_id: DeviceId::dummy(),
+        });
+        assert!(send(ElementState::Pressed, MouseButton::Back));
+        assert!(!send(ElementState::Released, MouseButton::Back));
+        assert!(send(ElementState::Pressed, MouseButton::Forward));
+        app.set_smb_open(true);
+        assert!(!send(ElementState::Pressed, MouseButton::Back));
+        app.set_smb_open(false);
+        app.set_tree_rename("folder".into());
+        assert!(!send(ElementState::Pressed, MouseButton::Back));
+        app.set_tree_rename("".into());
+        app.set_page(2);
+        assert!(!send(ElementState::Pressed, MouseButton::Back));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["back", "forward"]);
+    }
+
+    #[test]
+    fn pinch_uses_canvas_coordinates_and_ignores_sidebar_and_video() {
+        use slint::winit_030::winit::event::TouchPhase;
+        i_slint_backend_testing::init_no_event_loop();
+        let window = MainWindow::new().unwrap();
+        let app = window.global::<App>();
+        app.set_page(1);
+        app.set_preview_w(800);
+        app.set_preview_h(600);
+        app.set_preview_canvas_x(200.);
+        app.set_preview_canvas_y(40.);
+        app.set_preview_canvas_w(800.);
+        app.set_preview_canvas_h(600.);
+        let mut input = super::NavigationInput::default();
+        let device_id = DeviceId::dummy();
+        let pinch = WindowEvent::PinchGesture { device_id, delta: 0.1, phase: TouchPhase::Moved };
+        input.cursor = Some((50., 100.));
+        assert!(!input.handle(&window, 2., &pinch));
+        input.handle(&window, 2., &WindowEvent::CursorMoved { device_id, position: (1200., 680.).into() });
+        let before = app.get_preview_zoom();
+        assert!(input.handle(&window, 2., &pinch));
+        assert!(app.get_preview_zoom() > before);
+        assert_eq!((app.get_preview_pan_x(), app.get_preview_pan_y()), (0., 0.));
+        assert!(input.handle(&window, 2., &WindowEvent::DoubleTapGesture { device_id }));
+        assert!(app.get_preview_fit_mode());
+        app.set_preview_video(true);
+        assert!(!input.handle(&window, 2., &pinch));
+    }
 
     #[test]
     fn pointer_drag_switches_feedback_between_allowed_and_blocked_targets() {
