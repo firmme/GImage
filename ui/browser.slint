@@ -696,6 +696,12 @@ component FolderPane inherits Rectangle {
         content-height: root.rows * root.row-height;
         horizontal-scrollbar-policy: always-off;
         vertical-scrollbar-policy: always-off;
+        property <int> restore-serial: App.folder-restore-serial;
+        changed restore-serial => {
+            self.content-y = -clamp(App.folder-restore-offset, 0px, max(0px, self.content-height - self.visible-height));
+            root.report();
+            App.folder-viewport(root.first-visible, root.end-visible);
+        }
         property <int> reveal-index: App.reveal-folder-index;
         changed reveal-index => {
             if (self.reveal-index >= 0) {
@@ -966,6 +972,11 @@ export component BrowserPage inherits Rectangle {
                         changed visible-height => { self.report-box-grid(); }
                         changed card-width => { self.report-box-grid(); }
                         changed row-height => { self.report-box-grid(); }
+                        property <int> restore-serial: App.file-restore-serial;
+                        changed restore-serial => {
+                            self.content-y = -clamp(App.file-restore-offset, 0px, max(0px, self.content-height - self.visible-height));
+                            self.report-box-grid();
+                        }
                         property <int> sequence: App.reveal-sequence;
                         function reveal() {
                             let top = App.reveal-top;
@@ -1050,6 +1061,12 @@ export component BrowserPage inherits Rectangle {
                         property <int> current-page: App.page;
                         changed current-page => {
                             if (self.current-page == 0) { self.report-viewport(); }
+                        }
+                        property <int> restore-serial: App.file-restore-serial;
+                        changed restore-serial => {
+                            self.content-y = -clamp(App.file-restore-offset, 0px, max(0px, App.grid-rows.length * self.row-height - self.visible-height));
+                            self.report-box-grid();
+                            self.report-viewport();
                         }
                         property <int> reveal-index: App.reveal-grid-index;
                         changed reveal-index => {

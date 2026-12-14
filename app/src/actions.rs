@@ -104,7 +104,8 @@ fn publish_folder_snapshot(
     let folder_sort = settings.folder_sorts.get(path).copied().unwrap_or_default();
     crate::util::sort_directories(&mut children, folder_sort);
     let has_direct_media = files.iter().any(|file| {
-        file.path.parent() == Some(scan_root)
+        crate::util::strip_root_relative(&file.path, scan_root)
+            .is_some_and(|relative| relative.components().count() == 1)
             && (show_hidden_assets || !settings.hidden_assets.contains(&file.path))
     });
     let descendants = show_folder_descendants(!children.is_empty(), has_direct_media);
@@ -289,7 +290,7 @@ fn spawn_scan(
                         .count() as u64;
                     let max_image_depth = cached_files
                         .iter()
-                        .filter_map(|file| file.path.strip_prefix(&scan_root).ok())
+                        .filter_map(|file| crate::util::strip_root_relative(&file.path, &scan_root))
                         .map(|relative| relative.components().count().saturating_sub(1))
                         .max()
                         .unwrap_or(0);
@@ -318,6 +319,33 @@ fn spawn_scan(
                 }
             }
 
+            // Render the first few SMB levels before traversing a potentially huge share.
+            // This provisional index is additive: it cannot remove deeper cached assets.
+            if crate::util::is_remote_directory(&path) && !cancel.is_cancelled() {
+                let options = gimage_catalog::ScanOptions {
+                    recursive: true, include_hidden: settings.include_hidden,
+                    max_depth: 3, max_files: 2048,
+                };
+                if let Ok(mut first) = gimage_catalog::scan_folder(&path, &options, &cancel, |_| {})
+                    && !first.canceled && !cancel.is_cancelled() && core.is_current(generation) {
+                    first.truncated = true;
+                    let indexed = {
+                        let mut catalog = open_catalog(&core);
+                        if !core.is_current(generation) { return; }
+                        catalog.sync_scan(folder_id, &first)
+                            .and_then(|_| catalog.indexed_folder_files(folder_id))
+                    };
+                    if let Ok(files) = indexed {
+                        let scan_root = first.scope.as_ref().map_or(path.as_path(), |(root, _)| root.as_path());
+                        let _ = publish_folder_snapshot(
+                            &core, &path, scan_root, folder_id, generation, &sort, &filter,
+                            display_depth, &settings, show_hidden_assets, page_size, &files,
+                            false, true,
+                        );
+                    }
+                }
+            }
+            if cancel.is_cancelled() || !core.is_current(generation) { return; }
             let options = gimage_catalog::ScanOptions {
                 recursive: true,
                 include_hidden: settings.include_hidden,
@@ -402,7 +430,7 @@ fn spawn_scan(
                 page_size,
                 files,
                 true,
-                false,
+                !output.is_complete(),
             ) {
                 Ok(()) => {
                     if !core.is_current(generation) {

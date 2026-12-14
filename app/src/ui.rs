@@ -885,6 +885,7 @@ impl UiState {
             return;
         }
         let path = path.canonicalize().unwrap_or(path);
+        let restore_loaded = self.begin_directory_scroll(Some(&path));
         self.drop_request = self.drop_request.wrapping_add(1);
         if record { self.record_folder(&path, new_root); }
         else { self.locate_library(&path); self.sync_navigation(); }
@@ -954,7 +955,7 @@ impl UiState {
             app.set_can_load_more(false);
             app.set_grid_rows(ModelRc::new(self.browser.rows.clone()));
         }
-        self.generation = actions::begin_folder_scan(&self.core, path, self.browser.sort.clone(), self.browser.filter.clone(), self.ui.global::<App>().get_show_hidden_assets(), new_root, 0);
+        self.generation = actions::begin_folder_scan(&self.core, path, self.browser.sort.clone(), self.browser.filter.clone(), self.ui.global::<App>().get_show_hidden_assets(), new_root, restore_loaded);
         self.start_scan_task();
         self.page = 0;
         if let Some(app) = self.app() { app.set_page(0); }
@@ -965,6 +966,7 @@ impl UiState {
         self.refresh_inbox_browser();
         self.drain_events();
         let now = Instant::now();
+        self.finish_directory_scroll_restore(now);
         self.tick_animated_preview(now);
         self.tick_conversion(now);
         self.tick_rename(now);
@@ -1255,6 +1257,7 @@ impl UiState {
                 }
                 app.set_show_descendants(descendants);
                 self.update_folder_card_preferences();
+                self.queue_directory_scroll_restore();
                 self.request_visible_thumbnails();
                 if let Some(session) = self.core.current_session() {
                     let current_sort = self.core.settings.read().folder_sorts.get(&session.path).copied().unwrap_or_default();
@@ -1337,6 +1340,8 @@ impl UiState {
                     app.set_loading_more(false);
                 }
                 if offset == 0 {
+                    self.queue_directory_scroll_restore();
+                self.request_visible_thumbnails();
                     let id = self.ui.global::<App>().get_search_hit_id();
                     if id >= 0 { self.show_search_hits(id); }
                     self.restore_navigation_preview(generation);
@@ -2947,9 +2952,14 @@ pub fn wire(ui: &MainWindow, queue: ActionQueue) {
     }
     {
         let queue = Rc::clone(&queue);
+        let ui = ui.as_weak();
         app.on_folder_viewport(move |first, end| {
+            let Some(ui) = ui.upgrade() else { return; };
+            let visit = ui.global::<App>().get_browser_visit();
             push(&queue, move |s| {
-                s.set_folder_viewport(first.max(0) as usize..end.max(first).max(0) as usize);
+                if s.ui.global::<App>().get_browser_visit() == visit {
+                    s.set_folder_viewport(first.max(0) as usize..end.max(first).max(0) as usize);
+                }
             });
         });
     }
@@ -2975,9 +2985,13 @@ pub fn wire(ui: &MainWindow, queue: ActionQueue) {
     }
     {
         let queue = Rc::clone(&queue);
+        let ui = ui.as_weak();
         app.on_browser_viewport(move |first, end| {
+            let Some(ui) = ui.upgrade() else { return; };
+            let visit = ui.global::<App>().get_browser_visit();
             push(&queue, move |s| {
-                if s.page == 0 && s.ui.global::<App>().get_browser_layout() == 0 {
+                let app = s.ui.global::<App>();
+                if s.page == 0 && app.get_browser_layout() == 0 && app.get_browser_visit() == visit {
                     s.update_thumbnail_viewport(first.max(0) as usize..end.max(first).max(0) as usize);
                 }
             });
@@ -3264,4 +3278,105 @@ mod update_dialog_tests {
         assert!(!app.get_confirm_in_settings());
         assert!(ElementHandle::find_by_accessible_label(&ui, "下载并更新").next().is_some());
     }
+    fn browser_fixture() -> (tempfile::TempDir, Arc<AppCore>, MainWindow, UiState, ActionQueue) {
+        let temp = tempfile::tempdir().unwrap();
+        let (events, event_rx) = crossbeam_channel::unbounded();
+        let (thumbs, thumb_rx) = crossbeam_channel::bounded(8);
+        let (renders, _render_rx) = crossbeam_channel::unbounded();
+        let (probes, _probe_rx) = crossbeam_channel::unbounded();
+        let core = Arc::new(AppCore::new(
+            Arc::new(gimage_engine::RustImageEngine::new(Default::default())),
+            Arc::new(gimage_cache::ThumbnailCache::new(temp.path().join("cache"), 24 << 20).unwrap()),
+            gimage_catalog::Catalog::open_in_memory().unwrap(), Settings::default(),
+            events, event_rx, thumbs, renders, probes, temp.path().to_owned(),
+        ));
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(slint::PhysicalSize::new(1200, 750));
+        ui.show().unwrap();
+        let state = UiState::new(Arc::clone(&core), &ui);
+        let queue: ActionQueue = Default::default();
+        wire(&ui, Rc::clone(&queue));
+        crate::thumbnails::spawn_thumbnail_workers(Arc::clone(&core), thumb_rx, 2);
+        (temp, core, ui, state, queue)
+    }
+
+    fn browser_wait(state: &mut UiState, queue: &ActionQueue, timeout: Duration, mut done: impl FnMut(&UiState) -> bool) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            for _ in 0..32 {
+                let action = queue.borrow_mut().pop_front();
+                if let Some(action) = action { action(state); } else { break; }
+            }
+            state.tick();
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
+            if done(state) { return; }
+            if Instant::now() >= deadline {
+                let app = state.ui.global::<App>();
+                panic!("browser timed out: folders={} with_sources={} with_cover={} folder_viewport={:?} entries={} thumb={} viewport={:?} scroll={}",
+                    state.browser.folder_covers.len(), state.browser.folder_covers.iter().filter(|c|!c.sources.is_empty()).count(),
+                    app.get_child_folders().iter().filter(|c| c.covers.iter().any(|cover| cover.size().width > 0)).count(),
+                    state.browser.visible_folders, state.browser.entries.len(), state.browser.entries.iter().filter(|e|e.thumb.is_some()).count(),
+                    state.browser.visible_rows, app.get_file_grid_scroll());
+            }
+            std::thread::sleep(Duration::from_millis(12));
+        }
+    }
+
+    #[test]
+    fn browser_directory_scroll_is_not_shared_and_is_restored_on_return() {
+        let (temp, _core, ui, mut state, queue) = browser_fixture();
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        let pixels = image::RgbaImage::from_pixel(8, 8, image::Rgba([40, 60, 90, 255]));
+        for path in [&a, &b] {
+            std::fs::create_dir(path).unwrap();
+            for i in 0..100 { pixels.save(path.join(format!("{i:03}.png"))).unwrap(); }
+        }
+        let app = ui.global::<App>();
+        let scroll = || app.get_file_grid_scroll();
+        let loaded = |s: &UiState| s.browser.entries.len() == 100 && !app.get_scanning();
+        state.open_folder_visit(a.clone(), false, true);
+        browser_wait(&mut state, &queue, Duration::from_secs(12), loaded);
+        app.set_file_restore_offset(750.);
+        app.set_file_restore_serial(app.get_file_restore_serial().wrapping_add(1));
+        browser_wait(&mut state, &queue, Duration::from_secs(12), |_| scroll() < -650.);
+        let saved = scroll();
+        println!("stored first folder position {saved}");
+        state.open_folder_visit(b, false, true);
+        browser_wait(&mut state, &queue, Duration::from_secs(12), loaded);
+        assert!(scroll().abs() < 2., "new path inherited scroll: {}", scroll());
+        browser_wait(&mut state, &queue, Duration::from_secs(12), |s| s.browser.entries[0].thumb.is_some());
+        state.open_folder_visit(a, false, true);
+        browser_wait(&mut state, &queue, Duration::from_secs(12), |s| loaded(s) && (scroll()-saved).abs() < 2.);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn browser_readonly_smb_cold_folder_cover_and_directory_switch() {
+        let Some(path) = std::env::var_os("GIMAGE_TEST_SMB").map(PathBuf::from) else { return; };
+        let (_temp, core, ui, mut state, queue) = browser_fixture();
+        ui.window().set_size(slint::PhysicalSize::new(1920, 1200));
+        let app = ui.global::<App>();
+        let started = Instant::now();
+        state.open_folder_visit(path, false, true);
+        let first = std::cell::Cell::new(0);
+        let count = || app.get_child_folders().iter().filter(|c| c.covers.iter().any(|cover| cover.size().width > 0)).count();
+        browser_wait(&mut state, &queue, Duration::from_secs(25), |s| {
+            if first.get()==0 && !s.browser.folder_covers.is_empty() { first.set(started.elapsed().as_millis()); }
+            count()>=2
+        });
+        let covers = count();
+        let scanned = !app.get_scanning();
+        let child = state.browser.folder_covers.iter().find(|c| {
+            c.sources.iter().any(|entry| !entry.format.is_video() && entry.path.parent()==Some(c.source_path.as_path()))
+        }).map(|c|c.source_path.clone()).expect("SMB fixture needs a directory with directly supported images");
+        println!("SMB first folders in {} ms, {} decoded covers in {} ms, full scan complete={scanned}",first.get(),covers,started.elapsed().as_millis());
+        state.open_folder_visit(child, false, true);
+        browser_wait(&mut state, &queue, Duration::from_secs(25), |s| s.browser.entries.iter().any(|e| e.thumb.is_some()));
+        assert!(app.get_file_grid_scroll().abs() < 2.);
+        if let Some(token)=core.scan_cancel.lock().as_ref() { token.cancel(); }
+        println!("SMB switch loaded file thumbnails with top-of-folder viewport, without preview");
+    }
+
 }

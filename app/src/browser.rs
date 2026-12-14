@@ -104,7 +104,18 @@ pub(super) enum GridItem {
     Asset(i64),
 }
 
+#[derive(Clone, Copy, Default)]
+struct DirectoryScroll {
+    files: f32,
+    folders: f32,
+    loaded: u32,
+}
+
 pub(super) struct BrowserState {
+    directory_scroll: std::collections::VecDeque<((String, i32), DirectoryScroll)>,
+    restore_file_scroll: Option<f32>,
+    restore_folder_scroll: Option<f32>,
+    scroll_restore_due: Option<Instant>,
     pub(super) rows: Rc<VecModel<GridRow>>,
     pub(super) folder_covers: Vec<FolderCovers>,
     pub(super) child_folder_model: Rc<VecModel<ChildFolder>>,
@@ -141,6 +152,10 @@ pub(super) struct BrowserState {
 impl BrowserState {
     pub(super) fn new(sort: SortSpec) -> Self {
         Self {
+            directory_scroll: Default::default(),
+            restore_file_scroll: None,
+            restore_folder_scroll: None,
+            scroll_restore_due: None,
             rows: Rc::new(VecModel::from(Vec::<GridRow>::new())),
             folder_covers: Vec::new(),
             child_folder_model: Rc::new(VecModel::default()),
@@ -276,6 +291,99 @@ impl UiState {
         }
     }
 
+    fn directory_scroll_key(&self, path: &std::path::Path) -> (String, i32) {
+        let path = display_path(path);
+        let path = if cfg!(windows) { path.to_lowercase() } else { path };
+        (path, self.ui.global::<App>().get_browser_layout())
+    }
+
+    pub(super) fn remember_directory_scroll(&mut self) {
+        let Some(session) = self.core.current_session().filter(|s| s.temporary_catalog.is_none()) else { return; };
+        let app = self.ui.global::<App>();
+        if session.generation != self.generation || app.get_search_active() { return; }
+        let key = self.directory_scroll_key(&session.path);
+        let mut saved = self.browser.directory_scroll.iter().find(|(k, _)| k == &key)
+            .map(|(_, saved)| *saved).unwrap_or_default();
+        let file_offset = (-app.get_file_grid_scroll()).max(0.);
+        let folder_offset = (-app.get_child_scroll()).max(0.);
+        if (self.browser.restore_file_scroll.is_none() || file_offset > 0.) && !self.browser.entries.is_empty() {
+            saved.files = file_offset;
+            saved.loaded = self.browser.loaded;
+        }
+        if (self.browser.restore_folder_scroll.is_none() || folder_offset > 0.)
+            && !self.browser.folder_covers.is_empty() && app.get_file_grid_prefix() == 0 {
+            saved.folders = folder_offset;
+        }
+        self.browser.directory_scroll.retain(|(k, _)| k != &key);
+        self.browser.directory_scroll.push_back((key, saved));
+        if self.browser.directory_scroll.len() > 96 { self.browser.directory_scroll.pop_front(); }
+    }
+
+    pub(super) fn begin_directory_scroll(&mut self, path: Option<&std::path::Path>) -> u32 {
+        self.remember_directory_scroll();
+        let saved = path.map(|path| self.directory_scroll_key(path)).and_then(|key|
+            self.browser.directory_scroll.iter().find(|(k, _)| k == &key).map(|(_, saved)| *saved)
+        ).unwrap_or_default();
+        let app = self.ui.global::<App>();
+        app.set_browser_visit(app.get_browser_visit().wrapping_add(1));
+        app.set_reveal_grid_index(-1);
+        app.set_reveal_folder_index(-1);
+        app.set_reveal_top(0.);
+        app.set_reveal_height(0.);
+        self.browser.visible_rows = 0..0;
+        self.browser.visible_folders = 0..0;
+        self.restore_scroll_offset(false, 0.);
+        self.restore_scroll_offset(true, 0.);
+        self.browser.scroll_restore_due = None;
+        self.browser.restore_file_scroll = (saved.files > 0.).then_some(saved.files);
+        self.browser.restore_folder_scroll = (saved.folders > 0.).then_some(saved.folders);
+        saved.loaded
+    }
+
+    fn restore_scroll_offset(&self, folder: bool, offset: f32) {
+        let app = self.ui.global::<App>();
+        if folder {
+            app.set_child_scroll(-offset);
+            app.set_folder_restore_offset(offset);
+            app.set_folder_restore_serial(app.get_folder_restore_serial().wrapping_add(1));
+        } else {
+            app.set_file_grid_scroll(-offset);
+            app.set_file_restore_offset(offset);
+            app.set_file_restore_serial(app.get_file_restore_serial().wrapping_add(1));
+        }
+    }
+
+    pub(super) fn queue_directory_scroll_restore(&mut self) {
+        if self.browser.scroll_restore_due.is_none()
+            && ((self.browser.restore_file_scroll.is_some() && !self.browser.entries.is_empty())
+                || (self.browser.restore_folder_scroll.is_some() && !self.browser.folder_covers.is_empty())) {
+            // Model arrival can mount a new ScrollView. Apply after it has
+            // measured the first page, and not to the previous view instance.
+            self.browser.scroll_restore_due = Some(Instant::now() + Duration::from_millis(40));
+        }
+    }
+
+    pub(super) fn finish_directory_scroll_restore(&mut self, now: Instant) {
+        if self.page != 0 || !self.browser.scroll_restore_due.is_some_and(|due| now >= due) { return; }
+        self.browser.scroll_restore_due = None;
+        let prefix = self.ui.global::<App>().get_file_grid_prefix();
+        if !self.browser.folder_covers.is_empty() && prefix == 0
+            && let Some(offset) = self.browser.restore_folder_scroll.take() {
+            if self.ui.global::<App>().get_child_scroll() >= 0. {
+                self.restore_scroll_offset(true, offset);
+            }
+        } else if prefix > 0 {
+            self.browser.restore_folder_scroll = None;
+        }
+        if !self.browser.entries.is_empty()
+            && let Some(offset) = self.browser.restore_file_scroll.take() {
+            if self.ui.global::<App>().get_file_grid_scroll() >= 0. {
+                self.restore_scroll_offset(false, offset);
+            }
+        }
+        self.request_visible_thumbnails();
+    }
+
     pub(super) fn rebuild_rows(&mut self) {
         let columns = self.browser.columns.max(1);
         let app = self.ui.global::<App>();
@@ -329,7 +437,7 @@ impl UiState {
         if self.ui.global::<App>().get_search_active() { return; }
         let len = self.browser.folder_covers.len();
         let range = match &self.browser.visible_folders {
-            range if *range == (0..0) => 0..len.min(24),
+            range if *range == (0..0) || range.start > len => 0..len.min(24),
             range => range.start.min(len)..range.end.min(len),
         };
         let px = self.core.settings.read().thumbnail_px;
@@ -622,7 +730,8 @@ impl UiState {
     }
 
     pub(super) fn thumbnail_rows(&self) -> Range<usize> {
-        if self.browser.visible_rows.is_empty() { 0..4 } else { self.browser.visible_rows.clone() }
+        let rows = &self.browser.visible_rows;
+        if rows.is_empty() || rows.start >= self.browser.rows.row_count() { 0..4 } else { rows.clone() }
     }
 
     pub(super) fn request_visible_thumbnails(&mut self) {
@@ -1363,6 +1472,8 @@ impl UiState {
         if !refresh {
             return;
         }
+        self.browser.visible_rows = 0..0;
+        self.restore_scroll_offset(false, 0.);
         self.query_view();
         self.ui.global::<App>().set_selected_child_folder(display.into());
     }

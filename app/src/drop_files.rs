@@ -862,6 +862,7 @@ impl UiState {
     }
 
     pub(super) fn show_temporary_browser(&mut self, mut session: FolderSession, items: Vec<ImageMeta>, inbox: bool) {
+        self.begin_directory_scroll(None);
         if let Some(cancel) = self.core.scan_cancel.lock().take() {
             cancel.cancel();
         }
