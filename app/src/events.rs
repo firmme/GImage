@@ -125,6 +125,7 @@ pub enum AppEvent {
         generation: u64,
         error: String,
     },
+    ThumbnailCacheHit,
     Thumbnail {
         request: crate::core::ThumbRequest,
         result: Result<std::sync::Arc<RgbaImage>, String>,

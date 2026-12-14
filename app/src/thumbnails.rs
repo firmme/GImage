@@ -10,6 +10,13 @@ use crate::events::{AppEvent, RenderKind};
 use crate::preview_buffer::PREVIEW_EDGE;
 use crate::util::{FileVersion, file_version, pixel_buffer};
 
+pub const DISPLAY_EDGES: [u32; 6] = [320, 512, 640, 768, 1024, 1536];
+
+pub fn fallback_edges(px: u32, base: u32) -> impl Iterator<Item = u32> {
+    std::iter::once(base).chain(DISPLAY_EDGES.into_iter().rev()
+        .filter(move |&edge| edge < px && edge > base))
+}
+
 /// Thumbnail workers are intentionally few: decoding is CPU/memory heavy and
 /// each wakeup pulls from the latest deduplicated viewport.
 pub fn spawn_thumbnail_workers(core: Arc<AppCore>, rx: Receiver<()>, count: usize) {
@@ -44,7 +51,6 @@ fn thumb_worker(core: Weak<AppCore>, rx: Receiver<()>, disk: Sender<CacheWrite>)
         let Some(request) = core.take_thumbnail() else { continue };
         if !core.is_current(request.generation)
             || request.cache_epoch != core.cache.epoch()
-            || request.px != core.settings.read().thumbnail_px
         {
             core.finish_thumbnail(&request, false);
             continue;
@@ -55,7 +61,20 @@ fn thumb_worker(core: Weak<AppCore>, rx: Receiver<()>, disk: Sender<CacheWrite>)
             request.mtime_ns,
             request.px,
         );
-        let (image, generated) = match core.cache.get(&key) {
+        let cached = core.cache.get(&key);
+        let base = core.settings.read().thumbnail_px;
+        if cached.is_none() && request.px > base {
+            let mut fallback = key.clone();
+            for edge in fallback_edges(request.px, base) {
+                fallback.max_edge = edge;
+                if core.cache.get_memory(&fallback).is_some() { break; }
+                if core.cache.get(&fallback).is_some() {
+                    core.emit(AppEvent::ThumbnailCacheHit);
+                    break;
+                }
+            }
+        }
+        let (image, generated) = match cached {
             Some(image) => (image, false),
             None => match if gimage_core::ImageFormat::from_media_path(&request.path).is_some_and(|format| format.is_video()) {
                 crate::video::thumbnail(&request.path, request.px)

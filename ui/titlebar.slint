@@ -1,6 +1,6 @@
 import { Theme } from "theme.slint";
 import { App } from "state.slint";
-import { AppButton, AppSlider, IconButton, MacWindowControls, Segmented } from "widgets.slint";
+import { AppButton, AppToggle, AppSlider, IconButton, MacWindowControls, Segmented } from "widgets.slint";
 import { SearchBox } from "search.slint";
 import { IconMenu } from "context.slint";
 import { Icon } from "icons.slint";
@@ -98,7 +98,8 @@ component ToolbarPopover inherits Rectangle {
 }
 
 component ToolboxTrigger inherits ToolbarPopover {
-    width: 90px;
+    in property <bool> icons-only;
+    width: icons-only ? 34px : 90px;
     trigger-hovered: trigger.hovered;
     panel-hovered <=> App.toolbox-panel-hovered;
     open <=> App.toolbox-open;
@@ -109,7 +110,8 @@ component ToolboxTrigger inherits ToolbarPopover {
     opening => { App.card-size-open = false; }
 
     trigger := AppButton {
-        compact: true; text: "工具箱"; icon: "grid"; ghost: true;
+        compact: true; text: root.icons-only ? "" : "工具箱"; icon: root.icons-only ? "convert" : "grid"; ghost: true;
+        accessible-label: "工具箱";
         active: App.page == 5 || App.page == 6 || App.toolbox-open;
         clicked => { root.toggle-pin(); }
     }
@@ -160,20 +162,37 @@ component CardSizeTrigger inherits ToolbarPopover {
 
     trigger := IconButton {
         icon: App.card-size-level < 3 ? "tiles-small" : App.card-size-level < 6 ? "tiles-medium" : "tiles-large";
-        accessible-label: "素材显示大小";
+        accessible-label: "视图"; tip: "视图";
         active: App.card-size-open;
         clicked => { root.toggle-pin(); }
     }
 }
 
+component ViewToggle inherits Rectangle {
+    in property <string> label;
+    in-out property <bool> checked;
+    out property <bool> hovered: hit.has-hover;
+    height: 32px;
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-checked: root.checked;
+    accessible-action-default => { root.checked = !root.checked; }
+    Text { text: root.label; color: Theme.text; vertical-alignment: center; }
+    AppToggle { x: parent.width - self.width; y: 5px; checked: root.checked; }
+    hit := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.checked = !root.checked; }
+    }
+}
+
 export component CardSizePanel inherits Rectangle {
     width: 216px;
-    height: 66px;
+    height: 144px;
     border-radius: Theme.radius;
     border-width: 1px;
     border-color: Theme.border-strong;
     background: Theme.elevated;
-    property <bool> hovered: surface.has-hover || slider.hovered || slider.dragging;
+    property <bool> hovered: surface.has-hover || slider.hovered || slider.dragging || names.hovered || compact.hovered;
     property <bool> pinned: App.card-size-pinned;
     changed hovered => { App.card-size-hovered = self.hovered; }
     changed pinned => { if (self.pinned) { keys.focus(); } }
@@ -182,7 +201,7 @@ export component CardSizePanel inherits Rectangle {
         key-pressed(event) => {
             if (event.text == Key.Escape) { App.card-size-open = false; return accept; }
             if (event.text == Key.LeftArrow || event.text == Key.RightArrow) {
-                App.card-size-level = clamp(App.card-size-level + (event.text == Key.LeftArrow ? -1 : 1), 0, 8);
+                App.card-size-level = clamp(App.card-size-level + (event.text == Key.LeftArrow ? -1 : 1), 0, 12);
                 return accept;
             }
             return reject;
@@ -194,18 +213,20 @@ export component CardSizePanel inherits Rectangle {
         padding: 10px;
         spacing: 2px;
         HorizontalLayout {
-            Text { text: "素材显示大小"; color: Theme.text; font-size: 13px; }
+            Text { text: "缩略图尺寸"; color: Theme.text; font-size: 13px; }
             Rectangle { horizontal-stretch: 1; }
-            Text { text: "\{App.card-size-level + 1} / 9"; color: Theme.text-muted; font-size: 12px; }
+            Text { text: "\{App.card-size / 1px} px"; color: Theme.text-muted; font-size: 12px; }
         }
         slider := AppSlider {
             value: App.card-size-level;
             min-value: 0;
-            max-value: 8;
+            max-value: 12;
             step: 1;
             changed(value) => { App.card-size-level = round(value); }
             reset => { self.value = 4; App.card-size-level = 4; }
         }
+        names := ViewToggle { label: "隐藏文件名"; checked <=> App.hide-filenames; }
+        compact := ViewToggle { label: "紧凑布局"; checked <=> App.compact-layout; }
     }
 }
 
@@ -214,6 +235,7 @@ export component TitleBar inherits Rectangle {
     callback minimize();
     callback maximize();
     property <bool> browser-actions: App.page == 0 && App.has-browser-source;
+    property <bool> overflow-actions: root.browser-actions && root.width < 1240px;
     property <bool> preview-actions: App.page == 1 && App.preview-id >= 0;
     property <bool> image-tools: root.preview-actions && !App.preview-video && !App.sel-missing;
 
@@ -260,13 +282,14 @@ export component TitleBar inherits Rectangle {
         }
         AppButton {
             compact: true;
-            text: "浏览";
+            text: root.browser-actions && root.width < 1050px ? "" : "浏览";
+            accessible-label: "浏览";
             icon: "grid";
             ghost: true;
             active: App.page <= 1;
             clicked => { App.page-requested(0); }
         }
-        if !App.fullscreen: ToolboxTrigger {}
+        if !App.fullscreen: ToolboxTrigger { icons-only: root.browser-actions && root.width < 1050px; }
         if App.page <= 1 && !App.fullscreen: IconButton {
             icon: "previous"; tip: App.macos ? "后退 · ⌘[" : "后退 · Alt+←"; enabled: App.can-go-back;
             clicked => { App.folder-navigation("back"); }
@@ -321,7 +344,7 @@ export component TitleBar inherits Rectangle {
         }
 
         if root.browser-actions: SearchBox {
-            width: clamp(root.width - 865px, 150px, 266px);
+            width: clamp(root.width - (root.width < 1050px ? 790px : root.width < 1160px ? 878px : 1042px), 136px, 266px);
         }
         if root.browser-actions: Segmented {
             width: 136px;
@@ -335,12 +358,28 @@ export component TitleBar inherits Rectangle {
             tip: App.sort-descending ? "当前降序 · 切换升序" : "当前升序 · 切换降序";
             clicked => { App.sort-changed(App.sort-index, !App.sort-descending); }
         }
+        if root.browser-actions && root.width < 1160px: HorizontalLayout {
+            for label[index] in ["网格", "瀑布流", "等高拼贴"]: IconButton {
+                side: 27px;
+                icon: index == 0 ? "grid" : index == 1 ? "masonry" : "justified";
+                tip: label;
+                active: App.browser-layout == index;
+                clicked => { App.layout-changed(index); App.focus-grid += 1; }
+            }
+        }
+        if root.browser-actions && root.width >= 1160px: Segmented {
+            width: 174px;
+            emphasized-selection: true;
+            options: ["网格", "瀑布流", "等高拼贴"];
+            current: App.browser-layout;
+            changed(index) => { App.layout-changed(index); App.focus-grid += 1; }
+        }
         if root.browser-actions: CardSizeTrigger {}
-        if App.page == 0: IconButton {
+        if App.page == 0 && !root.overflow-actions: IconButton {
             icon: "folder"; tip: "打开目录"; clicked => { App.open-folder(); }
         }
 
-        if !App.fullscreen || App.active-tasks > 0: IconButton {
+        if (!App.fullscreen && !root.overflow-actions) || App.active-tasks > 0: IconButton {
             icon: "tasks";
             tip: App.active-tasks > 0 ? "\{App.active-tasks} 个任务运行中" : "任务";
             active: App.page == 3;
@@ -350,13 +389,13 @@ export component TitleBar inherits Rectangle {
             changed open => { App.toolbar-menu-open = self.open; }
             width: 32px;
             menu-width: 220px;
-            shown-count: 4 + (App.updater-available ? 1 : 0) + (App.page != 0 || App.fullscreen ? 1 : 0) + (App.fullscreen && App.active-tasks == 0 ? 1 : 0) + (root.preview-actions ? (App.preview-video ? 2 : 4) : App.page == 2 ? 1 : 0)
+            shown-count: 4 + (App.updater-available ? 1 : 0) + (App.page != 0 || App.fullscreen || root.overflow-actions ? 1 : 0) + ((App.fullscreen || root.overflow-actions) && App.active-tasks == 0 ? 1 : 0) + (root.preview-actions ? (App.preview-video ? 2 : 4) : App.page == 2 ? 1 : 0)
                 + (root.image-tools ? (App.native-tools ? 2 : 1) : 0) - (App.native-tools ? 0 : 1 + (root.preview-actions && !App.preview-video ? 1 : 0))
                 + (App.page == 2 && App.edit-dirty ? 1 : 0)
                 + (root.browser-actions ? 2 + (App.scanning ? 0 : 1) : 0);
             commands: [
                 { label: "打开素材", icon: "image", action: "open-image", shown: true },
-                { label: "打开目录", icon: "folder", action: "open-folder", shown: App.page != 0 || App.fullscreen },
+                { label: "打开目录", icon: "folder", action: "open-folder", shown: App.page != 0 || App.fullscreen || root.overflow-actions },
                 { label: App.native-tools ? "用其他应用打开" : "使用默认应用打开", icon: "external", action: "open-with", shown: root.preview-actions, divider: true },
                 { label: App.macos ? "在访达中显示" : App.windows ? "在资源管理器中显示" : "显示文件位置", icon: "folder", action: "reveal", shown: root.preview-actions },
                 { label: "编辑", icon: "edit", action: "edit", shown: root.image-tools, divider: true },
@@ -368,7 +407,7 @@ export component TitleBar inherits Rectangle {
                 { label: App.show-hidden-assets ? "仅显示正常素材" : "显示已隐藏素材", icon: "eye", action: "hidden-assets", shown: root.browser-actions },
                 { label: "重新扫描", icon: "refresh", action: "refresh", shown: root.browser-actions && !App.scanning },
                 { label: Theme.dark ? "切换浅色主题" : "切换深色主题", icon: "theme", action: "theme", shown: true, divider: true },
-                { label: "任务", icon: "tasks", action: "tasks", shown: App.fullscreen && App.active-tasks == 0 },
+                { label: "任务", icon: "tasks", action: "tasks", shown: (App.fullscreen || root.overflow-actions) && App.active-tasks == 0 },
                 { label: "检查更新", icon: "refresh", action: "check-updates", shown: App.updater-available },
                 { label: "设置", icon: "settings", action: "settings", shown: true },
                 { label: "文件关联", icon: "link", action: "association", shown: App.native-tools },

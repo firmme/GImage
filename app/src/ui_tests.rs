@@ -128,6 +128,13 @@ fn hovering_truncated_names_displays_the_full_name_in_each_browser_pane() {
     assert!(has_tooltip(), "long file name on the grid");
     move_to(at_bottom("short.png"));
     assert!(!has_tooltip(), "short file name on the grid");
+    let before = app.get_file_row_height();
+    app.set_hide_filenames(true);
+    app.set_compact_layout(true);
+    move_to(at_bottom(&image_name));
+    move_to(at_bottom("short.png"));
+    assert!(has_tooltip(), "hidden short names remain available");
+    assert_eq!(app.get_file_row_height(), before - 32.);
     move_to(at_bottom(&folder_name));
     assert!(has_tooltip(), "long folder name in the tree");
 
@@ -182,13 +189,13 @@ fn file_inspector_fits_short_details_and_scrolls_long_exif_from_the_top() {
 }
 
 #[test]
-fn card_size_hover_panel_exposes_nine_distinct_card_widths() {
+fn card_size_hover_panel_exposes_thirteen_distinct_card_widths() {
     use std::time::Duration;
 
     let window = window();
     let app = window.global::<App>();
     app.set_folder_path("D:\\Media".into());
-    let trigger = ElementHandle::find_by_accessible_label(&window, "素材显示大小").next().unwrap();
+    let trigger = ElementHandle::find_by_accessible_label(&window, "视图").next().unwrap();
     let top = trigger.absolute_position();
     window.window().dispatch_event(WindowEvent::PointerMoved {
         position: LogicalPosition::new(top.x + 10.0, top.y + 10.0),
@@ -199,13 +206,15 @@ fn card_size_hover_panel_exposes_nine_distinct_card_widths() {
     let start = slider.absolute_position();
     let width = slider.size().width;
     let mut sizes = Vec::new();
-    for level in 0..=8 {
-        let x = (width * level as f32 / 8.0).clamp(1.0, width - 1.0);
+    for level in 0..=12 {
+        let x = (width * level as f32 / 12.0).clamp(1.0, width - 1.0);
         let at = LogicalPosition::new(start.x + x, start.y + slider.size().height / 2.0);
         pointer(&window, Button::Left, at, at);
         assert_eq!(app.get_card_size_level(), level);
         sizes.push(app.get_card_size());
     }
+    assert_eq!(sizes[4], 176.);
+    assert_eq!(&sizes[9..], &[256., 320., 400., 512.]);
     assert!(sizes.windows(2).all(|pair| pair[0] < pair[1]));
     window.window().dispatch_event(WindowEvent::PointerMoved {
         position: LogicalPosition::new(400.0, 350.0),
@@ -215,6 +224,17 @@ fn card_size_hover_panel_exposes_nine_distinct_card_widths() {
     assert!(!app.get_card_size_open());
     trigger.mock_single_click(Button::Left);
     assert!(app.get_card_size_pinned());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
+    for label in ["隐藏文件名", "紧凑布局"] {
+        let toggle = ElementHandle::find_by_accessible_label(&window, label).next().unwrap();
+        let p = toggle.absolute_position();
+        let at = LogicalPosition::new(p.x + toggle.size().width / 2., p.y + 16.);
+        pointer(&window, Button::Left, at, at);
+        assert!(if label == "隐藏文件名" { app.get_hide_filenames() } else { app.get_compact_layout() }, "{label} at {at:?}");
+    }
+    assert!(app.get_hide_filenames() && app.get_compact_layout());
+    assert_eq!(app.get_card_gap(), 3.);
+    assert_eq!(app.get_label_height(), 0.);
     let slider = ElementHandle::find_by_element_id(&window, "CardSizePanel::slider").next().unwrap();
     let start = slider.absolute_position();
     let at = LogicalPosition::new(start.x + 2.0, start.y + slider.size().height / 2.0);
@@ -224,7 +244,7 @@ fn card_size_hover_panel_exposes_nine_distinct_card_widths() {
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
     assert!(app.get_card_size_open());
     window.window().dispatch_event(WindowEvent::PointerReleased { position: outside, button: Button::Left });
-    assert_eq!(app.get_card_size_level(), 8);
+    assert_eq!(app.get_card_size_level(), 12);
     trigger.mock_single_click(Button::Left);
     assert!(!app.get_card_size_open());
 }
@@ -2337,6 +2357,39 @@ fn keyboard_navigation_keeps_focus_after_clicked_row_scrolls_out_of_listview() {
 }
 
 #[test]
+fn switching_layouts_reveals_a_selection_below_the_first_screen() {
+    let window = window();
+    let app = window.global::<App>();
+    app.set_folder_path("Media".into());
+    app.set_columns(4);
+    app.set_selected_id(81);
+    let rows = (0..30).map(|row| GridRow {
+        cells: ModelRc::new(VecModel::from((1..=4).map(|col| {
+            let id = row * 4 + col;
+            ImageCell { id, name: format!("item-{id}").into(), ..Default::default() }
+        }).collect::<Vec<_>>())),
+    }).collect::<Vec<_>>();
+    app.set_grid_rows(ModelRc::new(VecModel::from(rows)));
+    app.set_flow_height(6000.);
+    for (layout, y) in [(1, 3500.), (2, 1700.), (0, 0.)] {
+        app.set_browser_layout(layout);
+        app.set_placements(ModelRc::new(VecModel::from(vec![
+            crate::Placement { slot: 80, row: 20, col: 0, x: 0., y, w: 140., h: 160. }
+        ])));
+        app.set_reveal_grid_index(80);
+        app.set_reveal_top(y);
+        app.set_reveal_height(160.);
+        app.set_reveal_sequence(app.get_reveal_sequence() + 1);
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
+        let card = ElementHandle::find_by_accessible_label(&window, "item-81").next()
+            .unwrap_or_else(|| panic!("missing selection in layout {layout}"));
+        let top = card.absolute_position().y;
+        assert!(top >= app.get_file_grid_y() - 1. && top + card.size().height <= app.get_file_grid_y() + app.get_file_grid_height() + 1.,
+            "layout {layout}, card {top}, scroll {}", app.get_file_grid_scroll());
+    }
+}
+
+#[test]
 fn animated_preview_advances_and_does_not_overwrite_the_next_still_image() {
     use std::time::{Duration, Instant};
 
@@ -2409,6 +2462,24 @@ fn animated_preview_advances_and_does_not_overwrite_the_next_still_image() {
 }
 
 #[test]
+fn restored_maximum_view_starts_with_one_column_at_150_percent() {
+    i_slint_backend_testing::init_no_event_loop();
+    let window = MainWindow::new().unwrap();
+    let app = window.global::<App>();
+    app.set_card_size_level(12);
+    app.set_compact_layout(true);
+    app.set_hide_filenames(true);
+    app.set_browser_left_open(false);
+    app.set_browser_right_open(false);
+    app.set_folder_path("Media".into());
+    window.window().dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.5 });
+    window.window().set_size(PhysicalSize::new(1410, 1020));
+    window.show().unwrap();
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
+    assert_eq!(app.get_columns(), 1);
+}
+
+#[test]
 fn minimum_width_keeps_navigation_search_and_window_controls_visible() {
     let window = window();
     let app = window.global::<App>();
@@ -2418,7 +2489,7 @@ fn minimum_width_keeps_navigation_search_and_window_controls_visible() {
     for mac in [true, false] {
         app.set_windows(!mac);
         app.set_macos(mac);
-        for label in ["搜索素材", "功能菜单", "关闭", if mac { "后退 · ⌘[" } else { "后退 · Alt+←" }] {
+        for label in ["搜索素材", "显示搜索筛选", "视图", "功能菜单", "关闭", if mac { "后退 · ⌘[" } else { "后退 · Alt+←" }] {
             let item = ElementHandle::find_by_accessible_label(&window, label).next().unwrap();
             let x = item.absolute_position().x;
             let width = item.size().width;

@@ -1,12 +1,28 @@
 use super::*;
 
+#[path = "flow.rs"]
+mod flow;
+
 pub(super) struct Entry {
     pub meta: ImageMeta,
+    pub ratio: Option<f32>,
+    pub thumb_px: u32,
     pub thumb: Option<slint::Image>,
     pub state: i32,
     pub error: Option<String>,
     pub row: usize,
     pub col: usize,
+}
+
+impl Entry {
+    pub(super) fn remember_ratio(&mut self, w: u32, h: u32) -> bool {
+        if self.ratio.is_some() || w == 0 || h == 0
+            || (self.meta.width.unwrap_or(0) > 0 && self.meta.height.unwrap_or(0) > 0) {
+            return false;
+        }
+        self.ratio = Some(w as f32 / h as f32);
+        true
+    }
 }
 
 pub(super) struct FolderCovers {
@@ -101,6 +117,7 @@ pub(super) struct BrowserState {
     pub(super) loaded: u32,
     pub(super) loading_more: bool,
     pub(super) columns: usize,
+    pub(super) flow: flow::Flow,
     pub(super) visible_rows: Range<usize>,
     pub(super) selected: Option<i64>,
     selected_index: Option<usize>,
@@ -136,6 +153,7 @@ impl BrowserState {
             loaded: 0,
             loading_more: false,
             columns: 4,
+            flow: flow::Flow::default(),
             visible_rows: 0..0,
             selected: None,
             selected_index: None,
@@ -273,7 +291,9 @@ impl UiState {
             let slot = index + folder_count;
             entry.row = slot / columns;
             entry.col = slot % columns - folder_count.saturating_sub(entry.row * columns);
-            if !self.browser.visible_rows.contains(&entry.row) && entry.thumb.take().is_some() {
+            if self.browser.selected != Some(entry.meta.id)
+                && (app.get_browser_layout() != 0 || !self.browser.visible_rows.contains(&entry.row))
+                && entry.thumb.take().is_some() {
                 entry.state = 0;
             }
         }
@@ -294,7 +314,7 @@ impl UiState {
         self.browser.rows.set_vec(rows);
         app.set_file_grid_prefix(folder_count as i32);
         app.set_grid_rows(ModelRc::new(self.browser.rows.clone()));
-        self.request_visible_thumbnails();
+        self.rebuild_flow();
     }
 
     pub(super) fn refresh_row(&mut self, entry_index: usize) {
@@ -540,24 +560,49 @@ impl UiState {
     }
 
     fn collect_thumbnail(&mut self, index: usize, prefetch: bool, requests: &mut Vec<(ThumbRequest, ThumbTarget)>) {
+        let base = self.core.settings.read().thumbnail_px;
+        let app = self.ui.global::<App>();
+        let px = if !prefetch && app.get_card_size_level() > 8 {
+            let edge = self.browser.flow.edge(index + app.get_file_grid_prefix() as usize)
+                .unwrap_or_else(|| app.get_file_card_width().max(app.get_card_size()));
+            let physical = edge * self.ui.window().scale_factor();
+            crate::thumbnails::DISPLAY_EDGES.into_iter()
+                .find(|&size| size as f32 >= physical).unwrap_or(1536).max(base)
+        } else {
+            base
+        };
         let entry = &mut self.browser.entries[index];
-        if entry.state != 0 || entry.thumb.is_some() || entry.meta.missing { return; }
-        let px = self.core.settings.read().thumbnail_px;
+        if entry.state == 2 || entry.meta.missing || (entry.thumb.is_some() && entry.thumb_px >= px) {
+            return;
+        }
         let meta = &entry.meta;
         let key = gimage_cache::ThumbKey::for_path(&meta.path, meta.size_bytes, meta.modified_ns, px);
-        if let Some(image) = self.core.cache.get_memory(&key) {
+        let cached = self.core.cache.get_memory(&key).map(|image| (px, image)).or_else(|| {
+            if px == base || entry.thumb.is_some() { return None; }
+            let mut fallback = key.clone();
+            crate::thumbnails::fallback_edges(px, base).find_map(|edge| {
+                fallback.max_edge = edge;
+                self.core.cache.get_memory(&fallback).map(|image| (edge, image))
+            })
+        });
+        if let Some((quality, image)) = cached {
+            if entry.remember_ratio(image.width(), image.height()) && self.ui.global::<App>().get_browser_layout() != 0 {
+                self.browser.flow.defer_reflow();
+            }
             if !prefetch {
                 let image = to_slint_image(&image);
-                if self.browser.selected == Some(meta.id) {
+                if self.browser.selected == Some(entry.meta.id) {
                     self.ui.global::<App>().set_sel_thumb(image.clone());
                 }
+                entry.thumb_px = quality;
                 entry.thumb = Some(image);
                 entry.state = 1;
                 entry.error = None;
                 self.refresh_row(index);
             }
-            return;
+            if quality == px { return; }
         }
+        let meta = &self.browser.entries[index].meta;
         requests.push((ThumbRequest {
             generation: self.generation,
             cache_epoch: self.core.cache.epoch(),
@@ -566,6 +611,14 @@ impl UiState {
             mtime_ns: meta.modified_ns,
             px,
         }, ThumbTarget::Asset { id: meta.id, index }));
+    }
+
+    pub(super) fn thumbnail_visible(&self, index: usize) -> bool {
+        if self.ui.global::<App>().get_browser_layout() != 0 {
+            self.browser.flow.visible.binary_search(&index).is_ok()
+        } else {
+            self.thumbnail_rows().contains(&self.browser.entries[index].row)
+        }
     }
 
     pub(super) fn thumbnail_rows(&self) -> Range<usize> {
@@ -581,6 +634,17 @@ impl UiState {
         let mut requests = Vec::new();
         if let Some(index) = selected {
             self.collect_thumbnail(index, false, &mut requests);
+        }
+        if self.ui.global::<App>().get_browser_layout() != 0 {
+            for index in self.browser.flow.visible.clone() {
+                if Some(index) != selected { self.collect_thumbnail(index, false, &mut requests); }
+            }
+            self.collect_folder_covers(&mut requests);
+            for index in self.browser.flow.nearby.clone() {
+                if Some(index) != selected { self.collect_thumbnail(index, true, &mut requests); }
+            }
+            self.core.schedule_thumbnails(self.generation, requests);
+            return;
         }
         let entries = &self.browser.entries;
         let start = entries.partition_point(|entry| entry.row < rows.start);
@@ -953,6 +1017,7 @@ impl UiState {
             } else {
                 app.set_reveal_folder_index(-1);
                 app.set_reveal_grid_index(target as i32);
+                self.browser.flow.reveal(&app, target);
             }
         }
         if !folder_pane && target + columns >= mixed_grid_count { self.load_more(); }
@@ -1439,6 +1504,7 @@ impl UiState {
     pub(super) fn clear_browser_results(&mut self) {
         self.clear_browser_selection();
         self.browser.query_pending = false;
+        self.browser.flow = Default::default();
         self.browser.entries.clear();
         self.browser.loaded = 0;
         self.browser.total = 0;
@@ -1717,12 +1783,19 @@ mod tests {
         wait(&mut state, &|_| app.get_active_tasks() == 0);
         assert!(state.browser.entries.iter().filter(|e| (30..33).contains(&e.row)).all(|e| e.thumb.is_some()));
         assert!(app.get_sel_thumb().size().width > 0);
+        // A larger view keeps the current images in place while upgrading only this screen.
+        app.set_card_size_level(12);
+        state.request_visible_thumbnails();
+        assert!(state.browser.entries.iter().filter(|e| (30..33).contains(&e.row))
+            .all(|e| e.thumb.is_some() && e.thumb_px == 320));
+        wait(&mut state, &|s| s.browser.entries.iter().filter(|e| (30..33).contains(&e.row))
+            .all(|e| e.thumb_px == 512));
         // Repeat the jump with workers actively consuming the queue, on untouched rows.
         for row in [9, 18, 3, 14, 18] {
             state.update_thumbnail_viewport(row..row + 3);
         }
         wait(&mut state, &|_| app.get_active_tasks() == 0);
-        assert!(state.browser.entries.iter().filter(|e| (18..21).contains(&e.row)).all(|e| e.thumb.is_some()));
+        assert!(state.browser.entries.iter().filter(|e| (18..21).contains(&e.row)).all(|e| e.thumb.is_some() && e.thumb_px == 512));
         state.update_thumbnail_viewport(0..3);
         state.set_folder_viewport(0..2);
         wait(&mut state, &|_| app.get_active_tasks() == 0);
@@ -1765,7 +1838,7 @@ mod tests {
                     favorite: false,
                     missing: false,
                 },
-                thumb: None, state: 0, error: None, row: 0, col: 0,
+                ratio: None, thumb_px: 0, thumb: None, state: 0, error: None, row: 0, col: 0,
             });
         }
         let probe = |video_dimensions| AssetDetails {

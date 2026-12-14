@@ -231,6 +231,10 @@ impl UiState {
         theme.set_low_power(settings.low_power);
 
         app.set_page(0);
+        app.set_hide_filenames(settings.hide_filenames);
+        app.set_compact_layout(settings.compact_layout);
+        app.set_card_size_level(settings.card_size_level as i32);
+        app.set_browser_layout(settings.browser_layout as i32);
         app.set_sort_index(sort_index_from_key(settings.sort.key));
         app.set_sort_descending(matches!(
             settings.sort.direction,
@@ -901,6 +905,7 @@ impl UiState {
         self.core.update_settings(settings.clone());
         let _ = settings.save(&gimage_core::paths::settings_path());
 
+        self.browser.flow = Default::default();
         self.browser.entries.clear();
         self.browser.loaded = 0;
         self.browser.total = 0;
@@ -1003,6 +1008,9 @@ impl UiState {
         {
             self.pending_edit_render = None;
             self.edit_render_now();
+        }
+        if self.page == 0 && self.browser.flow.pending.is_some_and(|due| now >= due) {
+            self.rebuild_flow();
         }
         if let Some(due) = self.browser.pending_columns
             && now >= due
@@ -1286,11 +1294,11 @@ impl UiState {
                         previous.extend(self.browser.entries.drain(..).map(|entry| (entry.meta.id, entry)));
                     }
                     for meta in items {
-                        let (thumb, state, error) = previous.remove(&meta.id)
+                        let (thumb, state, error, ratio, thumb_px) = previous.remove(&meta.id)
                             .filter(|entry| entry.meta.path == meta.path && entry.meta.modified_ns == meta.modified_ns
                                 && entry.meta.size_bytes == meta.size_bytes && entry.meta.missing == meta.missing)
-                            .map_or((None, 0, None), |entry| (entry.thumb, entry.state, entry.error));
-                        self.browser.entries.push(Entry { meta, thumb, state, error, row: 0, col: 0 });
+                            .map_or((None, 0, None, None, 0), |entry| (entry.thumb, entry.state, entry.error, entry.ratio, entry.thumb_px));
+                        self.browser.entries.push(Entry { meta, thumb, thumb_px, ratio, state, error, row: 0, col: 0 });
                     }
                     self.rebuild_rows();
                     if offset == 0 && self.page == 0 {
@@ -1348,10 +1356,10 @@ impl UiState {
                     app.set_toast_error(true);
                 }
             }
+            AppEvent::ThumbnailCacheHit => self.request_visible_thumbnails(),
             AppEvent::Thumbnail { request, result } => {
                 let targets = self.core.finish_thumbnail(&request, result.is_err());
                 if request.generation != self.generation || request.cache_epoch != self.core.cache.epoch()
-                    || request.px != self.core.settings.read().thumbnail_px
                 {
                     return;
                 }
@@ -1370,12 +1378,21 @@ impl UiState {
                     let Some(entry) = self.browser.entries.get(index) else { continue };
                     if entry.meta.id != id || entry.meta.path != request.path { continue; }
                     let selected = self.browser.selected == Some(id);
-                    if self.page != 0 || (!selected && !self.thumbnail_rows().contains(&entry.row)) {
+                    if let Ok(image) = &result
+                        && self.browser.entries[index].remember_ratio(image.width(), image.height())
+                        && self.ui.global::<App>().get_browser_layout() != 0 {
+                        self.browser.flow.defer_reflow();
+                    }
+                    if self.page != 0 || (!selected && !self.thumbnail_visible(index)) {
                         continue;
                     }
                     let entry = &mut self.browser.entries[index];
+                    if entry.thumb.is_some() && (entry.thumb_px >= request.px || result.is_err()) {
+                        continue;
+                    }
                     match &result {
                         Ok(image) => {
+                            entry.thumb_px = request.px;
                             let image = to_slint_image(image);
                             entry.thumb = Some(image.clone());
                             entry.state = 1;
@@ -1393,6 +1410,11 @@ impl UiState {
             AppEvent::ProbeReady { id, info } => {
                 let Ok(info) = info else { return };
                 if let Some(entry) = self.browser.entries.iter_mut().find(|entry| entry.meta.id == id) {
+                    if self.ui.global::<App>().get_browser_layout() != 0
+                        && (entry.meta.width != Some(info.width) || entry.meta.height != Some(info.height)
+                            || entry.meta.orientation != info.orientation) {
+                        self.browser.flow.defer_reflow();
+                    }
                     entry.meta.width = Some(info.width);
                     entry.meta.height = Some(info.height);
                     entry.meta.orientation = info.orientation;
@@ -2352,6 +2374,7 @@ impl UiState {
         }
         match page {
             0 => {
+                self.flow_viewport();
                 self.request_visible_thumbnails();
             }
             1 => {
@@ -2932,9 +2955,29 @@ pub fn wire(ui: &MainWindow, queue: ActionQueue) {
     }
     {
         let queue = Rc::clone(&queue);
+        app.on_view_resized(move || push(&queue, |s| {
+            if s.page == 0 && s.ui.global::<App>().get_card_size_level() > 8 {
+                s.request_visible_thumbnails();
+            }
+        }));
+    }
+    {
+        let queue = Rc::clone(&queue);
+        app.on_view_changed(move || push(&queue, |s| s.change_view()));
+    }
+    {
+        let queue = Rc::clone(&queue);
+        app.on_layout_changed(move |index| push(&queue, move |s| s.change_layout(index)));
+    }
+    {
+        let queue = Rc::clone(&queue);
+        app.on_flow_viewport(move || push(&queue, |s| s.flow_viewport()));
+    }
+    {
+        let queue = Rc::clone(&queue);
         app.on_browser_viewport(move |first, end| {
             push(&queue, move |s| {
-                if s.page == 0 {
+                if s.page == 0 && s.ui.global::<App>().get_browser_layout() == 0 {
                     s.update_thumbnail_viewport(first.max(0) as usize..end.max(first).max(0) as usize);
                 }
             });

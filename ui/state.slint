@@ -18,6 +18,16 @@ export struct ImageCell {
     hidden: bool,
 }
 
+export struct Placement {
+    slot: int,
+    row: int,
+    col: int,
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+}
+
 export struct GridRow {
     /// At most `App.columns` entries.
     cells: [ImageCell],
@@ -202,7 +212,18 @@ export global App {
     in-out property <int> sort-index: 0;
     in-out property <bool> sort-descending: false;
     in-out property <int> card-size-level: 4;
-    out property <length> card-size: (108 + clamp(card-size-level, 0, 8) * 17) * 1px;
+    out property <length> card-size: (card-size-level <= 8 ? 108 + card-size-level * 17
+        : card-size-level == 9 ? 256 : card-size-level == 10 ? 320 : card-size-level == 11 ? 400 : 512) * 1px;
+    in-out property <bool> hide-filenames;
+    in-out property <bool> compact-layout;
+    out property <length> card-gap: compact-layout ? 3px : 8px;
+    out property <length> grid-padding: compact-layout ? 4px : 16px;
+    out property <length> label-height: hide-filenames ? 0px : 27px;
+    callback view-changed();
+    callback view-resized();
+    changed card-size-level => { view-changed(); }
+    changed hide-filenames => { view-changed(); }
+    changed compact-layout => { view-changed(); }
     in-out property <bool> card-size-open: false;
     in-out property <bool> card-size-pinned: false;
     in-out property <bool> card-size-hovered: false;
@@ -591,6 +612,14 @@ export global App {
     callback columns-changed(int);
     callback format-chip-clicked(string);
     callback load-more();
+    in-out property <int> browser-layout;
+    in-out property <[Placement]> placements;
+    in-out property <length> flow-height;
+    in-out property <length> reveal-top;
+    in-out property <length> reveal-height;
+    in-out property <int> reveal-sequence;
+    callback layout-changed(int);
+    callback flow-viewport();
     callback browser-viewport(int, int);
     callback cell-clicked(int, int);
     callback clear-marked();

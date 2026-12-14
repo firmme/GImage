@@ -42,7 +42,7 @@ component CardView inherits Rectangle {
         // Thumbnail area
         Rectangle {
             clip: true;
-            background: Theme.thumb-bg;
+            background: transparent;
             border-radius: 6px;
             vertical-stretch: 1;
 
@@ -98,7 +98,7 @@ component CardView inherits Rectangle {
 
         }
 
-        Rectangle { height: 27px; }
+        Rectangle { height: App.label-height; }
     }
 
     file-menu := FileMenu {
@@ -133,8 +133,8 @@ component CardView inherits Rectangle {
                         App.drag-files(root.cell.id);
                     }
                 }
-                if App.search-active && !App.search-loading: Tooltip {
-                    text: @markdown("\{App.search-hit-id == root.cell.id ? App.search-hit-text : ""}");
+                if App.hide-filenames || (App.search-active && !App.search-loading): Tooltip {
+                    text: @markdown("\{(App.hide-filenames ? root.cell.name + "\n" : "") + (App.search-active && App.search-hit-id == root.cell.id ? App.search-hit-text : "")}");
                 }
                 pointer-event(event) => {
                     if (event.kind == PointerEventKind.down) {
@@ -157,7 +157,7 @@ component CardView inherits Rectangle {
         }
     }
 
-    CardLabel {
+    if !App.hide-filenames: CardLabel {
         y: parent.height - self.height;
         width: parent.width;
         text: root.cell.name;
@@ -633,19 +633,19 @@ component GridRowView inherits Rectangle {
     in property <int> row-index;
     property <int> first-column-index: root.row-index * App.columns;
     property <int> folder-count: clamp(App.file-grid-prefix - root.first-column-index, 0, App.columns);
-    height: self.cell-width * 0.74 + 36px;
+    height: self.cell-width * 0.74 + 1px + App.label-height + App.card-gap;
 
     HorizontalLayout {
-        spacing: 8px;
+        spacing: App.card-gap;
         alignment: start;
         for column in root.folder-count: FolderCard {
             width: root.cell-width;
-            height: parent.height - 8px;
+            height: parent.height - App.card-gap;
             folder: App.child-folders[root.first-column-index + column];
         }
         for cell in root.row-data.cells: CardView {
             width: root.cell-width;
-            height: parent.height - 8px;
+            height: parent.height - App.card-gap;
             cell: cell;
             clicked(mode) => { App.cell-clicked(cell.id, mode); }
             double-clicked => { App.cell-double-clicked(cell.id); }
@@ -657,7 +657,7 @@ component GridRowView inherits Rectangle {
 component FolderPane inherits Rectangle {
     property <int> columns: max(1, App.columns);
     property <length> card-width: max(1px, min(App.card-size, folders.visible-width));
-    property <length> row-height: card-width * 0.74 + 36px;
+    property <length> row-height: card-width * 0.74 + 28px + App.card-gap;
     property <int> rows: ceil(App.child-folders.length / root.columns);
     property <length> maximum-pane-height: max(row-height, App.window-height * 0.7);
     height: App.show-descendants && App.child-pane-height > 0px
@@ -687,6 +687,7 @@ component FolderPane inherits Rectangle {
     changed pane-height => { root.report(); }
     changed scroll => { root.report(); }
     changed card-width => { root.report(); }
+    changed row-height => { root.report(); }
     changed columns => { root.report(); }
 
     folders := ScrollView {
@@ -707,10 +708,10 @@ component FolderPane inherits Rectangle {
         }
 
         for folder[index] in App.child-folders: FolderCard {
-            x: mod(index, root.columns) * (root.card-width + 8px);
+            x: mod(index, root.columns) * (root.card-width + App.card-gap);
             y: floor(index / root.columns) * root.row-height;
             width: root.card-width;
-            height: root.row-height - 8px;
+            height: root.row-height - App.card-gap;
             folder: folder;
         }
     }
@@ -798,8 +799,11 @@ export component BrowserPage inherits Rectangle {
 
     // Column count is derived from the available grid width and reported to
     // Rust, which re-chunks the row model.
-    property <int> cols: clamp(floor((grid-host.width - 40px + 8px) / (App.card-size + 8px)), 1, 12);
-    changed cols => {
+    property <int> cols: clamp(floor((grid-host.width - 2 * App.grid-padding - 8px + App.card-gap) / (App.card-size + App.card-gap)), 1, 12);
+    // A restored size can yield the same count before and after the first layout.
+    init => { root.sync-columns(); }
+    changed cols => { root.sync-columns(); }
+    function sync-columns() {
         if (App.columns != cols) {
             App.columns = cols;
             App.columns-changed(cols);
@@ -849,9 +853,9 @@ export component BrowserPage inherits Rectangle {
                     height: parent.height;
                     visible: App.page == 0;
                     spacing: 0;
-                    padding-left: 16px;
-                    padding-right: 16px;
-                    padding-top: 12px;
+                    padding-left: App.grid-padding;
+                    padding-right: App.grid-padding;
+                    padding-top: min(12px, App.grid-padding);
 
                     if !App.search-active && App.child-folders.length > 0 && App.file-grid-prefix == 0: FolderPane {}
                     if !App.search-active && App.show-descendants && App.child-folders.length > 0: SectionResize {
@@ -937,13 +941,87 @@ export component BrowserPage inherits Rectangle {
                         || (App.show-descendants && App.child-assets-collapsed): Rectangle { vertical-stretch: 1; }
                     if App.grid-rows.length > 0 && (App.search-active || !App.show-descendants || !App.child-assets-collapsed): Rectangle {
                       vertical-stretch: 1;
+                      if App.browser-layout != 0: Rectangle {
+                      flow-area := ScrollView {
+                        width: parent.width - 8px;
+                        height: parent.height;
+                        vertical-scrollbar-policy: always-off;
+                        horizontal-scrollbar-policy: always-off;
+                        content-width: self.visible-width;
+                        content-height: App.flow-height;
+                        property <length> card-width: max(1px, min(App.card-size, self.visible-width));
+                        property <length> row-height: self.card-width * 0.74 + 1px + App.label-height + App.card-gap;
+                        property <length> origin-x: self.absolute-position.x;
+                        property <length> origin-y: self.absolute-position.y;
+                        function report-box-grid() {
+                            App.file-grid-x = self.origin-x; App.file-grid-y = self.origin-y;
+                            App.file-grid-width = self.visible-width; App.file-grid-height = self.visible-height;
+                            App.file-grid-scroll = self.content-y; App.file-card-width = self.card-width;
+                            App.file-row-height = self.row-height;
+                            App.flow-viewport();
+                        }
+                        changed origin-x => { self.report-box-grid(); }
+                        changed origin-y => { self.report-box-grid(); }
+                        changed visible-width => { self.report-box-grid(); }
+                        changed visible-height => { self.report-box-grid(); }
+                        changed card-width => { self.report-box-grid(); }
+                        changed row-height => { self.report-box-grid(); }
+                        property <int> sequence: App.reveal-sequence;
+                        function reveal() {
+                            let top = App.reveal-top;
+                            if (top < -self.content-y || App.reveal-height >= self.visible-height) {
+                                self.content-y = -top;
+                            } else if (top + App.reveal-height > -self.content-y + self.visible-height) {
+                                self.content-y = -max(0px, top + App.reveal-height - self.visible-height);
+                            }
+                        }
+                        changed sequence => { self.reveal(); }
+                        init => { App.columns-changed(root.cols); self.report-box-grid(); self.reveal(); }
+                        changed content-height => {
+                            self.content-y = clamp(self.content-y, min(0px, self.visible-height - self.content-height), 0px);
+                        }
+                        changed content-y => {
+                            self.report-box-grid();
+                            if (App.can-load-more && !App.loading-more
+                                && -self.content-y + self.visible-height > self.content-height - 900px) {
+                                App.load-more();
+                            }
+                        }
+                        for item in App.placements: Rectangle {
+                            x: item.x;
+                            y: item.y;
+                            width: item.w;
+                            height: item.h;
+                            if item.slot < App.file-grid-prefix: FolderCard {
+                                folder: App.child-folders[item.slot];
+                            }
+                            if item.slot >= App.file-grid-prefix: CardView {
+                                cell: App.grid-rows[item.row].cells[item.col];
+                                clicked(mode) => { App.cell-clicked(self.cell.id, mode); }
+                                double-clicked => { App.cell-double-clicked(self.cell.id); }
+                                star-clicked => { App.star-clicked(self.cell.id); }
+                            }
+                        }
+                      }
+                      SlimScrollbar {
+                          x: parent.width - 8px;
+                          height: parent.height;
+                          content: flow-area.content-height;
+                          viewport: flow-area.visible-height;
+                          offset: -flow-area.content-y;
+                          moved(offset) => { flow-area.content-y = -offset; }
+                      }
+                      }
+                      if App.browser-layout == 0: Rectangle {
                       grid-area := ListView {
                         width: parent.width - 8px;
                         height: parent.height;
                         vertical-scrollbar-policy: always-off;
                         horizontal-scrollbar-policy: always-off;
-                        property <length> card-width: max(1px, min(App.card-size, self.visible-width));
-                        property <length> row-height: self.card-width * 0.74 + 36px;
+                        property <length> card-width: App.card-size-level > 8
+                            ? max(1px, (self.visible-width + App.card-gap) / max(1, App.columns) - App.card-gap)
+                            : max(1px, min(App.card-size, self.visible-width));
+                        property <length> row-height: self.card-width * 0.74 + 1px + App.label-height + App.card-gap;
                         property <length> origin-x: self.absolute-position.x;
                         property <length> origin-y: self.absolute-position.y;
                         function report-box-grid() {
@@ -956,7 +1034,8 @@ export component BrowserPage inherits Rectangle {
                         changed origin-y => { self.report-box-grid(); }
                         changed visible-width => { self.report-box-grid(); }
                         changed visible-height => { self.report-box-grid(); }
-                        changed card-width => { self.report-box-grid(); }
+                        changed card-width => { self.report-box-grid(); App.view-resized(); }
+                        changed row-height => { self.report-box-grid(); }
                         property <int> first-row: max(0, floor(-self.content-y / self.row-height));
                         property <int> end-row: ceil((-self.content-y + self.visible-height) / self.row-height);
                         property <int> folder-prefix: App.file-grid-prefix;
@@ -982,7 +1061,13 @@ export component BrowserPage inherits Rectangle {
                                 }
                             }
                         }
-                        init => { self.report-box-grid(); self.report-viewport(); }
+                        init => {
+                            App.columns-changed(root.cols);
+                            if (self.reveal-index >= 0) {
+                                self.content-y = -max(0px, (floor(self.reveal-index / max(App.columns, 1)) + 1) * self.row-height - self.visible-height);
+                            }
+                            self.report-box-grid(); self.report-viewport();
+                        }
                         changed first-row => { self.report-viewport(); }
                         changed end-row => { self.report-viewport(); }
                         for row[index] in App.grid-rows: GridRowView {
@@ -1005,6 +1090,7 @@ export component BrowserPage inherits Rectangle {
                           viewport: grid-area.visible-height;
                           offset: -grid-area.content-y;
                           moved(offset) => { grid-area.content-y = -offset; }
+                      }
                       }
                     }
 

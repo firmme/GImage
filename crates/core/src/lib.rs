@@ -21,7 +21,7 @@ pub use edits::{CropRect, EditParams, EditSession, ResizeSpec, Rotation, EDIT_PA
 pub use errors::{EngineError, SettingsError};
 pub use export::{ExportFormat, ExportOptions, MetadataPolicy, OutputPolicy, ResizeMode};
 pub use rename::{build_rename_target, RenameOptions, RenameRule};
-pub use settings::{FolderSort, Settings, Theme, WatchDirectory};
+pub use settings::{BrowserLayout, FolderSort, Settings, Theme, WatchDirectory};
 pub use traits::{EngineOptions, ImageEngine};
 pub use types::{
     CodecCapabilities, ImageFilter, ImageFormat, ImageInfo, ImageMeta, RgbaImage,

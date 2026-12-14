@@ -4,13 +4,14 @@ use gimage_catalog::{Catalog, ScannedFile};
 use slint::private_unstable_api::re_exports::{WindowInner, WindowKind};
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
 
-#[derive(Clone, Copy)]
 struct GridGeometry {
+    placements: Option<ModelRc<crate::Placement>>,
     x: f32,
     y: f32,
     width: f32,
     height: f32,
     scroll: f32,
+    gap: f32,
     card: f32,
     row: f32,
     columns: usize,
@@ -22,6 +23,8 @@ impl GridGeometry {
     fn from_app(app: &App<'_>) -> Option<Self> {
         if app.get_show_descendants() && app.get_child_assets_collapsed() { return None; }
         let geometry = Self {
+            gap: app.get_card_gap(),
+            placements: (app.get_browser_layout() != 0).then(|| app.get_placements()),
             x: app.get_file_grid_x(),
             y: app.get_file_grid_y(),
             width: app.get_file_grid_width(),
@@ -43,6 +46,8 @@ impl GridGeometry {
 
     fn folder_pane(app: &App<'_>) -> Option<Self> {
         let geometry = Self {
+            gap: app.get_card_gap(),
+            placements: None,
             x: app.get_child_left(), y: app.get_child_top(),
             width: app.get_child_width(), height: app.get_child_height(),
             scroll: app.get_child_scroll(), card: app.get_child_card_width(),
@@ -54,31 +59,35 @@ impl GridGeometry {
             .then_some(geometry)
     }
 
-    fn contains(self, (x, y): (f32, f32)) -> bool {
+    fn contains(&self, (x, y): (f32, f32)) -> bool {
         x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
     }
 
-    fn card_at(self, point: (f32, f32)) -> bool {
+    fn card_at(&self, point: (f32, f32)) -> bool {
         self.slot_at(point).is_some()
     }
 
-    fn slot_at(self, (x, y): (f32, f32)) -> Option<usize> {
+    fn slot_at(&self, (x, y): (f32, f32)) -> Option<usize> {
         let x = x - self.x;
         let y = y - self.y - self.scroll;
         if x < 0.0 || y < 0.0 {
             return None;
         }
-        let column = (x / (self.card + 8.0)) as usize;
+        if let Some(tiles) = &self.placements {
+            return tiles.iter().find(|p| x >= p.x && x < p.x + p.w && y >= p.y && y < p.y + p.h)
+                .map(|p| p.slot as usize);
+        }
+        let column = (x / (self.card + self.gap)) as usize;
         let row = (y / self.row) as usize;
         let index = row * self.columns + column;
         (column < self.columns
             && index < self.folder_count + self.count
-            && x % (self.card + 8.0) < self.card
-            && y % self.row < self.row - 8.0)
+            && x % (self.card + self.gap) < self.card
+            && y % self.row < self.row - self.gap)
             .then_some(index)
     }
 
-    fn box_rect(self, start: (f32, f32), end: (f32, f32)) -> [f32; 4] {
+    fn box_rect(&self, start: (f32, f32), end: (f32, f32)) -> [f32; 4] {
         let x = end.0.clamp(self.x, self.x + self.width);
         let y = end.1.clamp(self.y, self.y + self.height);
         [
@@ -89,14 +98,21 @@ impl GridGeometry {
         ]
     }
 
-    fn intersecting(self, [left, top, right, bottom]: [f32; 4]) -> Vec<usize> {
+    fn intersecting(&self, [left, top, right, bottom]: [f32; 4]) -> Vec<usize> {
+        if let Some(tiles) = &self.placements {
+            return tiles.iter().filter(|p| {
+                let x = self.x + p.x;
+                let y = self.y + self.scroll + p.y;
+                x < right && x + p.w > left && y < bottom && y + p.h > top
+            }).map(|p| p.slot as usize).collect();
+        }
         let first_row = ((top - self.y - self.scroll) / self.row).floor().max(0.0) as usize;
         let end_row = ((bottom - self.y - self.scroll) / self.row).ceil().max(0.0) as usize;
         (first_row * self.columns..(end_row * self.columns).min(self.folder_count + self.count))
             .filter(|index| {
-                let x = self.x + (index % self.columns) as f32 * (self.card + 8.0);
+                let x = self.x + (index % self.columns) as f32 * (self.card + self.gap);
                 let y = self.y + self.scroll + (index / self.columns) as f32 * self.row;
-                x < right && x + self.card > left && y < bottom && y + self.row - 8.0 > top
+                x < right && x + self.card > left && y < bottom && y + self.row - self.gap > top
             })
             .collect()
     }
@@ -154,8 +170,8 @@ impl BoxInput {
             WindowEvent::CursorMoved { position, .. } => {
                 let position = position.to_logical::<f32>(scale);
                 self.cursor = (position.x, position.y);
-                if let Some((grid, anchor, _)) = self.start {
-                    let [x, y, right, bottom] = grid.box_rect(anchor, self.cursor);
+                if let Some((grid, anchor, _)) = &self.start {
+                    let [x, y, right, bottom] = grid.box_rect(*anchor, self.cursor);
                     app.set_box_x(x);
                     app.set_box_y(y);
                     app.set_box_width(right - x);
@@ -187,7 +203,8 @@ impl BoxInput {
                 if let Some((grid, anchor, mode)) = self.start.take() {
                     app.set_box_visible(false);
                     let indices = grid.intersecting(grid.box_rect(anchor, self.cursor));
-                    push(queue, move |state| state.select_browser_box(indices, SelectionMode::frame(mode), grid.count == 0));
+                    let folders = grid.count == 0;
+                    push(queue, move |state| state.select_browser_box(indices, SelectionMode::frame(mode), folders));
                     return true;
                 }
             }
@@ -535,10 +552,10 @@ fn drop_target_at(app: &App<'_>, point: Option<(f32, f32)>, dragged: Option<(&[P
                 }
                 let x = x - app.get_child_left();
                 let y = y - app.get_child_top() - app.get_child_scroll();
-                if y < 0.0 || x % (width + 8.0) >= width || y % height >= height - 8.0 {
+                if y < 0.0 || x % (width + app.get_card_gap()) >= width || y % height >= height - app.get_card_gap() {
                     return None;
                 }
-                let column = (x / (width + 8.0)) as usize;
+                let column = (x / (width + app.get_card_gap())) as usize;
                 let row = (y / height) as usize;
                 let columns = app.get_child_columns().max(1) as usize;
                 if column >= columns {
@@ -1080,14 +1097,16 @@ mod tests {
         let center = center(slider.clone());
         let x = slider.absolute_position().x;
         click(LogicalPosition::new(x + slider.size().width * 0.75, center.y));
-        assert_eq!(app.get_card_size_level(), 6);
+        assert_eq!(app.get_card_size_level(), 9);
         click(LogicalPosition::new(x + slider.size().width * 0.25, center.y));
-        assert_eq!(app.get_card_size_level(), 2);
+        assert_eq!(app.get_card_size_level(), 3);
     }
 
     #[test]
     fn box_hit_testing_handles_scroll_partial_rows_and_gaps() {
         let grid = GridGeometry {
+            gap: 8.0,
+            placements: None,
             x: 100.0,
             y: 80.0,
             width: 320.0,
@@ -1110,6 +1129,15 @@ mod tests {
             grid.intersecting(grid.box_rect((310.0, 270.0), (214.0, 132.0))),
             vec![4]
         );
+        let placed = GridGeometry {
+            placements: Some(slint::ModelRc::new(slint::VecModel::from(vec![
+                crate::Placement { slot: 4, x: 12., y: 10., w: 80., h: 240., ..Default::default() }
+            ]))),
+            ..grid
+        };
+        assert_eq!(placed.slot_at((120., 240.)), Some(4));
+        assert_eq!(placed.slot_at((193., 240.)), None);
+        assert_eq!(placed.intersecting([110., 210., 150., 220.]), vec![4]);
         let mixed = GridGeometry { folder_count: 2, ..grid };
         assert_eq!(mixed.slot_at((110.0, 85.0)), Some(0));
         assert_eq!(mixed.slot_at((330.0, 85.0)), Some(2));

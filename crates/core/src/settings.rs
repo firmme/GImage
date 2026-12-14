@@ -81,6 +81,14 @@ pub struct WatchDirectory {
     pub recursive: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BrowserLayout {
+    #[default]
+    Grid,
+    Masonry,
+    Justified,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -102,6 +110,10 @@ pub struct Settings {
     pub clipboard_path_previews: bool,
     /// Refuse to decode images above this pixel count (decompression bombs).
     pub max_decode_pixels: u64,
+    pub hide_filenames: bool,
+    pub compact_layout: bool,
+    pub card_size_level: u8,
+    pub browser_layout: BrowserLayout,
     pub sort: SortSpec,
     pub last_folder: Option<PathBuf>,
     pub hidden_recent_folders: Vec<PathBuf>,
@@ -136,6 +148,10 @@ impl Default for Settings {
             check_updates_on_startup: true,
             clipboard_path_previews: true,
             max_decode_pixels: default_max_decode(),
+            hide_filenames: false,
+            compact_layout: false,
+            card_size_level: 4,
+            browser_layout: BrowserLayout::Grid,
             sort: SortSpec { key: SortKey::Name, direction: SortDirection::Ascending },
             last_folder: None,
             hidden_recent_folders: Vec::new(),
@@ -165,6 +181,7 @@ impl Settings {
             out.browser_sidebar_widths[0].clamp(180, 480),
             out.browser_sidebar_widths[1].clamp(205, 520),
         ];
+        out.card_size_level = out.card_size_level.min(12);
         if !Self::THUMBNAIL_SIZES.contains(&out.thumbnail_px) {
             out.thumbnail_px = default_thumbnail_px();
         }
@@ -236,6 +253,22 @@ mod tests {
         let json = serde_json::to_string(&saved).unwrap();
         let restored: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.browser_sidebar_widths, [180, 520]);
+    }
+
+    #[test]
+    fn browser_layout_defaults_to_grid_and_round_trips() {
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.browser_layout, BrowserLayout::Grid);
+        assert_eq!(settings.card_size_level, 4);
+        assert!(!settings.hide_filenames && !settings.compact_layout);
+        settings.hide_filenames = true;
+        settings.compact_layout = true;
+        settings.card_size_level = 12;
+        for layout in [BrowserLayout::Masonry, BrowserLayout::Justified] {
+            settings.browser_layout = layout;
+            let json = serde_json::to_string(&settings.normalized()).unwrap();
+            assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), settings);
+        }
     }
 
     #[test]
