@@ -902,7 +902,6 @@ impl UiState {
         let _ = settings.save(&gimage_core::paths::settings_path());
 
         self.browser.entries.clear();
-        self.browser.requested.clear();
         self.browser.loaded = 0;
         self.browser.total = 0;
         self.browser.loading_more = false;
@@ -1248,7 +1247,7 @@ impl UiState {
                 }
                 app.set_show_descendants(descendants);
                 self.update_folder_card_preferences();
-                self.request_folder_covers();
+                self.request_visible_thumbnails();
                 if let Some(session) = self.core.current_session() {
                     let current_sort = self.core.settings.read().folder_sorts.get(&session.path).copied().unwrap_or_default();
                     if sort != current_sort {
@@ -1262,7 +1261,6 @@ impl UiState {
                     return;
                 }
                 self.browser.query_pending = false;
-                self.request_folder_covers();
                 self.browser.loading_more = false;
                 if offset != 0 && offset < self.browser.loaded {
                     return;
@@ -1350,69 +1348,47 @@ impl UiState {
                     app.set_toast_error(true);
                 }
             }
-            AppEvent::ThumbReady { generation, cache_epoch, target, px, image } => {
-                self.core.finish_thumbnail(generation, cache_epoch, px, false);
-                if generation != self.generation || cache_epoch != self.core.cache.epoch() {
-                    return;
-                }
-                if px != self.core.settings.read().thumbnail_px {
-                    return;
-                }
-                let id = match target {
-                    ThumbTarget::Asset(id) => id,
-                    ThumbTarget::Preview(id) => {
-                        self.finish_preview_thumb(id, Some(&image));
-                        return;
-                    }
-                    ThumbTarget::Folder { path, slot } => {
-                        self.finish_folder_cover(&path, slot, Some(&image));
-                        return;
-                    }
-                };
-                self.browser.requested.remove(&(id, px));
-                let Some(index) = self.entry_index(id) else {
-                    return;
-                };
-                if self.page != 0 || !self.browser.visible_rows.contains(&self.browser.entries[index].row) {
-                    return;
-                }
-                let image = to_slint_image(&image);
-                self.browser.entries[index].thumb = Some(image.clone());
-                self.browser.entries[index].state = 1;
-                self.browser.entries[index].error = None;
-                self.refresh_row(index);
-                if self.browser.selected == Some(id)
-                    && let Some(app) = self.app()
+            AppEvent::Thumbnail { request, result } => {
+                let targets = self.core.finish_thumbnail(&request, result.is_err());
+                if request.generation != self.generation || request.cache_epoch != self.core.cache.epoch()
+                    || request.px != self.core.settings.read().thumbnail_px
                 {
-                    app.set_sel_thumb(image);
-                }
-            }
-            AppEvent::ThumbFailed { generation, cache_epoch, target, px, error } => {
-                self.core.finish_thumbnail(generation, cache_epoch, px, true);
-                if generation != self.generation || cache_epoch != self.core.cache.epoch() {
                     return;
                 }
-                if px != self.core.settings.read().thumbnail_px {
-                    return;
-                }
-                let id = match target {
-                    ThumbTarget::Asset(id) => id,
-                    ThumbTarget::Preview(id) => {
-                        self.finish_preview_thumb(id, None);
-                        return;
+                for target in targets {
+                    let (id, index) = match target {
+                        ThumbTarget::Asset { id, index } => (id, index),
+                        ThumbTarget::Preview(id) => {
+                            self.finish_preview_thumb(id, result.as_deref().ok());
+                            continue;
+                        }
+                        ThumbTarget::Folder { path, slot } => {
+                            self.finish_folder_cover(&path, slot, result.as_deref().ok());
+                            continue;
+                        }
+                    };
+                    let Some(entry) = self.browser.entries.get(index) else { continue };
+                    if entry.meta.id != id || entry.meta.path != request.path { continue; }
+                    let selected = self.browser.selected == Some(id);
+                    if self.page != 0 || (!selected && !self.thumbnail_rows().contains(&entry.row)) {
+                        continue;
                     }
-                    ThumbTarget::Folder { path, slot } => {
-                        self.finish_folder_cover(&path, slot, None);
-                        return;
+                    let entry = &mut self.browser.entries[index];
+                    match &result {
+                        Ok(image) => {
+                            let image = to_slint_image(image);
+                            entry.thumb = Some(image.clone());
+                            entry.state = 1;
+                            entry.error = None;
+                            if selected { self.ui.global::<App>().set_sel_thumb(image); }
+                        }
+                        Err(error) => {
+                            entry.state = 2;
+                            entry.error = Some(error.clone());
+                        }
                     }
-                };
-                self.browser.requested.remove(&(id, px));
-                let Some(index) = self.entry_index(id) else {
-                    return;
-                };
-                self.browser.entries[index].state = 2;
-                self.browser.entries[index].error = Some(error);
-                self.refresh_row(index);
+                    self.refresh_row(index);
+                }
             }
             AppEvent::ProbeReady { id, info } => {
                 let Ok(info) = info else { return };
@@ -1626,7 +1602,9 @@ impl UiState {
         if progress != self.thumbnail_progress {
             self.thumbnail_progress = progress;
             if let Some(progress) = progress.filter(|progress| progress.done < progress.total) {
-                self.background_task(THUMBNAIL_TASK, "加载缩略图", "", 1,
+                let pending = progress.total - progress.done - progress.running;
+                let detail = format!("等待 {pending} · 处理中 {}", progress.running);
+                self.background_task(THUMBNAIL_TASK, "加载缩略图", &detail, 1,
                     progress.done, progress.total, progress.failed);
             } else if let Some(index) = self.tasks.iter().position(|task| task.id == THUMBNAIL_TASK) {
                 self.tasks.remove(index);
@@ -2374,7 +2352,6 @@ impl UiState {
         }
         match page {
             0 => {
-                self.request_folder_covers();
                 self.request_visible_thumbnails();
             }
             1 => {
@@ -3101,6 +3078,52 @@ mod update_dialog_tests {
     use i_slint_backend_testing::ElementHandle;
 
     #[test]
+    fn thumbnail_session_switch_discards_pending_and_late_results() {
+        let temp = tempfile::tempdir().unwrap();
+        let (events, event_rx) = crossbeam_channel::unbounded();
+        let (thumbs, _thumb_rx) = crossbeam_channel::bounded(2);
+        let (renders, _render_rx) = crossbeam_channel::unbounded();
+        let (probes, _probe_rx) = crossbeam_channel::unbounded();
+        let core = AppCore::new(
+            Arc::new(gimage_engine::RustImageEngine::new(Default::default())),
+            Arc::new(gimage_cache::ThumbnailCache::new(temp.path().join("cache"), 1024 * 1024).unwrap()),
+            gimage_catalog::Catalog::open_in_memory().unwrap(), Settings::default(),
+            events, event_rx, thumbs, renders, probes, temp.path().to_owned(),
+        );
+        let open = |generation, name: &str| {
+            let path = temp.path().join(name);
+            core.set_session(Some(crate::core::FolderSession {
+                id: 1, generation, path: path.clone(), total: 2, temporary_catalog: None,
+                sort: Default::default(), filter: Default::default(),
+            }));
+            ThumbRequest {
+                generation, cache_epoch: core.cache.epoch(), px: core.settings_snapshot().thumbnail_px,
+                path: path.join("same.png"), size_bytes: 8, mtime_ns: 0,
+            }
+        };
+        let asset = ThumbTarget::Asset { id: 1, index: 0 };
+        let old = open(1, "old");
+        core.schedule_thumbnails(1, vec![
+            (old.clone(), asset.clone()),
+            (ThumbRequest { path: temp.path().join("old/queued.png"), ..old.clone() }, ThumbTarget::Preview(2)),
+        ]);
+        assert_eq!(core.take_thumbnail(), Some(old.clone()));
+        let new = open(2, "new");
+        assert!(core.take_thumbnail().is_none());
+        core.schedule_thumbnails(2, vec![
+            (new.clone(), asset),
+            (new.clone(), ThumbTarget::Folder { path: "new".into(), slot: 0 }),
+        ]);
+        assert_eq!(core.take_thumbnail(), Some(new.clone()));
+        assert!(core.take_thumbnail().is_none());
+        assert!(core.finish_thumbnail(&old, true).is_empty());
+        let progress = core.thumbnail_progress(2).unwrap();
+        assert_eq!((progress.total, progress.running, progress.done, progress.failed), (1, 1, 0, 0));
+        assert_eq!(core.finish_thumbnail(&new, false).len(), 2);
+        assert_eq!(core.thumbnail_progress(2).unwrap().done, 1);
+    }
+
+    #[test]
     fn routine_tasks_disappear_after_finishing_and_actionable_results_remain() {
         i_slint_backend_testing::init_no_event_loop();
         let ui = MainWindow::new().unwrap();
@@ -3126,14 +3149,15 @@ mod update_dialog_tests {
 
         let epoch = core.cache.epoch();
         let px = core.settings_snapshot().thumbnail_px;
-        assert!(core.queue_thumbnail(ThumbRequest {
+        core.schedule_thumbnails(state.generation, vec![(ThumbRequest {
             generation: state.generation, cache_epoch: epoch, px,
-            target: ThumbTarget::Asset(1), path: temp.path().join("image.png"),
+            path: temp.path().join("image.png"),
             size_bytes: 0, mtime_ns: 0,
-        }));
+        }, ThumbTarget::Asset { id: 1, index: 0 })]);
         state.tick_task_status(Instant::now());
         assert_eq!(app.get_active_tasks(), 1);
-        core.finish_thumbnail(state.generation, epoch, px, true);
+        let request = core.take_thumbnail().unwrap();
+        core.finish_thumbnail(&request, true);
         state.tick_task_status(Instant::now());
         assert_eq!(app.get_tasks().row_count(), 0);
         assert!(!app.get_task_completed());

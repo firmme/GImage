@@ -125,19 +125,9 @@ pub enum AppEvent {
         generation: u64,
         error: String,
     },
-    ThumbReady {
-        generation: u64,
-        cache_epoch: u64,
-        target: crate::core::ThumbTarget,
-        px: u32,
-        image: std::sync::Arc<RgbaImage>,
-    },
-    ThumbFailed {
-        generation: u64,
-        cache_epoch: u64,
-        target: crate::core::ThumbTarget,
-        px: u32,
-        error: String,
+    Thumbnail {
+        request: crate::core::ThumbRequest,
+        result: Result<std::sync::Arc<RgbaImage>, String>,
     },
     ProbeReady {
         id: i64,

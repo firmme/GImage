@@ -61,16 +61,15 @@ pub struct TaskRuntime {
 
 #[derive(Clone, Debug)]
 pub enum ThumbTarget {
-    Asset(i64),
+    Asset { id: i64, index: usize },
     Preview(i64),
     Folder { path: String, slot: usize },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ThumbRequest {
     pub generation: u64,
     pub cache_epoch: u64,
-    pub target: ThumbTarget,
     pub path: PathBuf,
     pub size_bytes: u64,
     pub mtime_ns: i64,
@@ -80,6 +79,7 @@ pub struct ThumbRequest {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ThumbnailProgress {
     pub batch: u64,
+    pub running: usize,
     pub total: usize,
     pub done: usize,
     pub failed: usize,
@@ -89,6 +89,9 @@ pub struct ThumbnailProgress {
 struct ThumbnailBatch {
     key: (u64, u64, u32),
     progress: ThumbnailProgress,
+    pending: std::collections::VecDeque<ThumbRequest>,
+    running: std::collections::HashSet<ThumbRequest>,
+    targets: HashMap<ThumbRequest, Vec<ThumbTarget>>,
 }
 
 #[derive(Clone, Debug)]
@@ -110,10 +113,8 @@ pub struct AppCore {
     pub settings: RwLock<Settings>,
     pub events: Sender<AppEvent>,
     pub events_rx: Receiver<AppEvent>,
-    thumbs: Sender<ThumbRequest>,
+    thumbs: Sender<()>,
     thumbnail_batch: Mutex<ThumbnailBatch>,
-    visible_assets: RwLock<std::collections::HashSet<i64>>,
-    visible_folders: RwLock<std::collections::HashSet<String>>,
     pub renders: Sender<Option<RenderRequest>>,
     pub preview_buffer: crate::preview_buffer::PreviewBuffer,
     pub image_writes: RwLock<()>,
@@ -142,7 +143,7 @@ impl AppCore {
         settings: Settings,
         events: Sender<AppEvent>,
         events_rx: Receiver<AppEvent>,
-        thumbs: Sender<ThumbRequest>,
+        thumbs: Sender<()>,
         renders: Sender<Option<RenderRequest>>,
         probes: Sender<(i64, PathBuf)>,
         data_dir: PathBuf,
@@ -159,8 +160,6 @@ impl AppCore {
             events_rx,
             thumbs,
             thumbnail_batch: Mutex::default(),
-            visible_assets: RwLock::default(),
-            visible_folders: RwLock::default(),
             renders,
             preview_buffer: crate::preview_buffer::PreviewBuffer::new(),
             image_writes: RwLock::new(()),
@@ -180,51 +179,61 @@ impl AppCore {
         }
     }
 
-    pub fn queue_thumbnail(&self, request: ThumbRequest) -> bool {
-        let key = (request.generation, request.cache_epoch, request.px);
+    /// Replace pending work atomically. Only wakeups go through the channel, so
+    /// a worker always takes the highest priority item from the latest view.
+    pub fn schedule_thumbnails(&self, generation: u64, requests: Vec<(ThumbRequest, ThumbTarget)>) {
+        let key = (generation, self.cache.epoch(), self.settings.read().thumbnail_px);
         let mut batch = self.thumbnail_batch.lock();
-        if self.thumbs.send(request).is_err() { return false; }
         if batch.key != key || batch.progress.done == batch.progress.total {
+            let next = batch.progress.batch.wrapping_add(1);
+            *batch = ThumbnailBatch::default();
             batch.key = key;
-            batch.progress = ThumbnailProgress {
-                batch: batch.progress.batch.wrapping_add(1),
-                ..Default::default()
-            };
+            batch.progress.batch = next;
         }
-        batch.progress.total += 1;
-        true
+        batch.pending.clear();
+        batch.targets.clear();
+        for (request, target) in requests {
+            if let Some(targets) = batch.targets.get_mut(&request) {
+                targets.push(target);
+                continue;
+            }
+            if !batch.running.contains(&request) {
+                batch.pending.push_back(request.clone());
+            }
+            batch.targets.insert(request, vec![target]);
+        }
+        batch.progress.total = batch.progress.done + batch.pending.len() + batch.running.len();
+        for _ in self.thumbs.len()..batch.pending.len() {
+            if self.thumbs.try_send(()).is_err() { break; }
+        }
     }
 
-    pub fn finish_thumbnail(&self, generation: u64, epoch: u64, px: u32, failed: bool) {
+    pub fn take_thumbnail(&self) -> Option<ThumbRequest> {
         let mut batch = self.thumbnail_batch.lock();
-        if batch.key == (generation, epoch, px) && batch.progress.done < batch.progress.total {
-            batch.progress.done += 1;
-            batch.progress.failed += usize::from(failed);
+        let request = batch.pending.pop_front()?;
+        batch.running.insert(request.clone());
+        // A bounded wake channel need not hold one token per pending item.
+        if !batch.pending.is_empty() {
+            let _ = self.thumbs.try_send(());
         }
+        Some(request)
     }
 
-    pub fn set_visible_assets(&self, ids: std::collections::HashSet<i64>) {
-        *self.visible_assets.write() = ids;
-    }
-
-    pub fn is_asset_visible(&self, id: i64) -> bool {
-        let visible = self.visible_assets.read();
-        visible.is_empty() || visible.contains(&id)
-    }
-
-    pub fn set_visible_folders(&self, paths: std::collections::HashSet<String>) {
-        *self.visible_folders.write() = paths;
-    }
-
-    pub fn is_folder_visible(&self, path: &str) -> bool {
-        let visible = self.visible_folders.read();
-        visible.is_empty() || visible.contains(path)
+    pub fn finish_thumbnail(&self, request: &ThumbRequest, failed: bool) -> Vec<ThumbTarget> {
+        let mut batch = self.thumbnail_batch.lock();
+        if !batch.running.remove(request) { return Vec::new(); }
+        batch.progress.done += 1;
+        batch.progress.failed += usize::from(failed);
+        batch.targets.remove(request).unwrap_or_default()
     }
 
     pub fn thumbnail_progress(&self, generation: u64) -> Option<ThumbnailProgress> {
         let key = (generation, self.cache.epoch(), self.settings.read().thumbnail_px);
         let batch = self.thumbnail_batch.lock();
-        (batch.key == key && batch.progress.total > 0).then_some(batch.progress)
+        (batch.key == key && batch.progress.total > 0).then_some(ThumbnailProgress {
+            running: batch.running.len(),
+            ..batch.progress
+        })
     }
 
     pub fn settings_snapshot(&self) -> Settings {
@@ -282,7 +291,12 @@ impl AppCore {
     }
 
     pub fn set_session(&self, session: Option<FolderSession>) {
+        let generation = session.as_ref().map(|s| s.generation);
         *self.session.lock() = session;
+        let mut batch = self.thumbnail_batch.lock();
+        if Some(batch.key.0) != generation {
+            *batch = ThumbnailBatch::default();
+        }
     }
 
     pub fn set_total(&self, generation: u64, total: u64) -> bool {

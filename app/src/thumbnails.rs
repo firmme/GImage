@@ -1,18 +1,18 @@
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 use gimage_cache::ThumbKey;
 use gimage_core::{EditParams, RgbaImage};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 
-use crate::core::{AppCore, RenderRequest, ThumbRequest};
+use crate::core::{AppCore, RenderRequest};
 use crate::events::{AppEvent, RenderKind};
 use crate::preview_buffer::PREVIEW_EDGE;
 use crate::util::{FileVersion, file_version, pixel_buffer};
 
 /// Thumbnail workers are intentionally few: decoding is CPU/memory heavy and
-/// the grid only needs visible rows. Requests are deduplicated by the UI.
-pub fn spawn_thumbnail_workers(core: Arc<AppCore>, rx: Receiver<ThumbRequest>, count: usize) {
+/// each wakeup pulls from the latest deduplicated viewport.
+pub fn spawn_thumbnail_workers(core: Arc<AppCore>, rx: Receiver<()>, count: usize) {
     let (disk_tx, disk_rx) = bounded::<CacheWrite>(12);
     let cache = Arc::clone(&core.cache);
     let _ = std::thread::Builder::new()
@@ -23,7 +23,7 @@ pub fn spawn_thumbnail_workers(core: Arc<AppCore>, rx: Receiver<ThumbRequest>, c
             }
         });
     for index in 0..count.max(1) {
-        let core = Arc::clone(&core);
+        let core = Arc::downgrade(&core);
         let rx = rx.clone();
         let disk_tx = disk_tx.clone();
         let _ = std::thread::Builder::new()
@@ -38,21 +38,15 @@ struct CacheWrite {
     epoch: u64,
 }
 
-fn thumb_worker(core: Arc<AppCore>, rx: Receiver<ThumbRequest>, disk: Sender<CacheWrite>) {
-    while let Ok(request) = rx.recv() {
+fn thumb_worker(core: Weak<AppCore>, rx: Receiver<()>, disk: Sender<CacheWrite>) {
+    while rx.recv().is_ok() {
+        let Some(core) = core.upgrade() else { break };
+        let Some(request) = core.take_thumbnail() else { continue };
         if !core.is_current(request.generation)
             || request.cache_epoch != core.cache.epoch()
             || request.px != core.settings.read().thumbnail_px
         {
-            continue;
-        }
-        let still_visible = match &request.target {
-            crate::core::ThumbTarget::Asset(id) => core.is_asset_visible(*id),
-            crate::core::ThumbTarget::Folder { path, .. } => core.is_folder_visible(path),
-            crate::core::ThumbTarget::Preview(_) => true,
-        };
-        if !still_visible {
-            core.finish_thumbnail(request.generation, request.cache_epoch, request.px, false);
+            core.finish_thumbnail(&request, false);
             continue;
         }
         let key = ThumbKey::for_path(
@@ -76,29 +70,18 @@ fn thumb_worker(core: Arc<AppCore>, rx: Receiver<ThumbRequest>, disk: Sender<Cac
                     (image, true)
                 }
                 Err(error) => {
-                    core.emit(AppEvent::ThumbFailed {
-                        generation: request.generation,
-                        cache_epoch: request.cache_epoch,
-                        target: request.target,
-                        px: request.px,
-                        error: error.user_message(),
-                    });
+                    core.emit(AppEvent::Thumbnail { request, result: Err(error.user_message()) });
                     continue;
                 }
             },
         };
-        core.emit(AppEvent::ThumbReady {
-            generation: request.generation,
-            cache_epoch: request.cache_epoch,
-            target: request.target,
-            px: request.px,
-            image: Arc::clone(&image),
-        });
+        let epoch = request.cache_epoch;
+        core.emit(AppEvent::Thumbnail { request, result: Ok(Arc::clone(&image)) });
         if generated {
             let _ = disk.try_send(CacheWrite {
                 key,
                 image,
-                epoch: request.cache_epoch,
+                epoch,
             });
         }
     }

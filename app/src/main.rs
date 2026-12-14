@@ -94,7 +94,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let (event_tx, event_rx) = crossbeam_channel::unbounded::<events::AppEvent>();
-    let (thumb_tx, thumb_rx) = crossbeam_channel::unbounded::<core::ThumbRequest>();
+    let thumb_workers = settings.concurrency.clamp(2, 6) as usize;
+    let (thumb_tx, thumb_rx) = crossbeam_channel::bounded::<()>(thumb_workers);
     let (render_tx, render_rx) = crossbeam_channel::unbounded();
     let (probe_tx, probe_rx) = crossbeam_channel::unbounded::<(i64, std::path::PathBuf)>();
 
@@ -182,7 +183,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         state.tick();
     }
 
-    let thumb_workers = settings.concurrency.clamp(2, 6) as usize;
     thumbnails::spawn_thumbnail_workers(Arc::clone(&core), thumb_rx, thumb_workers);
     thumbnails::spawn_render_worker(Arc::clone(&core), render_rx);
     preview_buffer::spawn_prefetch_worker(Arc::clone(&core));

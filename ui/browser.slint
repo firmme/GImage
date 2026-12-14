@@ -957,8 +957,8 @@ export component BrowserPage inherits Rectangle {
                         changed visible-width => { self.report-box-grid(); }
                         changed visible-height => { self.report-box-grid(); }
                         changed card-width => { self.report-box-grid(); }
-                        property <int> first-row: max(0, floor(-self.content-y / self.row-height) - 1);
-                        property <int> end-row: ceil((-self.content-y + self.visible-height) / self.row-height) + 1;
+                        property <int> first-row: max(0, floor(-self.content-y / self.row-height));
+                        property <int> end-row: ceil((-self.content-y + self.visible-height) / self.row-height);
                         property <int> folder-prefix: App.file-grid-prefix;
                         function report-viewport() {
                             App.browser-viewport(self.first-row, self.end-row);

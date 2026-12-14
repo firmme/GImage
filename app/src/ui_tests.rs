@@ -808,15 +808,15 @@ fn full_directory_scan_counts_all_children_and_limits_only_the_browser_view() {
     assert_eq!(report.total, 3);
     assert!(report.max_image_depth > 32);
     assert_eq!(children[0].media, 2);
-    assert!(children[0].covers.iter().any(|file| file.path.ends_with("deep.png")));
+    assert!(children[0].covers.is_empty());
+    assert!(children[1].covers[0].path.ends_with("clip.mp4"));
     assert_eq!(scan_names(root.clone(), false, "deep").0, ["deep.png"]);
     assert_eq!(scan_names(root.join("second"), false, "").0, ["clip.mp4"]);
     let recent = core.catalog.lock().recent_folders().unwrap();
     assert_eq!(recent.len(), 1);
     assert_eq!(recent[0].path, root);
 
-    // The display level only filters the child assets; counts and covers keep
-    // covering every level, so a hidden-depth view still describes the folders.
+    // Counts include every level even when the browser only shows direct files.
     let (events, events_rx) = crossbeam_channel::unbounded();
     let (thumbs, _thumb_rx) = crossbeam_channel::unbounded();
     let (renders, _render_rx) = crossbeam_channel::unbounded();
@@ -847,7 +847,7 @@ fn full_directory_scan_counts_all_children_and_limits_only_the_browser_view() {
     assert!(flat_names.is_empty(), "{flat_names:?}");
     assert_eq!(flat_children.len(), 2);
     assert_eq!(flat_children[0].media, 2);
-    assert!(flat_children[0].covers.iter().any(|file| file.path.ends_with("deep.png")));
+    assert!(flat_children[0].covers.is_empty());
 }
 
 #[test]
@@ -857,8 +857,7 @@ fn browser_shares_a_grid_and_selection_for_folders_and_files() {
     std::fs::create_dir(&folder).unwrap();
     let nested = folder.join("nested");
     std::fs::create_dir(&nested).unwrap();
-    let file = nested.join("one.png");
-    std::fs::write(&file, b"test").unwrap();
+    let file = folder.join("one.png");
     std::fs::write(folder.join("notes.TXT"), b"test").unwrap();
     std::fs::write(folder.join("second.txt"), b"test").unwrap();
     std::fs::write(folder.join("README"), b"test").unwrap();
@@ -892,6 +891,7 @@ fn browser_shares_a_grid_and_selection_for_folders_and_files() {
         generation: 0,
         stats: crate::util::directory_stats(&folder),
     });
+    std::fs::write(&file, b"test").unwrap();
     core.emit(crate::events::AppEvent::DirectoryContents {
         generation: 0,
         children: vec![crate::util::scan_child_folder_info(folder.clone(), &Settings::default(), false)],
@@ -946,12 +946,12 @@ fn browser_shares_a_grid_and_selection_for_folders_and_files() {
     assert!(ElementHandle::find_by_accessible_label(&window, "child").next().is_some());
     i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(32));
     pump(&mut state);
-    let request = thumb_rx.try_recv().expect("visible folder must request a thumbnail");
+    thumb_rx.try_recv().expect("visible folder must wake a worker");
+    let request = core.take_thumbnail().unwrap();
     assert_eq!(request.path, file);
-    core.emit(crate::events::AppEvent::ThumbReady {
-        generation: request.generation, cache_epoch: request.cache_epoch,
-        target: request.target, px: request.px,
-        image: Arc::new(RgbaImage::new(2, 2, [50, 80, 255, 255].repeat(4))),
+    core.emit(crate::events::AppEvent::Thumbnail {
+        request,
+        result: Ok(Arc::new(RgbaImage::new(2, 2, [50, 80, 255, 255].repeat(4)))),
     });
     state.tick();
     assert_eq!(app.get_child_folders().row_data(0).unwrap().covers.row_data(0).unwrap().size().width, 2);

@@ -1697,11 +1697,11 @@ mod tests {
         let info = crate::util::scan_child_folder_info(root.to_owned(), &settings, false);
         assert_eq!(info.media, 4);
         assert_eq!(info.covers[0].path, root.join("e.png"));
-        assert_eq!(info.covers.len(), 1);
+        assert_eq!(info.covers.len(), 4); // Keep fallback candidates if decoding fails.
         settings.folder_cover_paths.clear();
         let restored = crate::util::scan_child_folder_info(root.to_owned(), &settings, true);
         assert_eq!(restored.media, 5);
-        assert_eq!(restored.covers.len(), 4);
+        assert_eq!(restored.covers.len(), 5);
         assert_eq!(restored.covers[0].path, root.join("a.png"));
         assert!(restored.covers[1].format.is_video());
     }

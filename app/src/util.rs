@@ -578,7 +578,6 @@ pub fn child_folder_infos(
     settings: &gimage_core::Settings,
     show_hidden_assets: bool,
 ) -> Vec<crate::events::ChildFolderInfo> {
-    const MAX_COVERS: usize = 4;
     let mut folders: Vec<_> = children.into_iter().map(|path| crate::events::ChildFolderInfo {
         color_index: i32::from(settings.folder_colors.get(&path).copied().unwrap_or(0)),
         pinned: settings.pinned_folders.contains(&path),
@@ -589,7 +588,6 @@ pub fn child_folder_infos(
     let indexes: std::collections::HashMap<_, _> = folders.iter().enumerate()
         .filter_map(|(index, folder)| Some((folder_name_key(folder.path.file_name()?), index)))
         .collect();
-    let mut candidates = vec![Vec::new(); folders.len()];
     for file in files {
         let Some(relative) = strip_root_relative(&file.path, root) else { continue };
         let mut components = relative.components();
@@ -602,19 +600,16 @@ pub fn child_folder_infos(
         if !show_hidden_assets && settings.hidden_assets.contains(&path) { continue; }
 
         folder.media = folder.media.saturating_add(1);
-        let preferred = settings.folder_cover_paths.get(&folder.path);
-        let rank = (preferred != Some(&path), file_name_of(&path).to_lowercase(), path);
-        let ranked = &mut candidates[index];
-        let slot = ranked.binary_search(&rank).unwrap_or_else(|slot| slot);
-        if slot >= MAX_COVERS { continue; }
-        let cover = gimage_catalog::ScannedFile { path: rank.2.clone(), ..file.clone() };
-        ranked.insert(slot, rank);
-        folder.covers.insert(slot, cover);
-        ranked.truncate(MAX_COVERS);
-        folder.covers.truncate(MAX_COVERS);
+        // Counts include descendants, but a cover must belong to this directory.
+        if rest.components().count() == 1 {
+            folder.covers.push(gimage_catalog::ScannedFile { path, ..file.clone() });
+        }
     }
-    for (folder, ranked) in folders.iter_mut().zip(candidates) {
-        if ranked.first().is_some_and(|rank| !rank.0) { folder.covers.truncate(1); }
+    for folder in &mut folders {
+        let preferred = settings.folder_cover_paths.get(&folder.path);
+        folder.covers.sort_by_cached_key(|file| {
+            (preferred != Some(&file.path), file_name_of(&file.path).to_lowercase())
+        });
     }
     folders
 }

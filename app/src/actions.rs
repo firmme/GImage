@@ -98,6 +98,7 @@ fn publish_folder_snapshot(
     page_size: u32,
     files: &[gimage_catalog::ScannedFile],
     prepare_search: bool,
+    refreshing: bool,
 ) -> Result<(), gimage_catalog::CatalogError> {
     let mut children = crate::util::child_directories(path, settings.include_hidden);
     let folder_sort = settings.folder_sorts.get(path).copied().unwrap_or_default();
@@ -130,7 +131,13 @@ fn publish_folder_snapshot(
         };
         session.filter = filter.clone();
     }
-    let children = crate::util::child_folder_infos(scan_root, children, files, settings, show_hidden_assets);
+    let mut children = crate::util::child_folder_infos(scan_root, children, files, settings, show_hidden_assets);
+    if refreshing {
+        // The child list is live, but a newly discovered directory may have no index yet.
+        for child in &mut children {
+            if child.media == 0 { child.media = -1; }
+        }
+    }
     if !core.is_current(generation) {
         return Ok(());
     }
@@ -253,6 +260,9 @@ fn spawn_scan(
             };
             if let Some(cached_files) = cached_files.as_ref() {
                 let scan_root = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                let use_cached = !force_scan
+                    && crate::util::is_remote_directory(&path)
+                    && last_scan_age.is_some_and(|age| age < REMOTE_RESCAN_TTL);
                 let _ = publish_folder_snapshot(
                     &core,
                     &path,
@@ -267,14 +277,12 @@ fn spawn_scan(
                     page_size,
                     cached_files,
                     false,
+                    !use_cached,
                 );
                 if !core.is_current(generation) {
                     return;
                 }
-                if !force_scan
-                    && crate::util::is_remote_directory(&path)
-                    && last_scan_age.is_some_and(|age| age < REMOTE_RESCAN_TTL)
-                {
+                if use_cached {
                     let total = cached_files
                         .iter()
                         .filter(|file| show_hidden_assets || !settings.hidden_assets.contains(&file.path))
@@ -394,6 +402,7 @@ fn spawn_scan(
                 page_size,
                 files,
                 true,
+                false,
             ) {
                 Ok(()) => {
                     if !core.is_current(generation) {
@@ -512,18 +521,6 @@ pub fn publish_library(core: &AppCore) {
         (folders, stats)
     };
     core.emit(AppEvent::LibraryUpdated { folders, stats });
-}
-
-pub fn request_thumbnail(core: &Arc<AppCore>, meta: &ImageMeta, px: u32, generation: u64) -> bool {
-    core.queue_thumbnail(crate::core::ThumbRequest {
-        generation,
-        cache_epoch: core.cache.epoch(),
-        target: crate::core::ThumbTarget::Asset(meta.id),
-        path: meta.path.clone(),
-        size_bytes: meta.size_bytes,
-        mtime_ns: meta.modified_ns,
-        px,
-    })
 }
 
 pub fn request_probe(core: &Arc<AppCore>, id: i64, path: PathBuf) {
