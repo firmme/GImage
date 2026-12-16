@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use crossbeam_channel::{Receiver, Sender};
 use gimage_cache::ThumbnailCache;
@@ -113,6 +114,8 @@ pub struct AppCore {
     pub settings: RwLock<Settings>,
     pub events: Sender<AppEvent>,
     pub events_rx: Receiver<AppEvent>,
+    ui_wake_pending: AtomicBool,
+    ui_waker: OnceLock<Arc<dyn Fn() + Send + Sync>>,
     thumbs: Sender<()>,
     thumbnail_batch: Mutex<ThumbnailBatch>,
     pub renders: Sender<Option<RenderRequest>>,
@@ -158,6 +161,8 @@ impl AppCore {
             settings: RwLock::new(settings),
             events,
             events_rx,
+            ui_wake_pending: AtomicBool::new(false),
+            ui_waker: OnceLock::new(),
             thumbs,
             thumbnail_batch: Mutex::default(),
             renders,
@@ -409,8 +414,28 @@ impl AppCore {
             .map(|t| (t.items.clone(), t.operation.clone(), t.title.clone()))
     }
 
+    pub fn set_ui_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.ui_waker.set(waker);
+    }
+
+    pub fn wake_ui(&self) {
+        let Some(waker) = self.ui_waker.get() else { return };
+        if !self.ui_wake_pending.swap(true, Ordering::AcqRel) {
+            waker();
+        }
+    }
+
+    pub fn clear_ui_wake(&self) {
+        self.ui_wake_pending.store(false, Ordering::SeqCst);
+    }
+
+    pub fn has_pending_events(&self) -> bool {
+        !self.events_rx.is_empty()
+    }
+
     pub fn emit(&self, event: AppEvent) {
         let _ = self.events.send(event);
+        self.wake_ui();
     }
 
     /// Take up to `max` queued UI events. Called from the UI poll timer.

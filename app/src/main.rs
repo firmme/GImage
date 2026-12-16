@@ -189,58 +189,88 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     thumbnails::spawn_probe_worker(Arc::clone(&core), probe_rx);
 
     // Callbacks enqueue actions (Slint can invoke them re-entrantly during model
-    // updates); the timer drains actions and then applies queued background
-    // events, all on the UI thread.
-    let timer = slint::Timer::default();
-    {
+    // updates); background workers send AppEvents. Both trigger a coalesced
+    // event-loop wakeup so updates apply immediately instead of waiting for the
+    // periodic timer, while the timer still drives time-based checks.
+    thread_local! {
+        static UI_PUMP: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+    }
+    let pump: Rc<dyn Fn()> = {
+        let core = Arc::clone(&core);
         let state = Rc::clone(&state);
         let queue = Rc::clone(&queue);
         let window = ui.as_weak();
+        let drag_input = Rc::clone(&drag_input);
+        Rc::new(move || {
+            if state.try_borrow_mut().is_err() {
+                return;
+            }
+            core.clear_ui_wake();
+            let mut ran_ui_action = false;
+            loop {
+                let action = queue.borrow_mut().pop_front();
+                let Some(action) = action else { break };
+                action(&mut state.borrow_mut());
+                ran_ui_action = true;
+            }
+            let (drag, from_inbox) = {
+                let mut state = state.borrow_mut();
+                state.tick();
+                #[cfg(target_os = "macos")]
+                {
+                    state.open_system_files();
+                    state.handle_macos_menu_actions();
+                }
+                if ran_ui_action { state.sync_settings_window(); }
+                state.take_drag_paths()
+            };
+            if let Some(ui) = window.upgrade() {
+                let outside_drag = {
+                    let mut input = drag_input.borrow_mut();
+                    input.begin(&ui, drag, from_inbox);
+                    input.take_external(&ui)
+                };
+                if let Some((paths, from_inbox)) = outside_drag {
+                    ui::drop_files::drag_out(&ui, &queue, paths, from_inbox);
+                }
+                let app = ui.global::<App>();
+                let scale = ui.window().scale_factor();
+                if app.get_dpi_scale() != scale {
+                    app.set_dpi_scale(scale);
+                }
+                let maximized = ui.window().is_maximized();
+                if ui.get_window_maximized() != maximized {
+                    ui.set_window_maximized(maximized);
+                }
+            }
+            if !queue.borrow().is_empty() || core.has_pending_events() {
+                core.wake_ui();
+            }
+        })
+    };
+    UI_PUMP.with(|cell| *cell.borrow_mut() = Some(Rc::clone(&pump)));
+    let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {
+        let _ = slint::invoke_from_event_loop(|| {
+            UI_PUMP.with(|cell| {
+                let pump = cell.borrow().clone();
+                if let Some(pump) = pump {
+                    pump();
+                }
+            });
+        });
+    });
+    core.set_ui_waker(Arc::clone(&waker));
+    {
+        let core = Arc::clone(&core);
+        ui::set_action_waker(Some(Arc::new(move || core.wake_ui())));
+    }
+    let timer = slint::Timer::default();
+    {
+        let pump = Rc::clone(&pump);
         timer.start(
             slint::TimerMode::Repeated,
             Duration::from_millis(16),
-            move || {
-                if state.try_borrow_mut().is_err() {
-                    return;
-                }
-                let mut ran_ui_action = false;
-                loop {
-                    let action = queue.borrow_mut().pop_front();
-                    let Some(action) = action else { break };
-                    action(&mut state.borrow_mut());
-                    ran_ui_action = true;
-                }
-                let (drag, from_inbox) = {
-                    let mut state = state.borrow_mut();
-                    state.tick();
-                    #[cfg(target_os = "macos")]
-                    {
-                        state.open_system_files();
-                        state.handle_macos_menu_actions();
-                    }
-                    if ran_ui_action { state.sync_settings_window(); }
-                    state.take_drag_paths()
-                };
-                if let Some(ui) = window.upgrade() {
-                    let outside_drag = {
-                        let mut input = drag_input.borrow_mut();
-                        input.begin(&ui, drag, from_inbox);
-                        input.take_external(&ui)
-                    };
-                    if let Some((paths, from_inbox)) = outside_drag {
-                        ui::drop_files::drag_out(&ui, &queue, paths, from_inbox);
-                    }
-                    let app = ui.global::<App>();
-                    let scale = ui.window().scale_factor();
-                    if app.get_dpi_scale() != scale {
-                        app.set_dpi_scale(scale);
-                    }
-                    let maximized = ui.window().is_maximized();
-                    if ui.get_window_maximized() != maximized {
-                        ui.set_window_maximized(maximized);
-                    }
-                }
-            },
+            move || pump(),
         );
     }
 
@@ -262,6 +292,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     ui.run()?;
+    ui::set_action_waker(None);
+    UI_PUMP.with(|cell| *cell.borrow_mut() = None);
 
     // Keep the preferred widths, not the space-constrained widths of a small window.
     let mut settings = state.borrow().core.settings_snapshot();

@@ -2469,10 +2469,23 @@ impl UiState {
 
 pub type ActionQueue = Rc<RefCell<std::collections::VecDeque<Box<dyn FnOnce(&mut UiState)>>>>;
 
+thread_local! {
+    static ACTION_WAKER: RefCell<Option<Arc<dyn Fn() + Send + Sync>>> = const { RefCell::new(None) };
+}
+
+pub fn set_action_waker(waker: Option<Arc<dyn Fn() + Send + Sync>>) {
+    ACTION_WAKER.with(|cell| *cell.borrow_mut() = waker);
+}
+
 fn push(queue: &ActionQueue, action: impl FnOnce(&mut UiState) + 'static) {
     if let Ok(mut queue) = queue.try_borrow_mut() {
         queue.push_back(Box::new(action));
     }
+    ACTION_WAKER.with(|cell| {
+        if let Some(waker) = cell.borrow().as_ref() {
+            waker();
+        }
+    });
 }
 
 impl UiState {
