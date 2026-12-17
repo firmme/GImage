@@ -14,12 +14,25 @@ component SearchChoice inherits AppButton {
 }
 
 export component SearchBox inherits Rectangle {
+    in property <length> expanded-width: 220px;
+    property <bool> revealed: false;
+    out property <bool> expanded: root.revealed || input.has-focus || App.search-open
+        || App.search-text != "" || App.search-tokens.length > 0;
+    width: root.expanded ? root.expanded-width : 32px;
     height: 32px;
     border-radius: 7px;
-    background: Theme.surface;
-    border-width: 1px;
+    background: root.expanded ? Theme.surface : transparent;
+    border-width: root.expanded ? 1px : 0px;
     border-color: input.has-focus || App.search-open ? Theme.accent : Theme.border;
-    forward-focus: input;
+    // Let a filter button receive the click that moved focus out of the input.
+    collapse-delay := Timer {
+        interval: 140ms;
+        running: false;
+        triggered => {
+            self.stop();
+            if (!input.has-focus) { root.revealed = false; }
+        }
+    }
 
     function open-filters() {
         App.toolbox-open = false;
@@ -28,7 +41,7 @@ export component SearchBox inherits Rectangle {
         App.search-open = true;
     }
 
-    Icon { x: 8px; y: 8px; name: "search"; size: 15px; }
+    if root.expanded: Icon { x: 8px; y: 8px; name: "search"; size: 15px; }
     pills := ScrollView {
         x: 28px;
         width: min(146px, max(0px, root.width - 108px), tokens.preferred-width);
@@ -65,14 +78,18 @@ export component SearchBox inherits Rectangle {
         }
     }
 
-    FocusScope {
+    keys := FocusScope {
+        visible: root.expanded;
         x: 28px + pills.width;
-        width: root.width - self.x - 30px;
+        width: max(0px, root.width - self.x - 30px);
         height: root.height;
         forward-focus: input;
         key-pressed(event) => {
-            if (event.text == Key.Escape && App.search-open) { App.close-search-filters(); return accept; }
-            return reject;
+            if (event.text != Key.Escape) { return reject; }
+            if (App.search-open) { App.close-search-filters(); return accept; }
+            root.revealed = false;
+            App.focus-grid += 1;
+            return accept;
         }
         ContextMenuArea {
             Menu {
@@ -92,8 +109,14 @@ export component SearchBox inherits Rectangle {
                 selection-foreground-color: Theme.on-accent;
                 vertical-alignment: center;
                 single-line: true;
-                accessible-label: "搜索素材";
-                changed has-focus => { if (!self.has-focus) { App.search-changed(self.text, true); } }
+                accessible-label: root.expanded ? "搜索素材" : "";
+                changed has-focus => {
+                    if (!self.has-focus) {
+                        App.search-changed(self.text, true);
+                        collapse-delay.start();
+                        collapse-delay.restart();
+                    } else { collapse-delay.stop(); }
+                }
                 edited => { App.search-changed(self.text, false); }
                 accepted => { App.search-changed(self.text, true); }
             }
@@ -105,7 +128,16 @@ export component SearchBox inherits Rectangle {
             vertical-alignment: center;
         }
     }
-    IconButton {
+    if !root.expanded: IconButton {
+        icon: "search"; tip: "搜索素材";
+        clicked => {
+            App.toolbox-open = false;
+            App.card-size-open = false;
+            root.revealed = true;
+            input.focus();
+        }
+    }
+    if root.expanded: IconButton {
         x: parent.width - 28px; y: 4px;
         side: 24px;
         icon: "filter"; active: App.search-open;

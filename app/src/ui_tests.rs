@@ -2489,11 +2489,50 @@ fn minimum_width_keeps_navigation_search_and_window_controls_visible() {
     for mac in [true, false] {
         app.set_windows(!mac);
         app.set_macos(mac);
-        for label in ["搜索素材", "显示搜索筛选", "视图", "功能菜单", "关闭", if mac { "后退 · ⌘[" } else { "后退 · Alt+←" }] {
+        for label in ["搜索素材", "视图", "功能菜单", "关闭", if mac { "后退 · ⌘[" } else { "后退 · Alt+←" }] {
             let item = ElementHandle::find_by_accessible_label(&window, label).next().unwrap();
             let x = item.absolute_position().x;
             let width = item.size().width;
             assert!(x >= 0. && width > 0. && x + width <= 940., "{label} at {x}, width {width}, mac={mac}");
         }
     }
+}
+
+#[test]
+fn compact_toolbar_expands_search_and_keeps_sort_and_layout_in_menus() {
+    use std::time::Duration;
+    let window = window();
+    window.window().set_size(PhysicalSize::new(940, 600));
+    let app = window.global::<App>();
+    app.set_folder_path("/素材".into());
+    app.set_sort_index(1);
+    app.set_sort_descending(true);
+    let find = |label| ElementHandle::find_by_accessible_label(&window, label).next();
+    let search = find("搜索素材").unwrap();
+    assert_eq!(search.size().width, 32.);
+    assert!(find("显示搜索筛选").is_none());
+    assert!(find("瀑布流").is_none());
+
+    search.mock_single_click(Button::Left);
+    assert!(find("搜索素材").unwrap().size().width > 100.);
+    assert!(find("显示搜索筛选").is_some());
+    window.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+    window.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Escape.into() });
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
+    assert_eq!(find("搜索素材").unwrap().size().width, 32.);
+
+    let chosen = Rc::new(RefCell::new(None));
+    let capture = Rc::clone(&chosen);
+    app.on_sort_changed(move |index, descending| *capture.borrow_mut() = Some((index, descending)));
+    find("排序 · 日期降序").unwrap().mock_single_click(Button::Left);
+    assert!(find("名称").is_some() && find("大小").is_some());
+    find("升序").unwrap().invoke_accessible_default_action();
+    assert_eq!(*chosen.borrow(), Some((1, false)));
+
+    let weak = window.as_weak();
+    app.on_layout_changed(move |layout| weak.unwrap().global::<App>().set_browser_layout(layout));
+    find("视图").unwrap().mock_single_click(Button::Left);
+    find("瀑布流").unwrap().mock_single_click(Button::Left);
+    assert_eq!(app.get_browser_layout(), 1);
+    assert!(find("隐藏文件名").is_some());
 }

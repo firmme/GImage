@@ -1,6 +1,6 @@
 import { Theme } from "theme.slint";
 import { App } from "state.slint";
-import { AppButton, AppToggle, AppSlider, IconButton, MacWindowControls, Segmented } from "widgets.slint";
+import { AppButton, AppToggle, AppSlider, IconButton, MacWindowControls } from "widgets.slint";
 import { SearchBox } from "search.slint";
 import { IconMenu } from "context.slint";
 import { Icon } from "icons.slint";
@@ -150,7 +150,10 @@ export component ToolboxPanel inherits Rectangle {
 }
 
 component CardSizeTrigger inherits ToolbarPopover {
-    width: 32px;
+    in property <bool> icons-only;
+    width: root.icons-only ? 32px : 73px;
+    property <string> layout-icon: App.browser-layout == 1 ? "masonry" : App.browser-layout == 2 ? "justified" : "grid";
+    property <string> layout-tip: "视图 · " + (App.browser-layout == 1 ? "瀑布流" : App.browser-layout == 2 ? "等高拼贴" : "网格");
     trigger-hovered: trigger.hovered;
     panel-hovered <=> App.card-size-hovered;
     open <=> App.card-size-open;
@@ -160,9 +163,12 @@ component CardSizeTrigger inherits ToolbarPopover {
     allow-hover: !App.toolbox-pinned;
     opening => { App.toolbox-open = false; }
 
-    trigger := IconButton {
-        icon: App.card-size-level < 3 ? "tiles-small" : App.card-size-level < 6 ? "tiles-medium" : "tiles-large";
-        accessible-label: "视图"; tip: "视图";
+    trigger := AppButton {
+        text: root.icons-only ? "" : "视图";
+        compact: true; ghost: true;
+        icon: root.layout-icon;
+        accessible-label: "视图";
+        Tooltip { text: @markdown("\{root.layout-tip}"); }
         active: App.card-size-open;
         clicked => { root.toggle-pin(); }
     }
@@ -186,13 +192,14 @@ component ViewToggle inherits Rectangle {
 }
 
 export component CardSizePanel inherits Rectangle {
-    width: 216px;
-    height: 144px;
+    width: 260px;
+    height: 185px;
     border-radius: Theme.radius;
     border-width: 1px;
     border-color: Theme.border-strong;
     background: Theme.elevated;
-    property <bool> hovered: surface.has-hover || slider.hovered || slider.dragging || names.hovered || compact.hovered;
+    property <bool> hovered: surface.has-hover || slider.hovered || slider.dragging || names.hovered || compact.hovered
+        || grid.hovered || masonry.hovered || justified.hovered;
     property <bool> pinned: App.card-size-pinned;
     changed hovered => { App.card-size-hovered = self.hovered; }
     changed pinned => { if (self.pinned) { keys.focus(); } }
@@ -212,6 +219,28 @@ export component CardSizePanel inherits Rectangle {
     VerticalLayout {
         padding: 10px;
         spacing: 2px;
+        HorizontalLayout {
+            spacing: 4px;
+            grid := AppButton {
+                text: "网格"; compact: true; ghost: !self.primary;
+                primary: App.browser-layout == 0;
+                accessible-checkable: true; accessible-checked: self.primary;
+                clicked => { App.layout-changed(0); }
+            }
+            masonry := AppButton {
+                text: "瀑布流"; compact: true; ghost: !self.primary;
+                primary: App.browser-layout == 1;
+                accessible-checkable: true; accessible-checked: self.primary;
+                clicked => { App.layout-changed(1); }
+            }
+            justified := AppButton {
+                text: "等高拼贴"; compact: true; ghost: !self.primary;
+                primary: App.browser-layout == 2;
+                accessible-checkable: true; accessible-checked: self.primary;
+                clicked => { App.layout-changed(2); }
+            }
+        }
+        Rectangle { height: 5px; }
         HorizontalLayout {
             Text { text: "缩略图尺寸"; color: Theme.text; font-size: 13px; }
             Rectangle { horizontal-stretch: 1; }
@@ -237,6 +266,10 @@ export component TitleBar inherits Rectangle {
     property <bool> browser-actions: App.page == 0 && App.has-browser-source;
     property <bool> overflow-actions: root.browser-actions && root.width < 1240px;
     property <bool> preview-actions: App.page == 1 && App.preview-id >= 0;
+    property <bool> sort-open: false;
+    property <bool> main-menu-open: false;
+    changed sort-open => { App.toolbar-menu-open = root.sort-open || root.main-menu-open; }
+    changed main-menu-open => { App.toolbar-menu-open = root.sort-open || root.main-menu-open; }
     property <bool> image-tools: root.preview-actions && !App.preview-video && !App.sel-missing;
 
     height: 40px;
@@ -344,37 +377,38 @@ export component TitleBar inherits Rectangle {
         }
 
         if root.browser-actions: SearchBox {
-            width: clamp(root.width - (root.width < 1050px ? 790px : root.width < 1160px ? 878px : 1042px), 136px, 266px);
+            expanded-width: clamp(root.width - 620px, 136px, 244px);
         }
-        if root.browser-actions: Segmented {
-            width: 136px;
-            emphasized-selection: true;
-            options: ["名称", "日期", "大小"];
-            current: App.sort-index;
-            changed(index) => { App.sort-changed(index, App.sort-descending); }
-        }
-        if root.browser-actions: IconButton {
-            icon: App.sort-descending ? "desc" : "asc";
-            tip: App.sort-descending ? "当前降序 · 切换升序" : "当前升序 · 切换降序";
-            clicked => { App.sort-changed(App.sort-index, !App.sort-descending); }
-        }
-        if root.browser-actions && root.width < 1160px: HorizontalLayout {
-            for label[index] in ["网格", "瀑布流", "等高拼贴"]: IconButton {
-                side: 27px;
-                icon: index == 0 ? "grid" : index == 1 ? "masonry" : "justified";
-                tip: label;
-                active: App.browser-layout == index;
-                clicked => { App.layout-changed(index); App.focus-grid += 1; }
+        if root.browser-actions: sort-menu := IconMenu {
+            changed open => { root.sort-open = self.open; }
+            width: root.width < 1020px ? 32px : 73px;
+            menu-width: 172px;
+            shown-count: 5;
+            active-action: ["name", "date", "size"][App.sort-index];
+            commands: [
+                { label: "名称", action: "name", shown: true },
+                { label: "日期", action: "date", shown: true },
+                { label: "大小", action: "size", shown: true },
+                { label: "升序", icon: App.sort-descending ? "asc" : "check", action: "asc", shown: true, divider: true },
+                { label: "降序", icon: App.sort-descending ? "check" : "desc", action: "desc", shown: true },
+            ];
+            chosen(action) => {
+                if (action == "asc" || action == "desc") { App.sort-changed(App.sort-index, action == "desc"); }
+                else { App.sort-changed(action == "name" ? 0 : action == "date" ? 1 : 2, App.sort-descending); }
+            }
+            AppButton {
+                text: root.width < 1020px ? "" : "排序";
+                icon: App.sort-descending ? "desc" : "asc";
+                ghost: true; compact: true; active: sort-menu.open;
+                accessible-label: "排序 · " + ["名称", "日期", "大小"][App.sort-index] + (App.sort-descending ? "降序" : "升序");
+                clicked => {
+                    App.toolbox-open = false;
+                    App.card-size-open = false;
+                    sort-menu.show-at(0px, root.height - 4px);
+                }
             }
         }
-        if root.browser-actions && root.width >= 1160px: Segmented {
-            width: 174px;
-            emphasized-selection: true;
-            options: ["网格", "瀑布流", "等高拼贴"];
-            current: App.browser-layout;
-            changed(index) => { App.layout-changed(index); App.focus-grid += 1; }
-        }
-        if root.browser-actions: CardSizeTrigger {}
+        if root.browser-actions: CardSizeTrigger { icons-only: root.width < 1020px; }
         if App.page == 0 && !root.overflow-actions: IconButton {
             icon: "folder"; tip: "打开目录"; clicked => { App.open-folder(); }
         }
@@ -386,7 +420,7 @@ export component TitleBar inherits Rectangle {
             clicked => { App.page-requested(3); }
         }
         menu-anchor := IconMenu {
-            changed open => { App.toolbar-menu-open = self.open; }
+            changed open => { root.main-menu-open = self.open; }
             width: 32px;
             menu-width: 220px;
             shown-count: 4 + (App.updater-available ? 1 : 0) + (App.page != 0 || App.fullscreen || root.overflow-actions ? 1 : 0) + ((App.fullscreen || root.overflow-actions) && App.active-tasks == 0 ? 1 : 0) + (root.preview-actions ? (App.preview-video ? 2 : 4) : App.page == 2 ? 1 : 0)

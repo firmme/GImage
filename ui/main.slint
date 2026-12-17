@@ -243,7 +243,7 @@ export component MainWindow inherits Window {
             y: App.toolbox-y;
         }
         if App.page == 0 && !App.fullscreen && App.card-size-open: CardSizePanel {
-            x: clamp(App.card-size-x - self.width + 32px, 4px, max(4px, app-root.width - self.width - 4px));
+            x: clamp(App.card-size-x - self.width + (app-root.width < 1020px ? 32px : 73px), 4px, max(4px, app-root.width - self.width - 4px));
             y: App.card-size-y;
         }
         if App.page == 0 && !App.fullscreen && App.search-open && App.has-browser-source: TouchArea {
