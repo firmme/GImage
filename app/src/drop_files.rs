@@ -350,12 +350,12 @@ pub(crate) fn navigation_ready(window: &MainWindow) -> bool {
 }
 
 #[derive(Default)]
-struct NavigationInput {
+pub(crate) struct NavigationInput {
     cursor: Option<(f32, f32)>,
 }
 
 impl NavigationInput {
-    fn handle(&mut self, window: &MainWindow, scale: f64, event: &WindowEvent) -> bool {
+    pub(crate) fn handle(&mut self, window: &MainWindow, scale: f64, event: &WindowEvent) -> bool {
         use slint::winit_030::winit::event::{ElementState, MouseButton};
         let app = window.global::<App>();
         match event {
@@ -368,6 +368,30 @@ impl NavigationInput {
                 button: button @ (MouseButton::Back | MouseButton::Forward), .. }
                 if navigation_ready(window) => {
                 app.invoke_folder_navigation(if *button == MouseButton::Back { "back" } else { "forward" }.into());
+                return true;
+            }
+            #[cfg(windows)]
+            WindowEvent::MouseWheel {
+                delta: slint::winit_030::winit::event::MouseScrollDelta::LineDelta(0., y),
+                ..
+            } if y.is_finite() && *y != 0. && app.get_page() == 0
+                && app.get_browser_layout() != 0 && navigation_ready(window) => {
+                let Some((x, cursor_y)) = self.cursor else { return false };
+                let left = app.get_file_grid_x();
+                let top = app.get_file_grid_y();
+                if !(left..left + app.get_file_grid_width()).contains(&x)
+                    || !(top..top + app.get_file_grid_height()).contains(&cursor_y) {
+                    return false;
+                }
+                // Winit's line wheel is animated by Slint for 180 ms per tick.
+                // Use the instant event route for these heavier layouts, retaining
+                // Slint's own hit testing, modifiers and bounds. Pixel gestures
+                // retain the backend's native scrolling.
+                window.window().dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                    position: slint::LogicalPosition::new(x, cursor_y),
+                    delta_x: 0.,
+                    delta_y: *y * 60.,
+                });
                 return true;
             }
             WindowEvent::PinchGesture { .. } | WindowEvent::DoubleTapGesture { .. }

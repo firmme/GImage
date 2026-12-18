@@ -3447,6 +3447,40 @@ mod update_dialog_tests {
                 app.get_file_grid_x() + app.get_file_grid_width() * 0.5,
                 app.get_file_grid_y() + app.get_file_grid_height() * 0.5,
             );
+            #[cfg(windows)]
+            {
+                use slint::winit_030::winit::event::{
+                    DeviceId, MouseScrollDelta, TouchPhase, WindowEvent as NativeEvent,
+                };
+                let mut input = super::drop_files::NavigationInput::default();
+                let device_id = DeviceId::dummy();
+                input.handle(&ui, 1., &NativeEvent::CursorMoved {
+                    device_id, position: (position.x as f64, position.y as f64).into(),
+                });
+                for delta in [-1.0_f32, -1., 1.] {
+                    let before = app.get_file_grid_scroll();
+                    let handled = input.handle(&ui, 1., &NativeEvent::MouseWheel {
+                        device_id,
+                        delta: MouseScrollDelta::LineDelta(0., delta),
+                        phase: TouchPhase::Moved,
+                    });
+                    assert_eq!(handled, layout != BrowserLayout::Grid);
+                    if handled {
+                        let after = app.get_file_grid_scroll();
+                        assert!((after - before - delta * 60.).abs() < 0.1,
+                            "{layout:?}: wheel moved {} px instead of {} px immediately", after - before, delta * 60.);
+                    }
+                }
+                let offset = app.get_file_grid_scroll();
+                i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
+                assert!((app.get_file_grid_scroll() - offset).abs() < 0.1,
+                    "{layout:?}: motion continued after the last wheel event");
+                assert!(!input.handle(&ui, 1., &NativeEvent::MouseWheel {
+                    device_id,
+                    delta: MouseScrollDelta::PixelDelta((0., -5.).into()),
+                    phase: TouchPhase::Moved,
+                }), "native touchpad input should not be replaced");
+            }
             for _ in 0..60 {
                 ui.window().dispatch_event(WindowEvent::PointerScrolled {
                     position, delta_x: 0., delta_y: -24.,
