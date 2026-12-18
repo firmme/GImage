@@ -12,29 +12,65 @@ pub(in crate::ui) struct Flow {
     pub(in crate::ui) nearby: Vec<usize>,
     size: (f32, f32),
     label: f32,
-    placements: Rc<VecModel<Placement>>,
+    placements: Rc<PlacementModel>,
     pub(super) resident: Vec<usize>,
+    mount_window: Option<(f32, f32)>,
     first_paint: Option<Instant>,
     last_top: Option<f32>,
     last_scroll: Option<Instant>,
     pub(in crate::ui) pending: Option<Instant>,
 }
 
-fn update_placements(model: &VecModel<Placement>, tiles: &[Placement]) {
+#[derive(Default)]
+struct PlacementModel {
+    rows: std::cell::RefCell<Vec<Placement>>,
+    notify: slint::ModelNotify,
+}
+
+impl Model for PlacementModel {
+    type Data = Placement;
+
+    fn row_count(&self) -> usize { self.rows.borrow().len() }
+    fn row_data(&self, row: usize) -> Option<Placement> { self.rows.borrow().get(row).cloned() }
+    fn model_tracker(&self) -> &dyn slint::ModelTracker { &self.notify }
+}
+
+fn update_placements(model: &PlacementModel, tiles: &[Placement]) {
     let mut index = 0;
-    for tile in tiles {
-        while model.row_data(index).is_some_and(|old| old.slot < tile.slot) {
-            model.remove(index);
-        }
-        match model.row_data(index) {
-            Some(old) if old.slot == tile.slot => {
-                if &old != tile { model.set_row_data(index, tile.clone()); }
+    while let Some(tile) = tiles.get(index) {
+        let old = model.row_data(index);
+        match old {
+            Some(old) if old.slot < tile.slot => {
+                let count = {
+                    let mut rows = model.rows.borrow_mut();
+                    let count = rows[index..].partition_point(|p| p.slot < tile.slot);
+                    rows.drain(index..index + count);
+                    count
+                };
+                model.notify.row_removed(index, count);
             }
-            _ => model.insert(index, tile.clone()),
+            Some(old) if old.slot == tile.slot => {
+                if &old != tile {
+                    model.rows.borrow_mut()[index] = tile.clone();
+                    model.notify.row_changed(index);
+                }
+                index += 1;
+            }
+            old => {
+                let count = old.map_or(tiles.len() - index, |old| {
+                    tiles[index..].partition_point(|p| p.slot < old.slot)
+                });
+                model.rows.borrow_mut().splice(index..index, tiles[index..index + count].iter().cloned());
+                model.notify.row_added(index, count);
+                index += count;
+            }
         }
-        index += 1;
     }
-    while model.row_count() > index { model.remove(index); }
+    let tail = model.row_count() - index;
+    if tail > 0 {
+        model.rows.borrow_mut().truncate(index);
+        model.notify.row_removed(index, tail);
+    }
 }
 
 impl Flow {
@@ -124,6 +160,20 @@ impl Flow {
 
     pub(super) fn edge(&self, slot: usize) -> Option<f32> {
         self.tiles.get(slot).map(|p| p.w.max(p.h - self.label))
+    }
+
+    // Keep a guard band around the viewport so each pixel of scrolling does
+    // not insert/remove Slint repeaters or evict recently displayed images.
+    fn next_mount_window(&self, top: f32, bottom: f32) -> Option<(f32, f32)> {
+        let padding = ((bottom - top) * 0.75).max(self.size.1).min(640.);
+        let margin = padding * 0.35;
+        if self.mount_window.is_some_and(|(low, high)| {
+            (low <= 0. || top >= low + margin) && bottom <= high - margin
+        }) {
+            None
+        } else {
+            Some(((top - padding).max(0.), bottom + padding))
+        }
     }
 
     fn intersecting(&self, top: f32, bottom: f32) -> impl Iterator<Item = &Placement> {
@@ -332,11 +382,8 @@ impl UiState {
         let folders = app.get_file_grid_prefix() as usize;
         let mut visible = Vec::new();
         let mut nearby = Vec::new();
-        let mut tiles = Vec::new();
-        let mut resident = Vec::new();
         let mut folder_range = folders..folders;
         for p in flow.intersecting(top - flow.size.1, bottom + flow.size.1) {
-            tiles.push(p.clone());
             let slot = p.slot as usize;
             if slot < folders {
                 if folder_range.is_empty() {
@@ -345,7 +392,6 @@ impl UiState {
                 folder_range.end = slot + 1;
             } else {
                 let index = slot - folders;
-                resident.push(index);
                 if p.y < bottom && p.y + p.h > top {
                     visible.push(index);
                 } else {
@@ -359,14 +405,23 @@ impl UiState {
         {
             flow.first_paint = None;
         }
-        if flow.first_paint.is_none() {
+        let old = if flow.first_paint.is_none()
+            && let Some((low, high)) = flow.next_mount_window(top, bottom)
+        {
+            let tiles: Vec<_> = flow.intersecting(low, high).cloned().collect();
+            let resident = tiles.iter()
+                .filter_map(|tile| (tile.slot as usize).checked_sub(folders))
+                .collect();
             update_placements(&flow.placements, &tiles);
-        }
+            flow.mount_window = Some((low, high));
+            std::mem::replace(&mut flow.resident, resident)
+        } else {
+            Vec::new()
+        };
 
         let changed = flow.visible != visible || flow.nearby != nearby;
         flow.visible = visible;
         flow.nearby = nearby;
-        let old = std::mem::replace(&mut flow.resident, resident);
         for i in old {
             if self.browser.selected_index != Some(i)
                 && self.browser.flow.resident.binary_search(&i).is_err()
@@ -388,6 +443,52 @@ impl UiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffered_scroll_covers_viewport_without_repeated_model_updates() {
+        let ratios: Vec<_> = (0..2400).map(|i| [0.45, 1., 1.4, 2.2][i % 4]).collect();
+        for layout in [BrowserLayout::Masonry, BrowserLayout::Justified] {
+            let mut flow = Flow::build(layout, 1140., 184., 6, 8, &ratios, 8., 27.);
+            let height = 680.;
+            let mut old_changes = 0;
+            let mut updates = 0;
+            let mut previous = Vec::new();
+            let mut previous_mount = Vec::new();
+            let mut old_mutations = 0;
+            let mut mutations = 0;
+            let update_count = |old: &[i32], next: &[i32]| {
+                old.iter().filter(|&slot| next.binary_search(slot).is_err()).count()
+                    + next.iter().filter(|&slot| old.binary_search(slot).is_err()).count()
+            };
+            // Slow forward scroll, reverse, then a large scrollbar jump.
+            for top in (0..240).chain((0..240).rev()).map(|i| i as f32 * 24.)
+                .chain([9000., 400.])
+            {
+                let bottom = top + height;
+                let old: Vec<_> = flow.intersecting(top - flow.size.1, bottom + flow.size.1)
+                    .map(|p| p.slot).collect();
+                if old != previous {
+                    old_changes += 1;
+                    old_mutations += update_count(&previous, &old);
+                    previous = old;
+                }
+                if let Some((low, high)) = flow.next_mount_window(top, bottom) {
+                    let tiles: Vec<_> = flow.intersecting(low, high).cloned().collect();
+                    let next: Vec<_> = tiles.iter().map(|p| p.slot).collect();
+                    mutations += update_count(&previous_mount, &next);
+                    previous_mount = next;
+                    update_placements(&flow.placements, &tiles);
+                    flow.mount_window = Some((low, high));
+                    updates += 1;
+                }
+                let mounted: Vec<_> = flow.placements.iter().map(|p| p.slot).collect();
+                assert!(flow.intersecting(top, bottom).all(|p| mounted.binary_search(&p.slot).is_ok()));
+                assert!(mounted.len() < 150, "must keep virtualization bounded");
+            }
+            println!("{layout:?}: model updates {old_changes} -> {updates}, row mutations {old_mutations} -> {mutations}");
+            assert!(updates * 2 < old_changes, "scroll should batch placement changes");
+        }
+    }
 
     #[test]
     fn large_compact_tiles_fit_with_no_filename_strip() {

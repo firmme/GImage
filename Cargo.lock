@@ -1673,7 +1673,7 @@ dependencies = [
 
 [[package]]
 name = "gimage-app"
-version = "0.3.23"
+version = "0.3.24"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1713,7 +1713,7 @@ dependencies = [
 
 [[package]]
 name = "gimage-cache"
-version = "0.3.23"
+version = "0.3.24"
 dependencies = [
  "gimage-core",
  "image",
@@ -1722,7 +1722,7 @@ dependencies = [
 
 [[package]]
 name = "gimage-catalog"
-version = "0.3.23"
+version = "0.3.24"
 dependencies = [
  "gimage-core",
  "rusqlite",
@@ -1735,7 +1735,7 @@ dependencies = [
 
 [[package]]
 name = "gimage-core"
-version = "0.3.23"
+version = "0.3.24"
 dependencies = [
  "regex",
  "serde",
@@ -1745,7 +1745,7 @@ dependencies = [
 
 [[package]]
 name = "gimage-engine"
-version = "0.3.23"
+version = "0.3.24"
 dependencies = [
  "ab_glyph",
  "cc",
@@ -1764,7 +1764,7 @@ dependencies = [
 
 [[package]]
 name = "gimage-task-queue"
-version = "0.3.23"
+version = "0.3.24"
 dependencies = [
  "gimage-core",
 ]
@@ -5450,7 +5450,7 @@ dependencies = [
 
 [[package]]
 name = "tracing-subscriber"
-version = "0.3.23"
+version = "0.3.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
 dependencies = [

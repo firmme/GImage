@@ -3411,6 +3411,58 @@ mod update_dialog_tests {
     }
 
     #[test]
+    fn wheel_scroll_and_visible_thumbnails_work_in_all_layouts() {
+        use gimage_core::BrowserLayout;
+        use slint::platform::WindowEvent;
+
+        let (temp, _, ui, mut state, queue) = browser_fixture();
+        let gallery = temp.path().join("mixed");
+        std::fs::create_dir(&gallery).unwrap();
+        for (i, (w, h)) in [(320, 180), (180, 320), (256, 256)].into_iter().enumerate() {
+            image::RgbaImage::from_pixel(w, h, image::Rgba([40, 60, 90, 255]))
+                .save(gallery.join(format!("{i:03}.png"))).unwrap();
+        }
+        for i in 3..180 {
+            std::fs::copy(gallery.join(format!("{:03}.png", i % 3)),
+                          gallery.join(format!("{i:03}.png"))).unwrap();
+        }
+        let app = ui.global::<App>();
+        state.open_folder_visit(gallery, false, false);
+        browser_wait(&mut state, &queue, Duration::from_secs(8), |s| {
+            s.browser.entries.len() == 180 && !app.get_scanning()
+        });
+        for layout in [BrowserLayout::Grid, BrowserLayout::Masonry, BrowserLayout::Justified] {
+            let mut settings = state.core.settings_snapshot();
+            settings.browser_layout = layout;
+            state.core.update_settings(settings);
+            app.set_browser_layout(layout as i32);
+            state.rebuild_rows();
+            app.set_file_restore_offset(0.);
+            app.set_file_restore_serial(app.get_file_restore_serial().wrapping_add(1));
+            browser_wait(&mut state, &queue, Duration::from_secs(8), |_| {
+                app.get_file_grid_width() > 1. && app.get_file_grid_scroll().abs() < 1.
+                    && (layout == BrowserLayout::Grid || app.get_placements().row_count() > 0)
+            });
+            let position = slint::LogicalPosition::new(
+                app.get_file_grid_x() + app.get_file_grid_width() * 0.5,
+                app.get_file_grid_y() + app.get_file_grid_height() * 0.5,
+            );
+            for _ in 0..60 {
+                ui.window().dispatch_event(WindowEvent::PointerScrolled {
+                    position, delta_x: 0., delta_y: -24.,
+                });
+                browser_wait(&mut state, &queue, Duration::from_secs(2), |_| true);
+            }
+            assert!(app.get_file_grid_scroll() < -500., "{layout:?}: wheel did not scroll");
+            browser_wait(&mut state, &queue, Duration::from_secs(8), |s| {
+                s.browser.entries.iter().enumerate().any(|(i, e)| {
+                    i > 12 && s.thumbnail_visible(i) && e.thumb.is_some()
+                })
+            });
+        }
+    }
+
+    #[test]
     fn browser_directory_scroll_is_not_shared_and_is_restored_on_return() {
         let (temp, _core, ui, mut state, queue) = browser_fixture();
         let a = temp.path().join("a");
