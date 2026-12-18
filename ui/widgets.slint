@@ -671,10 +671,12 @@ export component FolderDragArea inherits TouchArea {
     out property <bool> drag-started: false;
     out property <int> click-mode: 0;
     in property <bool> browser-card: false;
+    in property <bool> drag-enabled: true;
     property <length> press-x;
     property <length> press-y;
     callback context-requested(length, length);
-    mouse-cursor: App.drop-active ? (App.drop-valid ? MouseCursor.move : MouseCursor.not-allowed) : MouseCursor.pointer;
+    mouse-cursor: !root.drag-enabled ? MouseCursor.default
+        : App.drop-active ? (App.drop-valid ? MouseCursor.move : MouseCursor.not-allowed) : MouseCursor.pointer;
     pointer-event(event) => {
         if (event.kind == PointerEventKind.down) {
             if (event.button == PointerEventButton.left) {
@@ -688,7 +690,7 @@ export component FolderDragArea inherits TouchArea {
         }
     }
     moved => {
-        if (self.pressed && self.click-mode == 0 && !self.drag-started &&
+        if (root.drag-enabled && self.pressed && self.click-mode == 0 && !self.drag-started &&
             (abs(self.mouse-x - self.press-x) > 6px || abs(self.mouse-y - self.press-y) > 6px)) {
             self.drag-started = true;
             if (root.browser-card) { App.drag-folder-selection(root.directory); }

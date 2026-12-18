@@ -595,8 +595,8 @@ pub fn child_folder_infos(
     let indexes: std::collections::HashMap<_, _> = folders.iter().enumerate()
         .filter_map(|(index, folder)| Some((folder_name_key(folder.path.file_name()?), index)))
         .collect();
-    let remote = is_remote_directory(root);
-    let mut descendant_covers = if remote { vec![Vec::new(); folders.len()] } else { Vec::new() };
+    const MAX_DESCENDANT_COVERS: usize = 8;
+    let mut descendant_covers = vec![Vec::new(); folders.len()];
     for file in files {
         let Some(relative) = strip_root_relative(&file.path, root) else { continue };
         let mut components = relative.components();
@@ -609,11 +609,11 @@ pub fn child_folder_infos(
         if !show_hidden_assets && settings.hidden_assets.contains(&path) { continue; }
 
         folder.media = folder.media.saturating_add(1);
-        // Prefer direct files. A network folder that just groups other
-        // directories may use a few already indexed descendants as fallback.
+        // Prefer direct files. Reuse a few indexed descendants as fallback
+        // without scanning or decoding additional files here.
         if rest.components().count() == 1 {
             folder.covers.push(gimage_catalog::ScannedFile { path, ..file.clone() });
-        } else if remote && descendant_covers[index].len() < 8 {
+        } else if descendant_covers[index].len() < MAX_DESCENDANT_COVERS {
             descendant_covers[index].push(gimage_catalog::ScannedFile { path, ..file.clone() });
         }
     }
@@ -622,9 +622,7 @@ pub fn child_folder_infos(
         folder.covers.sort_by_cached_key(|file| {
             (preferred != Some(&file.path), file_name_of(&file.path).to_lowercase())
         });
-        if let Some(fallback) = descendant_covers.get_mut(index) {
-            folder.covers.append(fallback);
-        }
+        folder.covers.append(&mut descendant_covers[index]);
     }
     folders
 }

@@ -11,7 +11,29 @@ pub(in crate::ui) struct Flow {
     pub(in crate::ui) nearby: Vec<usize>,
     size: (f32, f32),
     label: f32,
+    placements: Rc<VecModel<Placement>>,
+    pub(super) resident: Vec<usize>,
+    first_paint: Option<Instant>,
+    last_top: Option<f32>,
+    last_scroll: Option<Instant>,
     pub(in crate::ui) pending: Option<Instant>,
+}
+
+fn update_placements(model: &VecModel<Placement>, tiles: &[Placement]) {
+    let mut index = 0;
+    for tile in tiles {
+        while model.row_data(index).is_some_and(|old| old.slot < tile.slot) {
+            model.remove(index);
+        }
+        match model.row_data(index) {
+            Some(old) if old.slot == tile.slot => {
+                if &old != tile { model.set_row_data(index, tile.clone()); }
+            }
+            _ => model.insert(index, tile.clone()),
+        }
+        index += 1;
+    }
+    while model.row_count() > index { model.remove(index); }
 }
 
 impl Flow {
@@ -179,6 +201,9 @@ impl UiState {
             self.request_visible_thumbnails();
             return;
         }
+        let width = app.get_file_grid_width();
+        // The flow ScrollView measures only after the first page mounts it.
+        if width <= 1. || self.browser.entries.is_empty() { return; }
         let ratios: Vec<_> = self
             .browser
             .entries
@@ -193,15 +218,15 @@ impl UiState {
             })
             .collect();
         let card = app.get_card_size().min(app.get_file_grid_width()).max(1.);
-        let width = app.get_file_grid_width().max(1.);
         let columns = self.browser.columns.max(1);
         let folders = app.get_file_grid_prefix() as usize;
-        // A batch of newly known ratios can move even a previously visible selection.
-        let keep = self
-            .browser
-            .selected_index
-            .filter(|i| self.browser.flow.visible.binary_search(i).is_ok());
-        self.browser.flow = Flow::build(
+        let previous = &self.browser.flow;
+        let initial = previous.tiles.is_empty();
+        let top = -app.get_file_grid_scroll();
+        // Keep the item at the top stationary when late dimensions change.
+        let anchor = previous.pending.and_then(|_| previous.intersecting(top, top + 1.)
+            .next().map(|p| (p.slot as usize, top - p.y)));
+        let mut next = Flow::build(
             layout,
             width,
             card,
@@ -211,14 +236,44 @@ impl UiState {
             app.get_card_gap(),
             app.get_label_height(),
         );
-        if let Some(index) = keep {
-            self.browser.flow.reveal(&app, folders + index);
-        }
+        next.placements = Rc::clone(&previous.placements);
+        next.resident = std::mem::take(&mut self.browser.flow.resident);
+        next.first_paint = if initial {
+            Some(Instant::now() + Duration::from_millis(220))
+        } else {
+            self.browser.flow.first_paint
+        };
+        next.last_top = self.browser.flow.last_top;
+        next.last_scroll = self.browser.flow.last_scroll;
+        self.browser.flow = next;
         app.set_flow_height(
             self.browser.flow.max_bottom.last().copied().unwrap_or(0.) + app.get_card_gap(),
         );
-        app.set_placements(ModelRc::default());
+        if initial {
+            app.set_placements(ModelRc::new(Rc::clone(&self.browser.flow.placements)));
+        }
+        if let Some((slot, inside)) = anchor
+            && let Some(tile) = self.browser.flow.tiles.get(slot)
+        {
+            self.restore_scroll_offset(false, (tile.y + inside.min((tile.h - 1.).max(0.))).max(0.));
+        }
         self.flow_viewport();
+    }
+
+    pub(in crate::ui) fn tick_flow(&mut self, now: Instant) {
+        if self.page != 0 || self.browser.entries.is_empty() { return; }
+        let flow = &self.browser.flow;
+        let initial_due = flow.first_paint.is_some_and(|deadline| {
+            self.browser.restore_file_scroll.is_none()
+                && (now >= deadline || (!flow.visible.is_empty()
+                    && flow.visible.iter().all(|&i| self.browser.entries.get(i).is_some_and(Entry::has_layout_ratio))))
+        });
+        let scroll_idle = flow.last_scroll.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_millis(170));
+        if (initial_due || (scroll_idle && flow.pending.is_some_and(|due| now >= due))) && flow.pending.is_some() {
+            self.rebuild_flow();
+        } else if initial_due {
+            self.flow_viewport();
+        }
     }
 
     pub(in crate::ui) fn flow_viewport(&mut self) {
@@ -226,18 +281,27 @@ impl UiState {
         if app.get_browser_layout() == 0 || self.page != 0 || self.browser.entries.is_empty() {
             return;
         }
+        let width = app.get_file_grid_width();
+        if width <= 1. || app.get_file_grid_height() <= 1. { return; }
+        if self.browser.flow.tiles.is_empty() {
+            self.rebuild_flow();
+            return;
+        }
         let flow = &mut self.browser.flow;
-        if flow.size != (app.get_file_grid_width(), app.get_file_card_width())
-            && app.get_file_grid_width() > 0.
-        {
-            self.browser.pending_columns = Some(Instant::now() + Duration::from_millis(100));
+        let now = Instant::now();
+        if (flow.size.0 - width).abs() > 0.5 && self.browser.pending_columns.is_none() {
+            self.browser.pending_columns = Some(now + Duration::from_millis(100));
         }
         let top = -app.get_file_grid_scroll();
+        if flow.last_top.replace(top).is_some_and(|old| (old - top).abs() > 0.5) {
+            flow.last_scroll = Some(now);
+        }
         let bottom = top + app.get_file_grid_height().max(1.);
         let folders = app.get_file_grid_prefix() as usize;
         let mut visible = Vec::new();
         let mut nearby = Vec::new();
         let mut tiles = Vec::new();
+        let mut resident = Vec::new();
         let mut folder_range = folders..folders;
         for p in flow.intersecting(top - flow.size.1, bottom + flow.size.1) {
             tiles.push(p.clone());
@@ -247,34 +311,43 @@ impl UiState {
                     folder_range.start = slot;
                 }
                 folder_range.end = slot + 1;
-            } else if p.y < bottom && p.y + p.h > top {
-                visible.push(slot - folders);
             } else {
-                nearby.push(slot - folders);
+                let index = slot - folders;
+                resident.push(index);
+                if p.y < bottom && p.y + p.h > top {
+                    visible.push(index);
+                } else {
+                    nearby.push(index);
+                }
             }
         }
-        if flow.visible == visible
-            && flow.nearby == nearby
-            && app.get_placements().iter().eq(tiles.iter().cloned())
+        let ready = visible.iter().all(|&i| self.browser.entries.get(i).is_some_and(Entry::has_layout_ratio));
+        if self.browser.restore_file_scroll.is_none()
+            && flow.first_paint.is_some_and(|deadline| now >= deadline || (ready && flow.pending.is_none()))
         {
-            return;
+            flow.first_paint = None;
         }
-        app.set_placements(ModelRc::new(VecModel::from(tiles)));
+        if flow.first_paint.is_none() {
+            update_placements(&flow.placements, &tiles);
+        }
 
+        let changed = flow.visible != visible || flow.nearby != nearby;
+        flow.visible = visible;
         flow.nearby = nearby;
-        let old = std::mem::replace(&mut flow.visible, visible);
+        let old = std::mem::replace(&mut flow.resident, resident);
         for i in old {
-            if !self.thumbnail_visible(i) {
-                let entry = &mut self.browser.entries[i];
-                if entry.thumb.take().is_some() {
-                    entry.state = 0;
-                    self.refresh_row(i);
-                }
+            if self.browser.selected_index != Some(i)
+                && self.browser.flow.resident.binary_search(&i).is_err()
+                && let Some(entry) = self.browser.entries.get_mut(i)
+                && entry.thumb.take().is_some()
+            {
+                entry.state = 0;
+                self.refresh_row(i);
             }
         }
         if folders > 0 && self.browser.visible_folders != folder_range {
             self.set_folder_viewport(folder_range);
-        } else {
+        } else if changed {
             self.request_visible_thumbnails();
         }
     }

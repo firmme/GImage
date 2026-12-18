@@ -20,8 +20,14 @@ impl Entry {
             || (self.meta.width.unwrap_or(0) > 0 && self.meta.height.unwrap_or(0) > 0) {
             return false;
         }
-        self.ratio = Some(w as f32 / h as f32);
-        true
+        let ratio = w as f32 / h as f32;
+        self.ratio = Some(ratio);
+        (ratio - 1.).abs() > 0.002
+    }
+
+    pub(super) fn has_layout_ratio(&self) -> bool {
+        self.ratio.is_some() || self.state == 2 || self.meta.missing
+            || (self.meta.width.unwrap_or(0) > 0 && self.meta.height.unwrap_or(0) > 0)
     }
 }
 
@@ -400,7 +406,9 @@ impl UiState {
             entry.row = slot / columns;
             entry.col = slot % columns - folder_count.saturating_sub(entry.row * columns);
             if self.browser.selected != Some(entry.meta.id)
-                && (app.get_browser_layout() != 0 || !self.browser.visible_rows.contains(&entry.row))
+                && (if app.get_browser_layout() != 0 {
+                    self.browser.flow.resident.binary_search(&index).is_err()
+                } else { !self.browser.visible_rows.contains(&entry.row) })
                 && entry.thumb.take().is_some() {
                 entry.state = 0;
             }

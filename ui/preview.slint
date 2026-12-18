@@ -612,30 +612,27 @@ export component PreviewOverlay inherits Rectangle {
         width: parent.width;
         height: parent.height;
         Menu {
-            MenuItem { title: "全屏预览"; activated => { App.file-action(App.preview-id, "fullscreen"); } }
-            if App.context-browse == 0: MenuItem { title: "预览素材"; activated => { App.file-action(App.preview-id, "preview"); } }
-            if App.context-rename == 0: MenuItem { title: "批量重命名"; activated => { App.file-action(App.preview-id, "context-rename"); } }
-            if App.context-browse == 1 || App.context-rename == 1: Menu {
-                title: "GImage 工具";
-                if App.context-browse == 1: MenuItem { title: "预览素材"; activated => { App.file-action(App.preview-id, "preview"); } }
-                if App.context-rename == 1: MenuItem { title: "批量重命名"; activated => { App.file-action(App.preview-id, "context-rename"); } }
-            }
-            MenuSeparator {}
-            MenuItem { title: "重命名"; activated => { App.file-action(App.preview-id, "rename"); } }
-            MenuItem { title: "复制文件"; activated => { App.file-action(App.preview-id, "copy-file"); } }
-            if App.native-tools: MenuItem { title: "剪切文件"; activated => { App.file-action(App.preview-id, "cut-file"); } }
-            MenuItem { title: "复制文件名"; activated => { App.file-action(App.preview-id, "copy-name"); } }
-            MenuItem { title: "复制完整路径"; activated => { App.file-action(App.preview-id, "copy-path"); } }
-            MenuSeparator {}
-            MenuItem { title: "设为文件夹封面"; activated => { App.file-action(App.preview-id, "cover"); } }
-            MenuItem { title: App.sel-hidden ? "取消隐藏" : "隐藏素材"; activated => { App.file-action(App.preview-id, "hide"); } }
-            MenuItem { title: "导出副本"; activated => { App.file-action(App.preview-id, "export"); } }
-            MenuSeparator {}
             MenuItem { title: "使用默认应用打开"; activated => { App.file-action(App.preview-id, "open"); } }
             MenuItem { title: App.macos ? "在访达中显示" : App.windows ? "在资源管理器中显示" : "显示文件位置"; activated => { App.file-action(App.preview-id, "reveal"); } }
-            if App.native-tools: MenuItem { title: "属性"; activated => { App.file-action(App.preview-id, "properties"); } }
             MenuSeparator {}
-            MenuItem { title: "删除"; activated => { App.file-action(App.preview-id, "recycle"); } }
+            MenuItem { title: "复制文件"; activated => { App.file-action(App.preview-id, "copy-file"); } }
+            MenuItem { title: "复制完整路径"; activated => { App.file-action(App.preview-id, "copy-path"); } }
+            Menu {
+                title: "文件管理";
+                MenuItem { title: "重命名"; activated => { App.file-action(App.preview-id, "rename"); } }
+                if App.native-tools: MenuItem { title: "剪切文件"; activated => { App.file-action(App.preview-id, "cut-file"); } }
+                MenuItem { title: "复制文件名"; activated => { App.file-action(App.preview-id, "copy-name"); } }
+                if App.native-tools: MenuItem { title: "属性"; activated => { App.file-action(App.preview-id, "properties"); } }
+            }
+            Menu {
+                title: "素材工具";
+                MenuItem { title: "设为文件夹封面"; activated => { App.file-action(App.preview-id, "cover"); } }
+                MenuItem { title: App.sel-hidden ? "取消隐藏" : "隐藏素材"; activated => { App.file-action(App.preview-id, "hide"); } }
+                MenuItem { title: "导出副本"; activated => { App.file-action(App.preview-id, "export"); } }
+                if App.context-rename != 2: MenuItem { title: "批量重命名"; activated => { App.file-action(App.preview-id, "context-rename"); } }
+            }
+            MenuSeparator {}
+            MenuItem { title: "移到回收站"; activated => { App.file-action(App.preview-id, "recycle"); } }
         }
         // The OS draws the glyph over its video view; this aligned target handles input.
         play-target := TouchArea {

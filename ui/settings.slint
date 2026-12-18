@@ -475,27 +475,30 @@ component SettingsPage inherits Rectangle {
                                     AppToggle { checked <=> App.settings-explorer-menu; }
                                 }
                                 SettingRow {
-                                    label: "浏览图片";
+                                    label: "预览素材";
+                                    hint: "在主菜单中显示";
                                     Segmented {
-                                        options: ["主菜单", "子菜单", "隐藏"];
-                                        current: App.settings-context-browse;
-                                        changed(index) => { App.settings-context-browse = index; }
+                                        options: ["显示", "隐藏"];
+                                        current: App.settings-context-browse == 2 ? 1 : 0;
+                                        changed(index) => { App.settings-context-browse = index == 0 ? 0 : 2; }
                                     }
                                 }
                                 SettingRow {
                                     label: "转换图片";
+                                    hint: "在「素材工具」中显示";
                                     Segmented {
-                                        options: ["主菜单", "子菜单", "隐藏"];
-                                        current: App.settings-context-convert;
-                                        changed(index) => { App.settings-context-convert = index; }
+                                        options: ["显示", "隐藏"];
+                                        current: App.settings-context-convert == 2 ? 1 : 0;
+                                        changed(index) => { App.settings-context-convert = index == 0 ? 1 : 2; }
                                     }
                                 }
                                 SettingRow {
                                     label: "批量重命名";
+                                    hint: "在「素材工具」中显示";
                                     Segmented {
-                                        options: ["主菜单", "子菜单", "隐藏"];
-                                        current: App.settings-context-rename;
-                                        changed(index) => { App.settings-context-rename = index; }
+                                        options: ["显示", "隐藏"];
+                                        current: App.settings-context-rename == 2 ? 1 : 0;
+                                        changed(index) => { App.settings-context-rename = index == 0 ? 1 : 2; }
                                     }
                                 }
                             }

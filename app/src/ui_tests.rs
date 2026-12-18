@@ -81,7 +81,7 @@ fn right_click_on_the_selection_checkbox_reaches_the_file_submenu() {
     window.window().dispatch_event(WindowEvent::PointerMoved { position: inside_card });
     let checkbox = LogicalPosition::new(base.x + 15.0, base.y + 15.0);
     pointer(&window, Button::Right, checkbox, checkbox);
-    ElementHandle::find_by_accessible_label(&window, "GImage 工具")
+    ElementHandle::find_by_accessible_label(&window, "素材工具")
         .next().unwrap().mock_single_click(Button::Left);
     ElementHandle::find_by_accessible_label(&window, "批量重命名")
         .next().unwrap().mock_single_click(Button::Left);
@@ -352,7 +352,7 @@ fn file_menu_tracks_clicks_and_opens_inward_at_window_edges() {
     // The first command is inset below the corner where the menu meets the pointer.
     for (anchor, first_command) in [
         ((380.0, 130.0), (395.0, 149.0)),
-        ((1300.0, 750.0), (1095.0, 237.0)),
+        ((1300.0, 750.0), (1095.0, 498.0)),
     ] {
         *received.borrow_mut() = None;
         let at = LogicalPosition::new(anchor.0, anchor.1);
@@ -363,6 +363,14 @@ fn file_menu_tracks_clicks_and_opens_inward_at_window_edges() {
     }
     let at = LogicalPosition::new(380.0, 130.0);
     pointer(&window, Button::Right, at, at);
+    let find = |label| ElementHandle::find_by_accessible_label(&window, label).next();
+    assert!(find("全屏预览").is_none());
+    assert!(find("属性").is_none());
+    find("素材工具").unwrap().mock_single_click(Button::Left);
+    assert!(find("导出副本").is_some());
+    assert!(find("属性").is_none());
+    find("文件管理").unwrap().mock_single_click(Button::Left);
+    assert!(find("导出副本").is_none());
     ElementHandle::find_by_accessible_label(&window, "属性")
         .next().unwrap().mock_single_click(Button::Left);
     assert_eq!(*received.borrow(), Some((42, "properties".into())));
@@ -424,9 +432,9 @@ fn tree_folder_menu_anchors_at_the_label_pointer() {
     let origin = row.absolute_position();
     let anchor = LogicalPosition::new(origin.x + 65.0, origin.y + 15.0);
     pointer(&window, Button::Right, anchor, anchor);
-    let command = LogicalPosition::new(anchor.x + 15.0, anchor.y + 53.0);
+    let command = LogicalPosition::new(anchor.x + 15.0, anchor.y + 19.0);
     pointer(&window, Button::Left, command, command);
-    assert_eq!(*received.borrow(), Some((folder.path, "new-child".into())));
+    assert_eq!(*received.borrow(), Some((folder.path, "open".into())));
 }
 
 #[test]
@@ -767,8 +775,70 @@ fn right_click_on_folder_dispatches_directory_actions() {
     let observed = Rc::clone(&command);
     app.on_directory_action(move |path, action| *observed.borrow_mut() = Some((path, action)));
     ElementHandle::find_by_accessible_label(&window, "Destination").next().unwrap().mock_single_click(Button::Right);
+    ElementHandle::find_by_accessible_label(&window, "文件夹操作")
+        .next().unwrap().mock_single_click(Button::Left);
     ElementHandle::find_by_accessible_label(&window, "新建子文件夹").next().unwrap().mock_single_click(Button::Left);
-    assert_eq!(*command.borrow(), Some((folder.path, "new-child".into())));
+    assert_eq!(*command.borrow(), Some((folder.path.clone(), "new-child".into())));
+    ElementHandle::find_by_accessible_label(&window, "Destination").next().unwrap().mock_single_click(Button::Right);
+    ElementHandle::find_by_accessible_label(&window, "复制完整路径").next().unwrap().mock_single_click(Button::Left);
+    assert_eq!(*command.borrow(), Some((folder.path, "copy-path".into())));
+
+    let blank = LogicalPosition::new(650.0, 650.0);
+    pointer(&window, Button::Right, blank, blank);
+    ElementHandle::find_by_accessible_label(&window, "复制当前目录路径").next().unwrap().mock_single_click(Button::Left);
+    assert_eq!(*command.borrow(), Some(("D:\\Media".into(), "copy-path".into())));
+}
+
+#[test]
+fn offline_library_right_click_can_copy_path_and_remove_registration() {
+    let window = window();
+    let app = window.global::<App>();
+    app.set_windows(true);
+    let folder = LibraryRow {
+        name: "Offline library".into(),
+        path: "\\\\server\\photos".into(),
+        available: false,
+        ..Default::default()
+    };
+    app.set_libraries(ModelRc::new(VecModel::from(vec![folder.clone()])));
+    app.set_library_tree(ModelRc::new(VecModel::from(vec![folder.clone()])));
+    app.on_tree_action(|_, _| panic!("left click must not open an offline library"));
+    let commands = Rc::new(RefCell::new(Vec::new()));
+    let observed = Rc::clone(&commands);
+    app.on_directory_action(move |path, action| observed.borrow_mut().push((path, action)));
+    let removed = Rc::new(RefCell::new(None));
+    let observed = Rc::clone(&removed);
+    app.on_remove_library(move |path| *observed.borrow_mut() = Some(path));
+    let find = |label| ElementHandle::find_by_accessible_label(&window, label).next();
+    find("Offline library").unwrap().mock_single_click(Button::Left);
+    find("Offline library").unwrap().mock_single_click(Button::Right);
+    for absent in ["重命名", "剪切文件夹", "新建子文件夹", "移到回收站", "在资源管理器中打开"] {
+        assert!(find(absent).is_none(), "offline menu should not offer {absent}");
+    }
+    find("复制完整路径").unwrap().mock_single_click(Button::Left);
+    assert_eq!(*commands.borrow(), vec![(folder.path.clone(), "copy-path".into())]);
+    find("Offline library").unwrap().mock_single_click(Button::Right);
+    find("移出资源库").unwrap().mock_single_click(Button::Left);
+    assert_eq!(*removed.borrow(), Some(folder.path));
+}
+
+#[test]
+fn inbox_folder_right_click_copies_the_clicked_path() {
+    let window = window();
+    let app = window.global::<App>();
+    let folder = crate::InboxFolderRow {
+        name: "InboxFolder".into(), path: "D:\\Inbox\\InboxFolder".into(),
+        count: 2, available: true, ..Default::default()
+    };
+    app.set_inbox_folders(ModelRc::new(VecModel::from(vec![folder.clone()])));
+    app.set_inbox_collapsed(false);
+    let commands = Rc::new(RefCell::new(Vec::new()));
+    let observed = Rc::clone(&commands);
+    app.on_folder_action(move |path, action| observed.borrow_mut().push((path, action)));
+    let find = |label| ElementHandle::find_by_accessible_label(&window, label).next();
+    find("InboxFolder · 2 个文件").unwrap().mock_single_click(Button::Right);
+    find("复制完整路径").unwrap().mock_single_click(Button::Left);
+    assert_eq!(*commands.borrow(), vec![(folder.path, "copy-path".into())]);
 }
 
 #[test]
@@ -828,7 +898,8 @@ fn full_directory_scan_counts_all_children_and_limits_only_the_browser_view() {
     assert_eq!(report.total, 3);
     assert!(report.max_image_depth > 32);
     assert_eq!(children[0].media, 2);
-    assert!(children[0].covers.is_empty());
+    assert_eq!(children[0].covers.len(), 2);
+    assert!(children[0].covers.iter().any(|file| file.path.ends_with("photo.png")));
     assert!(children[1].covers[0].path.ends_with("clip.mp4"));
     assert_eq!(scan_names(root.clone(), false, "deep").0, ["deep.png"]);
     assert_eq!(scan_names(root.join("second"), false, "").0, ["clip.mp4"]);
@@ -867,7 +938,69 @@ fn full_directory_scan_counts_all_children_and_limits_only_the_browser_view() {
     assert!(flat_names.is_empty(), "{flat_names:?}");
     assert_eq!(flat_children.len(), 2);
     assert_eq!(flat_children[0].media, 2);
-    assert!(flat_children[0].covers.is_empty());
+    assert_eq!(flat_children[0].covers.len(), 2);
+}
+
+#[test]
+fn folder_cards_decode_indexed_descendants_when_direct_cover_is_missing_or_invalid() {
+    use std::time::{Duration, Instant};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("gallery");
+    std::fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let engine = Arc::new(RustImageEngine::new(EngineOptions::default()));
+    for child in ["nested-only", "broken-direct", "hidden-only"] {
+        let nested = root.join(child).join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        engine.encode(
+            &RgbaImage::new(3, 2, [50, 80, 255, 255].repeat(6)),
+            ExportFormat::Png, 90, &nested.join("cover.png"),
+        ).unwrap();
+    }
+    std::fs::create_dir(root.join("empty")).unwrap();
+    std::fs::write(root.join("broken-direct").join("broken.png"), b"invalid PNG").unwrap();
+    let mut settings = Settings::default();
+    settings.hidden_assets.insert(root.join("hidden-only").join("nested").join("cover.png"));
+    let (event_tx, event_rx) = crossbeam_channel::unbounded();
+    let (thumb_tx, thumb_rx) = crossbeam_channel::unbounded();
+    let (render_tx, _render_rx) = crossbeam_channel::unbounded();
+    let (probe_tx, _probe_rx) = crossbeam_channel::unbounded();
+    let core = Arc::new(AppCore::new(
+        engine, Arc::new(ThumbnailCache::new(temp.path().join("cache"), 1024 * 1024).unwrap()),
+        Catalog::open_in_memory().unwrap(), settings, event_tx, event_rx, thumb_tx,
+        render_tx, probe_tx, temp.path().to_owned(),
+    ));
+    crate::thumbnails::spawn_thumbnail_workers(Arc::clone(&core), thumb_rx, 1);
+    let window = window();
+    let app = window.global::<App>();
+    let mut state = ui::UiState::new(core, &window);
+    let queue: ui::ActionQueue = Rc::new(RefCell::new(Default::default()));
+    ui::wire(&window, Rc::clone(&queue));
+    app.invoke_open_folder_path(crate::util::display_path(&root).into());
+    let card = |name: &str| {
+        let folders = app.get_child_folders();
+        (0..folders.row_count()).filter_map(|i| folders.row_data(i)).find(|row| row.name == name)
+    };
+    let has_cover = |name| card(name).is_some_and(|row| {
+        row.covers.row_data(0).is_some_and(|image| image.size().width == 3)
+    });
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        while let Some(action) = { queue.borrow_mut().pop_front() } { action(&mut state); }
+        state.tick();
+        if !app.get_scanning() && has_cover("nested-only") && has_cover("broken-direct") { break; }
+        assert!(Instant::now() < deadline, "visible folder cards must show a decoded descendant cover");
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(card("nested-only").unwrap().media, 1);
+    assert_eq!(card("broken-direct").unwrap().media, 2);
+    for name in ["hidden-only", "empty"] {
+        let row = card(name).unwrap();
+        assert_eq!(row.media, 0);
+        assert!(row.covers.row_data(0).is_none_or(|image| image.size().width == 0));
+    }
 }
 
 #[test]
@@ -1580,7 +1713,7 @@ fn toolbox_does_not_overlap_the_native_video_surface() {
 }
 
 #[test]
-fn folder_menu_applies_color_directly_and_reaches_sibling_sort() {
+fn folder_organization_submenu_applies_color_and_sibling_sort() {
     let window = window();
     let app = window.global::<App>();
     app.set_folder_path("D:\\Media".into());
@@ -1594,13 +1727,16 @@ fn folder_menu_applies_color_directly_and_reaches_sibling_sort() {
     app.on_directory_action(move |path, action| capture.borrow_mut().push((path, action)));
     let card = ElementHandle::find_by_accessible_label(&window, "Destination").next().unwrap();
     card.mock_single_click(Button::Right);
+    assert!(ElementHandle::find_by_accessible_label(&window, "红色").next().is_none());
+    ElementHandle::find_by_accessible_label(&window, "资源库整理")
+        .next().unwrap().mock_single_click(Button::Left);
     let color = ElementHandle::find_by_accessible_label(&window, "红色").next().unwrap();
     assert!(color.size().width >= 16.0 && color.size().height >= 16.0);
     color.mock_single_click(Button::Left);
     card.mock_single_click(Button::Right);
-    let sort = ElementHandle::find_by_accessible_label(&window, "同级排序").next().unwrap();
+    let sort = ElementHandle::find_by_accessible_label(&window, "资源库整理").next().unwrap();
     sort.mock_single_click(Button::Left);
-    ElementHandle::find_by_accessible_label(&window, "修改时间从新到旧")
+    ElementHandle::find_by_accessible_label(&window, "同级排序：修改时间从新到旧")
         .next().expect("sort choices").mock_single_click(Button::Left);
     assert_eq!(*received.borrow(), [
         (folder.path.clone(), "color-1".into()), (folder.path, "sort-time-desc".into()),
@@ -2165,6 +2301,8 @@ fn cut_and_paste_context_menus_work_on_file_folder_and_blank_area() {
     // File right-click -> 剪切文件
     ElementHandle::find_by_accessible_label(&window, "pic.png")
         .next().unwrap().mock_single_click(Button::Right);
+    ElementHandle::find_by_accessible_label(&window, "文件管理")
+        .next().unwrap().mock_single_click(Button::Left);
     ElementHandle::find_by_accessible_label(&window, "剪切文件")
         .next().unwrap().mock_single_click(Button::Left);
     assert_eq!(*file_action.borrow(), Some((7, "cut-file".into())));
@@ -2173,8 +2311,10 @@ fn cut_and_paste_context_menus_work_on_file_folder_and_blank_area() {
     app.set_clipboard_has_files(false);
     ElementHandle::find_by_accessible_label(&window, "Sub")
         .next().unwrap().mock_single_click(Button::Right);
+    ElementHandle::find_by_accessible_label(&window, "文件夹操作")
+        .next().unwrap().mock_single_click(Button::Left);
     assert!(ElementHandle::find_by_accessible_label(&window, "复制文件夹").next().is_some());
-    assert!(ElementHandle::find_by_accessible_label(&window, "粘贴").next().is_none());
+    assert!(ElementHandle::find_by_accessible_label(&window, "粘贴到此文件夹").next().is_none());
     ElementHandle::find_by_accessible_label(&window, "剪切文件夹")
         .next().unwrap().mock_single_click(Button::Left);
     assert_eq!(*dir_action.borrow(), Some(("D:\\Media\\Sub".into(), "cut".into())));
@@ -2186,11 +2326,13 @@ fn cut_and_paste_context_menus_work_on_file_folder_and_blank_area() {
     ElementHandle::find_by_accessible_label(&window, "刷新")
         .next().unwrap().mock_single_click(Button::Left);
 
-    // With clipboard files -> 粘贴 visible in both folder menu and blank area menu
+    // With clipboard files -> both menus offer paste, with a destination-specific label on the folder.
     app.set_clipboard_has_files(true);
     ElementHandle::find_by_accessible_label(&window, "Sub")
         .next().unwrap().mock_single_click(Button::Right);
-    ElementHandle::find_by_accessible_label(&window, "粘贴")
+    ElementHandle::find_by_accessible_label(&window, "文件夹操作")
+        .next().unwrap().mock_single_click(Button::Left);
+    ElementHandle::find_by_accessible_label(&window, "粘贴到此文件夹")
         .next().unwrap().mock_single_click(Button::Left);
     assert_eq!(*dir_action.borrow(), Some(("D:\\Media\\Sub".into(), "paste".into())));
 

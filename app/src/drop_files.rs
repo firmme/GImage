@@ -1077,13 +1077,13 @@ mod tests {
         let chosen = std::rc::Rc::new(std::cell::RefCell::new(None));
         let capture = chosen.clone();
         app.on_file_action(move |id, action| *capture.borrow_mut() = Some((id, action)));
-        let rename = button("重命名");
+        let copy_path = button("复制完整路径");
         // The accessible row reports coordinates within the popup, which
         // opens at the card pointer in this fixture.
-        let row = rename.absolute_position();
-        let at = LogicalPosition::new(card.x + row.x + 16.0, card.y + row.y + rename.size().height / 2.0);
+        let row = copy_path.absolute_position();
+        let at = LogicalPosition::new(card.x + row.x + 16.0, card.y + row.y + copy_path.size().height / 2.0);
         click(at);
-        assert_eq!(*chosen.borrow(), Some((42, "rename".into())), "menu press at {at:?}");
+        assert_eq!(*chosen.borrow(), Some((42, "copy-path".into())), "menu press at {at:?}");
 
         let weak = window.as_weak();
         app.on_confirm_canceled(move || weak.unwrap().global::<App>().set_confirm_open(false));

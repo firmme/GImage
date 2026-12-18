@@ -1011,9 +1011,7 @@ impl UiState {
             self.pending_edit_render = None;
             self.edit_render_now();
         }
-        if self.page == 0 && self.browser.flow.pending.is_some_and(|due| now >= due) {
-            self.rebuild_flow();
-        }
+        self.tick_flow(now);
         if let Some(due) = self.browser.pending_columns
             && now >= due
         {
@@ -2994,7 +2992,15 @@ pub fn wire(ui: &MainWindow, queue: ActionQueue) {
     }
     {
         let queue = Rc::clone(&queue);
-        app.on_flow_viewport(move || push(&queue, |s| s.flow_viewport()));
+        let queued = Rc::new(std::cell::Cell::new(false));
+        app.on_flow_viewport(move || {
+            if queued.replace(true) { return; }
+            let queued = Rc::clone(&queued);
+            push(&queue, move |s| {
+                queued.set(false);
+                s.flow_viewport();
+            });
+        });
     }
     {
         let queue = Rc::clone(&queue);
@@ -3334,6 +3340,54 @@ mod update_dialog_tests {
             }
             std::thread::sleep(Duration::from_millis(12));
         }
+    }
+
+    #[test]
+    fn masonry_first_paint_and_scroll_reuse() {
+        check_flow_first_paint_and_scroll(gimage_core::BrowserLayout::Masonry);
+    }
+
+    #[test]
+    fn justified_first_paint_and_scroll_reuse() {
+        check_flow_first_paint_and_scroll(gimage_core::BrowserLayout::Justified);
+    }
+
+    fn check_flow_first_paint_and_scroll(layout: gimage_core::BrowserLayout) {
+        let (temp, core, ui, mut state, queue) = browser_fixture();
+        let gallery = temp.path().join("gallery");
+        std::fs::create_dir(&gallery).unwrap();
+        let mut settings = core.settings_snapshot();
+        settings.browser_layout = layout;
+        core.update_settings(settings);
+        let app = ui.global::<App>();
+        app.set_browser_layout(layout as i32);
+        let pixels = image::RgbaImage::from_pixel(16, 8, image::Rgba([40, 60, 90, 255]));
+        let first = gallery.join("000.png");
+        pixels.save(&first).unwrap();
+        for i in 1..180 {
+            std::fs::copy(&first, gallery.join(format!("{i:03}.png"))).unwrap();
+        }
+        state.open_folder_visit(gallery, false, false);
+        browser_wait(&mut state, &queue, Duration::from_secs(8), |_| {
+            app.get_placements().row_count() > 0
+        });
+        assert_eq!(app.get_browser_layout(), layout as i32);
+        let placements = app.get_placements();
+        let tile = placements.row_data(0).unwrap();
+        assert!((tile.w / (tile.h - app.get_label_height()) - 2.).abs() < 0.001,
+            "first rendered tile should use its real aspect ratio, not a square");
+        assert!(placements.row_count() < 180);
+        let scroll = |state: &mut UiState, offset| {
+            app.set_file_restore_offset(offset);
+            app.set_file_restore_serial(app.get_file_restore_serial().wrapping_add(1));
+            browser_wait(state, &queue, Duration::from_secs(3), |_| {
+                app.get_file_grid_scroll() <= -offset + 1.
+                    && app.get_placements().iter().all(|p| p.slot > 0)
+            });
+        };
+        scroll(&mut state, 1000.);
+        assert_eq!(placements, app.get_placements(), "scroll must retain the model instance");
+        assert!(app.get_placements().row_count() < 180);
     }
 
     #[test]

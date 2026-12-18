@@ -43,14 +43,16 @@ component TreeEntry inherits Rectangle {
         shortcut: root.item.shortcut;
         sort-library-roots: root.item.depth == 0 && !root.item.shortcut;
         pinned: root.item.pinned;
+        available: root.item.available;
         color-index: root.item.color-index;
     }
     row-hover := FolderDragArea {
         directory: root.item.path;
-        enabled: (root.item.available || root.item.shortcut) && !root.editing;
+        enabled: !root.editing;
+        drag-enabled: root.item.available;
         context-requested(x, y) => { root.open-menu(x, y); }
         clicked => { if (root.item.available && !self.drag-started) { root.activate(); } }
-        double-clicked => { if (root.item.has-children && !self.drag-started) { App.tree-action(root.item.path, "toggle"); } }
+        double-clicked => { if (root.item.available && root.item.has-children && !self.drag-started) { App.tree-action(root.item.path, "toggle"); } }
     }
     if root.item.has-children: Icon {
         name: root.item.expanded ? "chevron-down" : "next";
@@ -81,10 +83,11 @@ component TreeEntry inherits Rectangle {
         x: title.x;
         width: title.width;
         directory: root.item.path;
-        enabled: (root.item.available || root.item.shortcut) && !root.editing;
+        enabled: !root.editing;
+        drag-enabled: root.item.available;
         context-requested(x, y) => { root.open-menu(x, y); }
         clicked => { if (root.item.available && !self.drag-started) { root.activate(); } }
-        double-clicked => { if (!root.item.shortcut && !self.drag-started) { App.tree-action(root.item.path, "rename"); } }
+        double-clicked => { if (root.item.available && !root.item.shortcut && !self.drag-started) { App.tree-action(root.item.path, "rename"); } }
     }
     title := FullName {
         x: root.symbol-x + 41px;
@@ -302,6 +305,7 @@ component InboxEntry inherits Rectangle {
     }
     keys := FocusScope {
         key-pressed(event) => {
+            if (!root.folder.available) { return reject; }
             if (event.text == Key.Return || event.text == " ") { App.browse-inbox(root.folder.path); return accept; }
             if ((event.text == Key.LeftArrow && root.folder.expanded)
                 || (event.text == Key.RightArrow && root.folder.has-children && !root.folder.expanded)) {
@@ -310,16 +314,30 @@ component InboxEntry inherits Rectangle {
             return reject;
         }
     }
+    inbox-menu := IconMenu {
+        shown-count: root.folder.available ? 2 : 1;
+        commands: [
+            { label: "复制完整路径", icon: "link", action: "copy-path", shown: true },
+            { label: App.macos ? "在访达中打开" : App.windows ? "在资源管理器中打开" : "打开文件夹", icon: "external", action: "open", shown: root.folder.available },
+        ];
+        chosen(action) => { App.folder-action(root.folder.path, action); }
+    }
     hit := FolderDragArea {
         directory: root.folder.path;
         inbox: true;
-        enabled: root.folder.available;
-        clicked => { if (!self.drag-started) { keys.focus(); App.browse-inbox(root.folder.path); } }
+        drag-enabled: root.folder.available;
+        context-requested(x, y) => { inbox-menu.show-at-pointer(x, y); }
+        clicked => { if (root.folder.available && !self.drag-started) { keys.focus(); App.browse-inbox(root.folder.path); } }
     }
-    if folder.has-children: TouchArea {
+    if folder.has-children && folder.available: TouchArea {
         x: root.indent - 3px; width: 18px;
         mouse-cursor: pointer;
         clicked => { keys.focus(); App.toggle-inbox-folder(root.folder.path); }
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
+                inbox-menu.show-at-pointer(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
     }
     Tooltip { text: @markdown("\{root.folder.path}"); }
 }
@@ -406,9 +424,9 @@ export component LibrarySidebar inherits Rectangle {
                     menu := IconMenu {
                         shown-count: 3;
                         commands: [
-                            { label: "在资源管理器中打开", icon: "external", action: "open", shown: true },
-                            { label: "复制文件夹路径", icon: "link", action: "copy-path", shown: true },
-                            { label: "从最近打开移除", icon: "close", action: "remove", shown: true },
+                            { label: "复制完整路径", icon: "link", action: "copy-path", shown: true },
+                            { label: App.macos ? "在访达中打开" : App.windows ? "在资源管理器中打开" : "打开文件夹", icon: "external", action: "open", shown: true },
+                            { label: "从最近打开移除", icon: "close", action: "remove", shown: true, divider: true },
                         ];
                         chosen(action) => { App.folder-action(folder.path, action); }
                         recent := TouchArea {

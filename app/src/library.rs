@@ -761,6 +761,12 @@ impl UiState {
     }
 
     fn directory_action(&mut self, display: &str, action: &str) {
+        if action == "copy-path" {
+            if !display.is_empty() {
+                self.copy_text(display_path(Path::new(display)));
+            }
+            return;
+        }
         if self.pending_confirm.is_some() || self.saving.is_some() {
             return;
         }
