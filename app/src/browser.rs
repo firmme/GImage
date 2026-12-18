@@ -146,6 +146,7 @@ pub(super) struct BrowserState {
     pub(super) marked_folders: HashSet<String>,
     pub(super) mark_request: u64,
     pub(super) selection_anchor: Option<GridItem>,
+    pub(super) refreshed_flow_anchor: Option<(u64, (GridItem, f32))>,
     pub(super) sort: SortSpec,
     pub(super) filter: ImageFilter,
     pub(super) preview: PreviewState,
@@ -185,6 +186,7 @@ impl BrowserState {
             marked_folders: HashSet::new(),
             mark_request: 0,
             selection_anchor: None,
+            refreshed_flow_anchor: None,
             sort: sort,
             filter: ImageFilter::default(),
             preview: PreviewState {
@@ -346,7 +348,7 @@ impl UiState {
         saved.loaded
     }
 
-    fn restore_scroll_offset(&self, folder: bool, offset: f32) {
+    pub(super) fn restore_scroll_offset(&self, folder: bool, offset: f32) {
         let app = self.ui.global::<App>();
         if folder {
             app.set_child_scroll(-offset);
@@ -961,7 +963,7 @@ impl UiState {
         else { self.ui.global::<App>().get_file_grid_prefix().max(0) as usize }
     }
 
-    fn grid_item(&self, index: usize, folder_pane: bool) -> Option<GridItem> {
+    pub(super) fn grid_item(&self, index: usize, folder_pane: bool) -> Option<GridItem> {
         let folders = self.grid_folder_count(folder_pane);
         if index < folders {
             self.browser.folder_covers.get(index).map(|folder| GridItem::Folder(folder.path.clone()))
@@ -972,7 +974,7 @@ impl UiState {
         }
     }
 
-    fn grid_index(&self, item: &GridItem, folder_pane: bool) -> Option<usize> {
+    pub(super) fn grid_index(&self, item: &GridItem, folder_pane: bool) -> Option<usize> {
         let folders = self.grid_folder_count(folder_pane);
         match item {
             GridItem::Folder(path) => self.browser.folder_covers.iter().take(folders).position(|folder| folder.path == *path),

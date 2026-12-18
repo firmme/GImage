@@ -13,6 +13,7 @@ pub(super) struct LibraryState {
     expanded: HashSet<PathBuf>,
     tree: Vec<PathBuf>,
     tree_rows: Vec<LibraryRow>,
+    tree_model: Rc<VecModel<LibraryRow>>,
     tree_serial: u64,
     group_serial: u64,
     expand_all: bool,
@@ -313,11 +314,26 @@ impl UiState {
                 .is_some_and(|row| row.shortcut && row.path == focus);
             let index = rows.iter().position(|row| row.path == focus && row.shortcut == previous_shortcut)
                 .or_else(|| rows.iter().position(|row| row.path == focus));
-            app.set_library_tree(ModelRc::new(VecModel::from(rows.clone())));
-            app.set_tree_index(index.map_or(-1, |index| index as i32));
-            if index.is_some() {
-                app.set_tree_reveal_request(app.get_tree_reveal_request().wrapping_add(1));
+            let scroll = (-app.get_tree_scroll()).max(0.);
+            let first = (scroll / 30.).floor() as usize;
+            let anchor = self.library.tree_rows.get(first).and_then(|old| {
+                rows.iter().position(|row| row.path == old.path && row.shortcut == old.shortcut)
+            });
+            if rows.len() == self.library.tree_rows.len()
+                && rows.iter().zip(&self.library.tree_rows).all(|(a, b)| a.path == b.path && a.shortcut == b.shortcut)
+            {
+                for (i, (new, old)) in rows.iter().zip(&self.library.tree_rows).enumerate() {
+                    if new != old { self.library.tree_model.set_row_data(i, new.clone()); }
+                }
+            } else {
+                self.library.tree_model.set_vec(rows.clone());
+                app.set_library_tree(ModelRc::new(self.library.tree_model.clone()));
+                if let Some(new) = anchor {
+                    app.set_tree_restore_top((scroll + (new as f32 - first as f32) * 30.).max(0.));
+                    app.set_tree_restore_request(app.get_tree_restore_request().wrapping_add(1));
+                }
             }
+            app.set_tree_index(index.map_or(-1, |index| index as i32));
         }
         self.library.tree = paths;
         self.library.tree_rows = rows;
@@ -392,7 +408,10 @@ impl UiState {
 
     pub(super) fn record_folder(&mut self, path: &Path, new_root: bool) {
         self.library.visit(path, new_root);
-        self.locate_library(path);
+        let app = self.ui.global::<App>();
+        if app.get_tree_focus() != display_path(path) || app.get_tree_index() < 0 {
+            self.locate_library(path);
+        }
         self.sync_navigation();
     }
 
@@ -594,9 +613,7 @@ impl UiState {
     }
 
     fn tree_action(&mut self, display: &str, action: &str) {
-        let Some(path) = self
-            .tree_path(display)
-            .or_else(|| self.library.tree.first().cloned())
+        let Some(path) = self.tree_path(display)
         else {
             return;
         };
@@ -609,7 +626,6 @@ impl UiState {
                     self.open_folder_at(path, is_root);
                 } else {
                     self.close_browser_preview();
-                    self.locate_library(&path);
                 }
             }
             "rename" => {
@@ -690,7 +706,7 @@ impl UiState {
                 }
             }
             if changed {
-                app.set_library_tree(ModelRc::new(VecModel::from(self.library.tree_rows.clone())));
+                self.library.tree_model.set_vec(self.library.tree_rows.clone());
             }
         }
         let mut settings = self.core.settings_snapshot();

@@ -18,7 +18,7 @@ component TreeEntry inherits Rectangle {
     height: 30px;
     border-radius: 5px;
     background: root.drop-targeted ? Theme.accent-soft : (!item.shortcut && App.folder-path == item.path) || root.keyboard-selected ? Theme.accent-soft
-        : row-hover.has-hover || label-click.has-hover ? Theme.hover : transparent;
+        : row-hover.has-hover ? Theme.hover : transparent;
     border-width: root.drop-targeted ? 2px : 0px;
     border-color: Theme.accent;
     accessible-role: button;
@@ -52,7 +52,6 @@ component TreeEntry inherits Rectangle {
         drag-enabled: root.item.available;
         context-requested(x, y) => { root.open-menu(x, y); }
         clicked => { if (root.item.available && !self.drag-started) { root.activate(); } }
-        double-clicked => { if (root.item.available && root.item.has-children && !self.drag-started) { App.tree-action(root.item.path, "toggle"); } }
     }
     if root.item.has-children: Icon {
         name: root.item.expanded ? "chevron-down" : "next";
@@ -78,16 +77,6 @@ component TreeEntry inherits Rectangle {
         y: 7px;
         size: 16px;
         tint: root.drop-targeted ? Theme.accent : root.item.color-index > 0 ? App.folder-colors[root.item.color-index] : App.folder-path == root.item.path ? Theme.accent : Theme.text-muted;
-    }
-    label-click := FolderDragArea {
-        x: title.x;
-        width: title.width;
-        directory: root.item.path;
-        enabled: !root.editing;
-        drag-enabled: root.item.available;
-        context-requested(x, y) => { root.open-menu(x, y); }
-        clicked => { if (root.item.available && !self.drag-started) { root.activate(); } }
-        double-clicked => { if (root.item.available && !root.item.shortcut && !self.drag-started) { App.tree-action(root.item.path, "rename"); } }
     }
     title := FullName {
         x: root.symbol-x + 41px;
@@ -365,24 +354,22 @@ export component LibrarySidebar inherits Rectangle {
     property <length> format-content: ceil(root.shown-formats / root.format-columns) * 29px;
     property <bool> resize-formats: !App.formats-collapsed && root.format-content > 29px;
     property <length> available-body: max(0px, root.height - 20px
-        - (App.format-chips.length > 0 ? 4 : 3) * 30px
-        - (root.resize-recent ? 7px : 0px)
+        - 4 * 30px
+        - (App.recent-collapsed ? 0px : 7px)
         - (root.resize-inbox ? 7px : 0px)
-        - (root.resize-formats ? 7px : 0px));
+        - (App.formats-collapsed ? 0px : 7px));
     property <length> reserve-tree: App.library-collapsed ? 0px : min(68px, root.available-body / 3);
-    property <length> max-recent-body: max(30px, min(App.recent-folders.length * 30px,
-        (root.available-body - root.reserve-tree) / 2));
+    property <length> max-recent-body: max(30px, (root.available-body - root.reserve-tree) / 2);
     property <length> recent-body: App.recent-collapsed ? 0px :
-        clamp(App.recent-section-height > 0px ? App.recent-section-height : min(App.recent-folders.length, 3) * 30px,
+        clamp(App.recent-section-height > 0px ? App.recent-section-height : 90px,
             30px, root.max-recent-body);
     property <length> max-inbox-body: max(30px, min(App.inbox-folders.length * 30px,
         root.available-body - root.reserve-tree - root.recent-body - min(100px, root.available-body / 4)));
     property <length> inbox-body: App.inbox-collapsed ? 0px :
         clamp(App.inbox-section-height > 0px ? App.inbox-section-height : min(App.inbox-folders.length, 3) * 30px,
             30px, root.max-inbox-body);
-    property <length> max-format-body: max(29px, min(root.format-content,
-        root.available-body - root.reserve-tree - root.recent-body - root.inbox-body));
-    property <length> format-body: App.formats-collapsed || root.shown-formats == 0 ? 0px :
+    property <length> max-format-body: max(29px, root.available-body - root.reserve-tree - root.recent-body - root.inbox-body);
+    property <length> format-body: App.formats-collapsed ? 0px :
         clamp(App.format-section-height, 29px, root.max-format-body);
     property <length> tree-body: App.library-collapsed ? 0px : App.library-tree.length == 0 ? 30px :
         max(0px, root.available-body - root.recent-body - root.inbox-body - root.format-body);
@@ -461,6 +448,7 @@ export component LibrarySidebar inherits Rectangle {
                 content-y <=> recent-list.content-y;
             }
         }
+        if !App.recent-collapsed && !root.resize-recent: Rectangle { height: 7px; }
         if root.resize-recent: SectionResize {
             label: "调整最近打开的高度";
             content-height: root.recent-body;
@@ -500,11 +488,9 @@ export component LibrarySidebar inherits Rectangle {
             content-height: root.inbox-body;
             resized(value) => { App.inbox-section-height = clamp(value, 30px, root.max-inbox-body); }
         }
-        if App.library-collapsed && App.format-chips.length == 0: Rectangle { vertical-stretch: 1; }
         SectionHeader {
             title: "资源库";
             collapsed: App.library-collapsed;
-            bottom-section: App.format-chips.length == 0;
             toggle => { App.library-collapsed = !App.library-collapsed; }
             IconButton { icon: "plus"; side: 24px; tip: "添加资源库"; clicked => { App.library-collapsed = false; App.add-library(); } }
             if App.windows || App.macos: IconButton { icon: "network-drive"; side: 24px; tip: "输入 SMB 地址"; clicked => { App.library-collapsed = false; App.smb-error = ""; App.smb-open = true; } }
@@ -568,8 +554,11 @@ export component LibrarySidebar inherits Rectangle {
                         }
                     }
                 }
-                changed active-index => { self.reveal-active(); }
                 changed reveal-request => { self.reveal-active(); }
+                property <int> restore-request: App.tree-restore-request;
+                changed restore-request => {
+                    self.content-y = -clamp(App.tree-restore-top, 0px, max(0px, App.library-tree.length * 30px - self.visible-height));
+                }
                 horizontal-scrollbar-policy: always-off;
                 vertical-scrollbar-policy: always-off;
                 for folder[index] in App.library-tree: TreeEntry {
@@ -596,13 +585,14 @@ export component LibrarySidebar inherits Rectangle {
                 content-y <=> tree.content-y;
             }
         }
-        if !App.library-collapsed || App.format-chips.length > 0: Rectangle { vertical-stretch: 1; }
+        Rectangle { vertical-stretch: 1; }
+        if !App.formats-collapsed && !root.resize-formats: Rectangle { height: 7px; }
         if root.resize-formats: SectionResize {
             label: "调整格式筛选的高度";
             content-height: -root.format-body;
             resized(value) => { App.format-section-height = clamp(-value, 29px, root.max-format-body); }
         }
-        if App.format-chips.length > 0: SectionHeader {
+        SectionHeader {
             title: App.active-format-count > 0 ? "格式 · \{App.active-format-count}" : "格式";
             collapsed: App.formats-collapsed;
             bottom-section: true;
@@ -613,9 +603,16 @@ export component LibrarySidebar inherits Rectangle {
                 clicked => { App.formats-collapsed = false; root.show-all-formats = !root.show-all-formats; }
             }
         }
-        if App.format-chips.length > 0: Rectangle {
+        Rectangle {
             visible: !App.formats-collapsed;
             height: root.format-body;
+            if App.format-chips.length == 0: Text {
+                x: 8px;
+                y: 5px;
+                text: "暂无可筛选格式";
+                color: Theme.text-dim;
+                font-size: 12px;
+            }
             formats := ScrollView {
                 property <int> count: root.shown-formats;
                 content-height: root.format-content;

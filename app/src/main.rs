@@ -118,6 +118,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let app = ui.global::<App>();
         app.set_browser_left_width(f32::from(settings.browser_sidebar_widths[0]));
         app.set_browser_right_width(f32::from(settings.browser_sidebar_widths[1]));
+        let [recent, inbox, library, formats] = settings.browser_sidebar_collapsed;
+        app.set_recent_collapsed(recent);
+        app.set_inbox_collapsed(inbox);
+        app.set_library_collapsed(library);
+        app.set_formats_collapsed(formats);
     }
     #[cfg(target_os = "macos")]
     macos::register_file_open();
@@ -301,6 +306,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     settings.browser_sidebar_widths = [
         app.get_browser_left_width().round() as u16,
         app.get_browser_right_width().round() as u16,
+    ];
+    settings.browser_sidebar_collapsed = [
+        app.get_recent_collapsed(), app.get_inbox_collapsed(),
+        app.get_library_collapsed(), app.get_formats_collapsed(),
     ];
     if let Err(error) = settings.save(&settings_path) {
         tracing::warn!(%error, "failed to save settings on exit");

@@ -1,5 +1,6 @@
 use super::*;
 use crate::Placement;
+use super::browser::GridItem;
 use gimage_core::BrowserLayout;
 
 #[derive(Default)]
@@ -73,7 +74,7 @@ impl Flow {
             flow.max_bottom
                 .push(flow.max_bottom.last().copied().unwrap_or(0.).max(y + h));
         };
-        let stride = card * 0.74 + 28. + gap;
+        let stride = card * 0.74 + 1. + label + gap;
         for i in 0..folders {
             place(
                 (i % columns) as f32 * (card + gap),
@@ -192,6 +193,32 @@ impl UiState {
         self.browser.flow.reveal(&self.ui.global::<App>(), slot);
     }
 
+    pub(in crate::ui) fn flow_scroll_anchor(&self) -> Option<(GridItem, f32)> {
+        let app = self.ui.global::<App>();
+        if app.get_browser_layout() == 0 || self.browser.restore_file_scroll.is_some() {
+            return None;
+        }
+        let top = (-app.get_file_grid_scroll()).max(0.);
+        let mut visible = self.browser.flow.intersecting(top, top + app.get_file_grid_height());
+        let first = visible.next()?;
+        // Prefer a tile whose top is on screen. A tall tile clipped by the
+        // viewport can later grow or shrink, invalidating an offset inside it.
+        let tile = if first.y >= top { first } else {
+            visible.find(|tile| tile.y >= top).unwrap_or(first)
+        };
+        Some((self.grid_item(tile.slot as usize, false)?, top - tile.y))
+    }
+
+    pub(in crate::ui) fn restore_flow_anchor(&mut self, anchor: Option<(GridItem, f32)>) {
+        if let Some((item, offset)) = anchor
+            && let Some(slot) = self.grid_index(&item, false)
+            && let Some(tile) = self.browser.flow.tiles.get(slot)
+        {
+            self.restore_scroll_offset(false, (tile.y + offset.min((tile.h - 1.).max(0.))).max(0.));
+            self.flow_viewport();
+        }
+    }
+
     pub(in crate::ui) fn rebuild_flow(&mut self) {
         let app = self.ui.global::<App>();
         let layout = self.core.settings.read().browser_layout;
@@ -203,7 +230,13 @@ impl UiState {
         }
         let width = app.get_file_grid_width();
         // The flow ScrollView measures only after the first page mounts it.
-        if width <= 1. || self.browser.entries.is_empty() { return; }
+        if self.browser.entries.is_empty() {
+            self.browser.flow = Flow::default();
+            app.set_placements(ModelRc::default());
+            app.set_flow_height(0.);
+            return;
+        }
+        if width <= 1. { return; }
         let ratios: Vec<_> = self
             .browser
             .entries
@@ -222,10 +255,9 @@ impl UiState {
         let folders = app.get_file_grid_prefix() as usize;
         let previous = &self.browser.flow;
         let initial = previous.tiles.is_empty();
-        let top = -app.get_file_grid_scroll();
-        // Keep the item at the top stationary when late dimensions change.
-        let anchor = previous.pending.and_then(|_| previous.intersecting(top, top + 1.)
-            .next().map(|p| (p.slot as usize, top - p.y)));
+        // Hold a visible tile's top edge when late dimensions change.
+        let anchor = previous.pending.and_then(|_| self.flow_scroll_anchor());
+        let anchor = anchor.and_then(|(item, inside)| self.grid_index(&item, false).map(|slot| (slot, inside)));
         let mut next = Flow::build(
             layout,
             width,

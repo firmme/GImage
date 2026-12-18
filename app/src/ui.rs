@@ -1217,6 +1217,7 @@ impl UiState {
                 let app = self.ui.global::<App>();
                 if app.get_scanning() {
                     app.set_scan_in_place(true);
+                    self.browser.refreshed_flow_anchor = self.flow_scroll_anchor().map(|anchor| (generation, anchor));
                 }
                 let mut previous: HashMap<_, _> = self.browser.folder_covers.drain(..)
                     .map(|cover| (cover.path.clone(), cover)).collect();
@@ -1287,7 +1288,13 @@ impl UiState {
                 };
                 let unchanged = offset == 0 && prefix == app.get_file_grid_prefix()
                     && self.browser.entries.iter().map(|entry| &entry.meta).eq(&items);
+                let refresh_anchor = if offset == 0 {
+                    self.browser.refreshed_flow_anchor.take()
+                        .filter(|(g, _)| *g == generation).map(|(_, anchor)| anchor)
+                        .or_else(|| app.get_scan_in_place().then(|| self.flow_scroll_anchor()).flatten())
+                } else { None };
                 if unchanged {
+                    self.restore_flow_anchor(refresh_anchor);
                     self.request_visible_thumbnails();
                 } else {
                     let mut previous = HashMap::new();
@@ -1302,6 +1309,7 @@ impl UiState {
                         self.browser.entries.push(Entry { meta, thumb, thumb_px, ratio, state, error, row: 0, col: 0 });
                     }
                     self.rebuild_rows();
+                    self.restore_flow_anchor(refresh_anchor);
                     if offset == 0 && self.page == 0 {
                         if let Some(id) = self.browser.selected {
                             if self.entry_index(id).is_some() { self.select(id); }
@@ -3367,7 +3375,7 @@ mod update_dialog_tests {
         for i in 1..180 {
             std::fs::copy(&first, gallery.join(format!("{i:03}.png"))).unwrap();
         }
-        state.open_folder_visit(gallery, false, false);
+        state.open_folder_visit(gallery.clone(), false, false);
         browser_wait(&mut state, &queue, Duration::from_secs(8), |_| {
             app.get_placements().row_count() > 0
         });
@@ -3388,6 +3396,18 @@ mod update_dialog_tests {
         scroll(&mut state, 1000.);
         assert_eq!(placements, app.get_placements(), "scroll must retain the model instance");
         assert!(app.get_placements().row_count() < 180);
+        browser_wait(&mut state, &queue, Duration::from_secs(8), |_| !app.get_scanning());
+        let (item, offset) = state.flow_scroll_anchor().unwrap();
+        for i in 0..8 { pixels.save(gallery.join(format!("!new-{i}.png"))).unwrap(); }
+        state.refresh();
+        browser_wait(&mut state, &queue, Duration::from_secs(8), |state| {
+            state.browser.entries.len() == 188 && !app.get_scanning()
+        });
+        let slot = state.grid_index(&item, false).unwrap() as i32;
+        let moved = app.get_placements().iter().find(|p| p.slot == slot).unwrap();
+        assert!((-app.get_file_grid_scroll() - moved.y - offset).abs() < 1.5,
+            "refresh should hold the same file: scroll={}, tile={}, original offset={offset}", app.get_file_grid_scroll(), moved.y);
+        assert_eq!(placements, app.get_placements(), "refresh must retain the model instance");
     }
 
     #[test]

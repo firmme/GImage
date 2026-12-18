@@ -131,6 +131,8 @@ pub struct Settings {
     pub favorite_formats: Vec<String>,
     /// Preferred logical widths of the browser/preview sidebars, left then right.
     pub browser_sidebar_widths: [u16; 2],
+    /// Recent, inbox, library and format sections, in sidebar order.
+    pub browser_sidebar_collapsed: [bool; 4],
 }
 
 impl Default for Settings {
@@ -168,6 +170,7 @@ impl Default for Settings {
             external_drop_action: ExternalDropAction::Ask,
             favorite_formats: Vec::new(),
             browser_sidebar_widths: [234, 276],
+            browser_sidebar_collapsed: [false; 4],
         }
     }
 }
@@ -249,10 +252,16 @@ mod tests {
     fn sidebar_widths_default_for_old_settings_and_round_trip() {
         let old: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(old.browser_sidebar_widths, [234, 276]);
-        let saved = Settings { browser_sidebar_widths: [0, 5000], ..old }.normalized();
+        assert_eq!(old.browser_sidebar_collapsed, [false; 4]);
+        let saved = Settings {
+            browser_sidebar_widths: [0, 5000],
+            browser_sidebar_collapsed: [true, false, true, true],
+            ..old
+        }.normalized();
         let json = serde_json::to_string(&saved).unwrap();
         let restored: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.browser_sidebar_widths, [180, 520]);
+        assert_eq!(restored.browser_sidebar_collapsed, [true, false, true, true]);
     }
 
     #[test]

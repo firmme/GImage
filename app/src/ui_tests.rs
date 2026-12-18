@@ -1856,6 +1856,39 @@ fn browser_and_preview_sidebars_resize_without_covering_the_center() {
 }
 
 #[test]
+fn library_row_keeps_position_when_recent_and_formats_update_between_clicks() {
+    let window = window();
+    let app = window.global::<App>();
+    let rows = (0..25).map(|index| LibraryRow {
+        name: format!("Directory {index}").into(), path: format!("D:/Library/{index}").into(),
+        available: true, ..Default::default()
+    }).collect::<Vec<_>>();
+    app.set_library_tree(ModelRc::new(VecModel::from(rows)));
+    assert!(ElementHandle::find_by_accessible_label(&window, "格式").next().is_some());
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let captured = Rc::clone(&actions);
+    app.on_tree_action(move |path, action| captured.borrow_mut().push((path, action)));
+    let item = ElementHandle::find_by_accessible_label(&window, "Directory 1").next().unwrap();
+    let at = item.absolute_position();
+    let hit = LogicalPosition::new(at.x + 52., at.y + 15.);
+    let top = app.get_tree_top();
+    let scroll = app.get_tree_scroll();
+    pointer(&window, Button::Left, hit, hit);
+
+    app.set_recent_folders(ModelRc::new(VecModel::from(vec![crate::FolderRow {
+        name: "Directory 1".into(), path: "D:/Library/1".into(), ..Default::default()
+    }])));
+    app.set_format_chips(ModelRc::new(VecModel::from(vec![crate::FormatChip { label: "PNG".into(), active: false }])));
+    pointer(&window, Button::Left, hit, hit);
+
+    assert!((app.get_tree_top() - top).abs() < 0.5);
+    assert!((app.get_tree_scroll() - scroll).abs() < 0.5);
+    assert!(!actions.borrow().is_empty());
+    assert!(actions.borrow().iter().all(|(path, action)| path == "D:/Library/1" && action == "open"),
+        "{:?}", actions.borrow());
+}
+
+#[test]
 fn sidebar_section_divider_resizes_and_heading_collapses() {
     let window = window();
     let app = window.global::<App>();
@@ -2265,7 +2298,7 @@ fn empty_sidebar_shows_section_names_without_resize_handles() {
     let window = window();
     let app = window.global::<App>();
     app.set_browser_left_open(true);
-    for label in ["最近打开", "待收录", "资源库", "暂无资源库"] {
+    for label in ["最近打开", "待收录", "资源库", "暂无资源库", "格式"] {
         assert!(ElementHandle::find_by_accessible_label(&window, label).next().is_some(), "{label}");
     }
     assert!(ElementHandle::find_by_element_id(&window, "SectionResize::grab").next().is_none());

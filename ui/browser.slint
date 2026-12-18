@@ -527,7 +527,7 @@ component FolderCard inherits Rectangle {
 
     folder-thumbnail := Rectangle {
         y: 0px;
-        height: parent.height - folder-name.height;
+        height: parent.height - App.label-height;
         border-radius: 6px;
         clip: true;
         background: Theme.thumb-bg;
@@ -619,7 +619,8 @@ component FolderCard inherits Rectangle {
             clicked => { App.focus-grid += 1; App.folder-card-clicked(root.folder.path, 1); }
         }
     }
-    folder-name := CardLabel {
+    if App.hide-filenames: Tooltip { text: @markdown("\{root.folder.name}"); }
+    if !App.hide-filenames: CardLabel {
         y: parent.height - self.height;
         width: parent.width;
         text: root.folder.name;
