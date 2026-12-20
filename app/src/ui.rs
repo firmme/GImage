@@ -22,6 +22,14 @@ use crate::updater;
 use crate::util::*;
 use crate::{App, ChildFolder, FolderRow, FormatChip, GridRow, ImageCell, MainWindow, SettingsWindow, TaskRow, Theme};
 
+#[path = "editor.rs"]
+mod editor;
+#[path = "settings_ui.rs"]
+mod settings_ui;
+#[path = "update_ui.rs"]
+mod update_ui;
+#[path = "task_ui.rs"]
+mod task_ui;
 #[path = "conversion.rs"]
 mod conversion;
 use conversion::ConversionState;
@@ -85,6 +93,8 @@ enum PendingConfirm {
     Conversion(ExportOptions),
     Rename(Vec<TaskItem>, RenameOptions),
     SaveEdit,
+    RetryOverwrite(u64),
+    ExitBusy,
     Exit,
     LeaveEditor(EditorDestination),
 }
@@ -133,6 +143,7 @@ pub struct UiState {
     important_task: Option<u64>,
     task_notice_until: Option<Instant>,
     pending_confirm: Option<PendingConfirm>,
+    exit_after_work: bool,
     toast_until: Option<Instant>,
     pending_edit_render: Option<Instant>,
     clipboard: Option<arboard::Clipboard>,
@@ -187,6 +198,7 @@ impl UiState {
             important_task: None,
             task_notice_until: None,
             pending_confirm: None,
+            exit_after_work: false,
             toast_until: None,
             pending_edit_render: None,
             clipboard: None,
@@ -240,26 +252,12 @@ impl UiState {
             settings.sort.direction,
             gimage_core::SortDirection::Descending
         ));
-        app.set_settings_dark(matches!(settings.theme, gimage_core::Theme::Dark));
-        app.set_settings_thumb_px(settings.thumbnail_px as i32);
-        app.set_settings_concurrency(settings.concurrency as i32);
-        app.set_settings_mem_mb(settings.memory_cache_mb as i32);
-        app.set_settings_disk_mb(settings.disk_cache_mb as i32);
-        app.set_settings_external_drop(settings.external_drop_action.index());
-        app.set_settings_recursive(settings.recursive_scan);
+        Self::fill_settings(&app, &settings);
         app.set_scan_depth_limit(i32::from(settings.effective_scan_depth()));
         let [browse, convert, rename] = settings.file_menu_positions.map(i32::from);
         app.set_context_browse(browse);
         app.set_context_convert(convert);
         app.set_context_rename(rename);
-        app.set_settings_context_browse(browse);
-        app.set_settings_context_convert(convert);
-        app.set_settings_context_rename(rename);
-        app.set_settings_explorer_menu(settings.explorer_menu_enabled);
-        app.set_settings_hidden(settings.include_hidden);
-        app.set_settings_low_power(settings.low_power);
-        app.set_settings_check_updates(settings.check_updates_on_startup);
-        app.set_settings_clipboard_path_previews(settings.clipboard_path_previews);
 
         let caps = &self.core.capabilities;
         let formats: Vec<ExportFormat> = ExportFormat::all()
@@ -285,447 +283,10 @@ impl UiState {
             )
             .into(),
         );
-        app.set_engine_detail(
-            format!(
-                "图像引擎：{} {}\n可读：{}\n可写：{}\n编辑、导出按单帧处理：{}\n预览可播放 GIF、动态 WebP 和 APNG",
-                caps.engine_name,
-                caps.engine_version,
-                caps.readable.iter().map(|f| f.label()).collect::<Vec<_>>().join(" / "),
-                caps.writable.iter().map(|f| f.label()).collect::<Vec<_>>().join(" / "),
-                caps.single_frame_only.iter().map(|f| f.label()).collect::<Vec<_>>().join(" / ")
-            )
-            .into(),
-        );
+        app.set_engine_detail(Self::engine_detail(caps).into());
         app.set_version_info(format!("GImage {}", env!("CARGO_PKG_VERSION")).into());
         app.set_library_stats("尚未建立索引".into());
         app.set_scan_status("选择一个文件夹开始浏览".into());
-    }
-
-    fn park_editor(&mut self) {
-        if self.edit.id >= 0 {
-            let _ = self.core.renders.send(None);
-            if let Some(app) = self.app() {
-                app.set_edit_image(slint::Image::default());
-            }
-        }
-        if self.edit.id >= 0 && (self.edit.history.len() > 1 || !self.edit.params.is_identity()) {
-            self.drafts.insert(self.edit.id, std::mem::replace(&mut self.edit, EditState::empty()));
-        } else {
-            self.edit = EditState::empty();
-        }
-        self.pending_edit_render = None;
-        self.cancel_mark();
-    }
-
-    fn draft_for(&self, id: i64) -> Option<&EditState> {
-        if self.edit.id == id {
-            Some(&self.edit)
-        } else {
-            self.drafts.get(&id)
-        }
-    }
-
-    fn open_editor(&mut self, id: i64) {
-        if self.saving.is_some() || (self.edit.id == id && self.page == 2) {
-            return;
-        }
-        if self.confirm_editor_leave(EditorDestination::Editor(id)) {
-            return;
-        }
-        if self.ui.window().is_fullscreen() {
-            self.ui.invoke_toggle_fullscreen();
-        }
-        let Some(meta) = self.browser.entries
-            .iter()
-            .find(|entry| entry.meta.id == id)
-            .map(|entry| entry.meta.clone())
-            .or_else(|| actions::image_meta_for(&self.core, id))
-        else {
-            return;
-        };
-        if meta.format.is_video() {
-            self.toast("视频可预览，图片编辑仅适用于图片。".into(), true);
-            return;
-        }
-        if self.page == 1 {
-            self.clear_preview_buffer();
-        }
-        self.leave_conversion_if_open();
-        self.leave_rename_if_open();
-        self.park_editor();
-        self.edit = self.drafts.remove(&id).unwrap_or_else(|| {
-            let params = actions::load_edit_params(&self.core, id);
-            let (width, height) = oriented_dimensions(&meta);
-            let cursor = usize::from(!params.is_identity());
-            EditState {
-                id,
-                params: params.clone(),
-                history: if params.is_identity() {
-                    vec![params]
-                } else {
-                    vec![EditParams::default(), params]
-                },
-                cursor,
-                seq: 0,
-                base_width: width,
-                base_height: height,
-                last_push: Instant::now() - Duration::from_secs(5),
-                version: file_version(&meta.path).ok(),
-                path: meta.path.clone(),
-            }
-        });
-        self.page = 2;
-        self.update_thumbnail_viewport(0..0);
-        self.cancel_mark();
-        self.select(id);
-        let Some(app) = self.app() else { return };
-        app.set_edit_id(id as i32);
-        app.set_edit_w(0);
-        app.set_edit_h(0);
-        app.set_edit_loading(true);
-        app.set_edit_dirty(!self.edit.params.is_identity());
-        app.set_rotation(self.edit.params.rotation.degrees());
-        app.set_flip_h(self.edit.params.flip_horizontal);
-        app.set_flip_v(self.edit.params.flip_vertical);
-        app.set_exposure(self.edit.params.exposure);
-        app.set_contrast(self.edit.params.contrast);
-        app.set_saturation(self.edit.params.saturation);
-        app.set_temperature(self.edit.params.temperature);
-        app.set_has_crop(self.edit.params.crop.is_some());
-        app.set_crop_mode(false);
-        self.update_history_ui();
-        app.set_page(2);
-        app.set_sel_name(file_name_of(&meta.path).into());
-        drop(app);
-        self.edit_render_now();
-    }
-
-    fn sync_edit_size_info(&self) {
-        if let Some(app) = self.app() {
-            let (width, height) = (self.edit.base_width, self.edit.base_height);
-            app.set_edit_original_size(if width > 0 && height > 0 {
-                format!("{width} × {height}").into()
-            } else {
-                "".into()
-            });
-            app.set_edit_info(
-                self.edit.params.edited_dimensions(width, height)
-                    .map(|(w, h)| format!("{w} × {h}").into())
-                    .unwrap_or_default(),
-            );
-        }
-    }
-
-    fn edit_render_now(&mut self) {
-        if self.edit.id < 0 {
-            return;
-        }
-        self.sync_edit_size_info();
-        let seq = actions::request_render(
-            &self.core, RenderKind::Editor, self.edit.id, self.edit.path.clone(),
-            self.edit.params.clone(), Some(1800),
-        );
-        self.edit.seq = seq;
-        if let Some(app) = self.app()
-            && app.get_edit_w() == 0
-        {
-            app.set_edit_loading(true);
-        }
-    }
-
-    fn schedule_edit_render(&mut self) {
-        self.pending_edit_render = Some(Instant::now() + Duration::from_millis(120));
-    }
-
-    fn push_history(&mut self) {
-        self.edit.history.truncate(self.edit.cursor + 1);
-        self.edit.history.push(self.edit.params.clone());
-        if self.edit.history.len() > 80 {
-            self.edit.history.drain(0..40);
-        }
-        self.edit.cursor = self.edit.history.len() - 1;
-        self.update_history_ui();
-    }
-
-    fn update_history_ui(&self) {
-        if let Some(app) = self.app() {
-            app.set_can_undo(self.edit.cursor > 0);
-            app.set_can_redo(self.edit.cursor + 1 < self.edit.history.len());
-        }
-    }
-
-    fn apply_params(&mut self, mutate: impl FnOnce(&mut EditParams)) {
-        if self.edit.id < 0 || self.saving.is_some() {
-            return;
-        }
-        mutate(&mut self.edit.params);
-        self.edit.params = self.edit.params.normalized();
-        if self.edit.last_push.elapsed() > Duration::from_millis(500) {
-            self.push_history();
-            self.edit.last_push = Instant::now();
-        }
-        if let Some(app) = self.app() {
-            app.set_rotation(self.edit.params.rotation.degrees());
-            app.set_has_crop(self.edit.params.crop.is_some());
-            app.set_exposure(self.edit.params.exposure);
-            app.set_contrast(self.edit.params.contrast);
-            app.set_saturation(self.edit.params.saturation);
-            app.set_temperature(self.edit.params.temperature);
-            app.set_edit_dirty(!self.edit.params.is_identity());
-        }
-        self.sync_edit_size_info();
-        self.schedule_edit_render();
-    }
-
-    fn undo(&mut self) {
-        if self.saving.is_some() { return; }
-        if !self.mark_draft.points.is_empty() || self.mark_draft.pointer_down {
-            self.cancel_mark();
-            return;
-        }
-        self.flush_history();
-        if self.edit.cursor == 0 {
-            return;
-        }
-        self.edit.cursor -= 1;
-        self.edit.params = self.edit.history[self.edit.cursor].clone();
-        self.sync_params_ui();
-        self.render_edit_immediately();
-        self.update_history_ui();
-    }
-
-    fn redo(&mut self) {
-        if self.saving.is_some() { return; }
-        if self.edit.cursor + 1 >= self.edit.history.len() {
-            return;
-        }
-        self.edit.cursor += 1;
-        self.edit.params = self.edit.history[self.edit.cursor].clone();
-        self.sync_params_ui();
-        self.render_edit_immediately();
-        self.update_history_ui();
-    }
-
-    fn sync_params_ui(&mut self) {
-        if let Some(app) = self.app() {
-            app.set_rotation(self.edit.params.rotation.degrees());
-            app.set_flip_h(self.edit.params.flip_horizontal);
-            app.set_flip_v(self.edit.params.flip_vertical);
-            app.set_exposure(self.edit.params.exposure);
-            app.set_contrast(self.edit.params.contrast);
-            app.set_saturation(self.edit.params.saturation);
-            app.set_temperature(self.edit.params.temperature);
-            app.set_has_crop(self.edit.params.crop.is_some());
-            app.set_edit_dirty(!self.edit.params.is_identity());
-        }
-        self.sync_edit_size_info();
-    }
-
-    fn flush_history(&mut self) {
-        if self.edit.history.get(self.edit.cursor) != Some(&self.edit.params) {
-            self.push_history();
-        }
-    }
-
-    fn render_edit_immediately(&mut self) {
-        self.pending_edit_render = None;
-        self.edit_render_now();
-    }
-
-    fn cancel_mark(&mut self) {
-        self.mark_draft = Draft::default();
-        if let Some(app) = self.app() {
-            app.set_mark_draft("".into());
-            app.set_mark_can_finish(false);
-        }
-    }
-
-    fn select_mark_tool(&mut self, tool: i32) {
-        self.cancel_mark();
-        let Some(app) = self.app() else { return };
-        let tool = if app.get_mark_tool() == tool { 0 } else { tool };
-        app.set_mark_tool(tool);
-        app.set_mark_width(match tool {
-            2 | 6 | 8 => 18,
-            7 => 24,
-            _ => 5,
-        });
-        app.set_crop_mode(false);
-    }
-
-    fn commit_mark(
-        &mut self,
-        kind: AnnotationKind,
-        points: Vec<MarkPoint>,
-        width: f32,
-        text: String,
-        color: [u8; 3],
-        style: gimage_core::StrokeStyle,
-    ) {
-        let mark = Annotation {
-            kind,
-            points: points
-                .into_iter()
-                .map(|point| point.to_source(&self.edit.params))
-                .collect(),
-            width,
-            text,
-            color,
-            style: if matches!(kind, AnnotationKind::Line | AnnotationKind::Arrow) {
-                style
-            } else {
-                Default::default()
-            },
-        };
-        self.mark_draft = Draft::default();
-        if let Some(app) = self.app() { app.set_mark_can_finish(false); }
-        if !mark.is_valid() {
-            self.cancel_mark();
-            return;
-        }
-        if self.edit.params.annotations.len() >= 256 {
-            self.cancel_mark();
-            self.toast("单张图片最多可添加 256 个标注".into(), true);
-            return;
-        }
-        self.flush_history();
-        self.edit.params.annotations.push(Arc::new(mark));
-        self.push_history();
-        self.sync_params_ui();
-        self.render_edit_immediately();
-    }
-
-    fn mark_event(&mut self, event: i32, x: f32, y: f32, w: f32, h: f32, shift: bool) {
-        if event == 3 {
-            self.cancel_mark();
-            return;
-        }
-        if self.page != 2 || self.edit.id < 0 || self.saving.is_some() || w.min(h) < 1.0 {
-            return;
-        }
-        let app = self.ui.global::<App>();
-        let Some(tool) = marks::tool(app.get_mark_tool()) else {
-            return;
-        };
-        let px = app.get_mark_width() as f32;
-        let width = (px / w.min(h)).clamp(0.0005, 0.2);
-        let color = app.get_mark_ink();
-        let color = [color.red(), color.green(), color.blue()];
-        let style = marks::stroke_style(app.get_mark_style());
-        let shape = app.get_mark_shape();
-        let text = app.get_mark_text().to_string();
-        let point = MarkPoint {
-            x: x.clamp(0.0, 1.0),
-            y: y.clamp(0.0, 1.0),
-        };
-        match tool {
-            MarkTool::Eraser => {
-                if event == 0 {
-                    self.mark_draft = Draft::default();
-                    self.mark_draft.pointer_down = true;
-                }
-                if !self.mark_draft.pointer_down {
-                    return;
-                }
-                for (index, mark) in self.edit.params.annotations.iter().enumerate() {
-                    if marks::hits(mark, &self.edit.params, point, (w, h), px) {
-                        self.mark_draft.erased.insert(index);
-                    }
-                }
-                if event == 2 {
-                    let removed = std::mem::take(&mut self.mark_draft.erased);
-                    self.cancel_mark();
-                    if removed.is_empty() {
-                        return;
-                    }
-                    self.flush_history();
-                    let mut index = 0;
-                    self.edit.params.annotations.retain(|_| {
-                        let keep = !removed.contains(&index);
-                        index += 1;
-                        keep
-                    });
-                    self.push_history();
-                    self.sync_params_ui();
-                    self.render_edit_immediately();
-                }
-            }
-            MarkTool::Draw(AnnotationKind::Text) if event == 0 => {
-                if text.trim().is_empty() {
-                    self.toast("请先输入标注文字，再点击图片放置".into(), false);
-                    return;
-                }
-                if text.len() > 1024 {
-                    self.toast("标注文字太长".into(), true);
-                    return;
-                }
-                if !gimage_engine::annotation_text_available() {
-                    self.toast("未找到可用的标注字体".into(), true);
-                    return;
-                }
-                self.commit_mark(AnnotationKind::Text, vec![point], width, text, color, Default::default());
-            }
-            MarkTool::Draw(AnnotationKind::Text) => {}
-            MarkTool::Draw(AnnotationKind::Polygon) if shape == 0 => {
-                if event == 4 && self.mark_draft.points.len() >= 3 {
-                    let points = std::mem::take(&mut self.mark_draft.points);
-                    self.commit_mark(AnnotationKind::Polygon, points, width, String::new(), color, Default::default());
-                } else if matches!(event, 0 | 1) {
-                    if event == 0 {
-                        marks::append_point(&mut self.mark_draft.points, point, (w, h), 256);
-                    }
-                    let mut preview = self.mark_draft.points.clone();
-                    if !preview.is_empty() && event == 1 {
-                        preview.push(point);
-                    }
-                    app.set_mark_can_finish(self.mark_draft.points.len() >= 3);
-                    app.set_mark_draft(
-                        marks::preview(AnnotationKind::Polygon, &preview, (w, h), px, Default::default(), false).into(),
-                    );
-                }
-            }
-            MarkTool::Draw(kind) => {
-                let freehand = matches!(kind, AnnotationKind::Pen | AnnotationKind::Highlight);
-                if event == 0 {
-                    self.mark_draft = Draft::default();
-                    self.mark_draft.pointer_down = true;
-                    self.mark_draft.points.push(point);
-                    if !freehand {
-                        self.mark_draft.points.push(point);
-                    }
-                }
-                if !self.mark_draft.pointer_down {
-                    return;
-                }
-                if freehand {
-                    marks::append_point(&mut self.mark_draft.points, point, (w, h), 2048);
-                } else {
-                    self.mark_draft.points[1] = point;
-                }
-                let preset = kind == AnnotationKind::Polygon;
-                if event == 2 || preset {
-                    let points = if preset {
-                        marks::shape(shape, self.mark_draft.points[0], point, (w, h), shift)
-                    } else {
-                        self.mark_draft.points.clone()
-                    };
-                    if event == 2 {
-                        if points.is_empty() || !freehand && !preset && points[0] == points[1] {
-                            self.cancel_mark();
-                        } else {
-                            app.set_mark_draft(marks::preview(kind, &points, (w, h), px, style, preset).into());
-                            self.commit_mark(kind, points, width, String::new(), color, style);
-                        }
-                    } else {
-                        app.set_mark_draft(marks::preview(kind, &points, (w, h), px, style, true).into());
-                    }
-                } else {
-                    app.set_mark_draft(
-                        marks::preview(kind, &self.mark_draft.points, (w, h), px, style, false).into(),
-                    );
-                }
-            }
-        }
     }
 
     // -----------------------------------------------------------------------
@@ -965,6 +526,12 @@ impl UiState {
         self.update_video();
         self.refresh_inbox_browser();
         self.drain_events();
+        if self.exit_after_work && !self.writes_pending() && !self.core.has_pending_events()
+            && self.pending_confirm.is_none()
+        {
+            self.exit_after_work = false;
+            self.request_exit();
+        }
         let now = Instant::now();
         self.finish_directory_scroll_restore(now);
         self.tick_animated_preview(now);
@@ -1027,7 +594,7 @@ impl UiState {
     }
 
     fn handle_event(&mut self, event: AppEvent) {
-        let settings_changed = matches!(&event, AppEvent::SettingsStats { .. } | AppEvent::CacheStats(_)
+        let settings_changed = matches!(&event, AppEvent::SettingsStats { .. } | AppEvent::CacheMaintained { .. }
             | AppEvent::LibraryUpdated { .. } | AppEvent::Toast { .. } | AppEvent::UpdateChecked { .. }
             | AppEvent::UpdateDownloaded(_));
         match event {
@@ -1202,8 +769,11 @@ impl UiState {
                     Err(error) => (4, error.clone()),
                 };
                 self.background_task(SCAN_TASK, "扫描文件", &detail, state, 0, 0, 0);
-                if self.page == 5 && self.conversion.waiting_for_scan {
-                    self.load_conversion();
+                if self.page == 5 && let Some(scope) = self.conversion.waiting_for_scan.take() {
+                    match report {
+                        Ok(_) => self.load_conversion_scope(scope),
+                        Err(error) => self.conversion_scan_failed(error),
+                    }
                 }
             }
             AppEvent::DirectoryStats { generation, stats } => {
@@ -1418,9 +988,16 @@ impl UiState {
                     self.refresh_row(index);
                 }
             }
-            AppEvent::ProbeReady { id, info } => {
-                let Ok(info) = info else { return };
+            AppEvent::ProbeReady { id, path, version, info } => {
+                if self.edit.id == id && self.edit.path == path && self.edit.version == Some(version) {
+                    (self.edit.base_width, self.edit.base_height) = info.oriented_size();
+                    self.sync_edit_size_info();
+                }
                 if let Some(entry) = self.browser.entries.iter_mut().find(|entry| entry.meta.id == id) {
+                    if entry.meta.path != path || entry.meta.size_bytes != version.0
+                        || entry.meta.modified_ns != gimage_catalog::scan::system_time_ns(Some(version.1)) {
+                        return;
+                    }
                     if self.ui.global::<App>().get_browser_layout() != 0
                         && (entry.meta.width != Some(info.width) || entry.meta.height != Some(info.height)
                             || entry.meta.orientation != info.orientation) {
@@ -1433,25 +1010,13 @@ impl UiState {
                 if let Some(index) = self.entry_index(id) {
                     self.refresh_row(index);
                 }
-                if self.browser.selected == Some(id) {
+                if self.browser.selected == Some(id) && self.entry_index(id).is_some() {
                     self.select(id);
                 }
                 if self.browser.preview.id == id && let Some(app) = self.app() {
-                    let (w, h) = if (5..=8).contains(&info.orientation) {
-                        (info.height, info.width)
-                    } else {
-                        (info.width, info.height)
-                    };
+                    let (w, h) = info.oriented_size();
                     app.set_preview_source_w(w as i32);
                     app.set_preview_source_h(h as i32);
-                }
-                if self.edit.id == id {
-                    (self.edit.base_width, self.edit.base_height) = if (5..=8).contains(&info.orientation) {
-                        (info.height, info.width)
-                    } else {
-                        (info.width, info.height)
-                    };
-                    self.sync_edit_size_info();
                 }
             }
             AppEvent::RenderReady { seq, kind, id, image } => {
@@ -1556,184 +1121,23 @@ impl UiState {
                     app.set_db_stats(stats.into());
                 }
             }
-            AppEvent::CacheStats(text) => {
-                if let Some(app) = self.app() {
-                    app.set_cache_stats(text.into());
+            AppEvent::CacheMaintained { cleared, budget, result } => {
+                let app = self.ui.global::<App>();
+                app.set_cache_busy(false);
+                if let Ok(text) = &result { app.set_cache_stats(text.as_str().into()); }
+                if cleared { self.reset_thumbnails(); }
+                match result {
+                    Ok(_) if cleared => self.update_toast("缩略图缓存已清理".into(), false),
+                    Err(error) => self.update_toast(format!("缓存操作失败：{error}"), true),
+                    _ => {}
                 }
+                let latest = self.core.settings.read().disk_cache_bytes();
+                if latest != budget { self.maintain_cache(false); }
             }
-            AppEvent::RefreshRequested => self.refresh(),
+            AppEvent::BatchRenamed { moves, history } => self.batch_renamed(moves, history),
         }
         if settings_changed {
             self.sync_settings_window();
-        }
-    }
-
-    fn start_scan_task(&mut self) {
-        self.background_task(SCAN_TASK, "扫描文件", "正在读取目录…", 1, 0, 0, 0);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn background_task(&mut self, id: u64, title: &str, detail: &str, state: i32, done: usize, total: usize, failed: usize) {
-        let status = match state {
-            1 => "进行中",
-            2 => "已完成",
-            3 => "部分完成",
-            4 => "失败",
-            _ => "已取消",
-        };
-        let progress = if total > 0 { done as f32 / total as f32 } else if state == 2 { 1.0 } else { -1.0 };
-        self.update_task(TaskSnapshot {
-            id, title: title.into(), detail: detail.into(), status: status.into(),
-            state, progress, done, total, failed, cancelable: false, retryable: false,
-        }, id == UPDATE_DOWNLOAD_TASK);
-    }
-
-    fn update_task(&mut self, snapshot: TaskSnapshot, important: bool) {
-        let index = self.tasks.iter().position(|task| task.id == snapshot.id);
-        let was_active = index.is_some_and(|index| self.tasks[index].state <= 1);
-        let active = snapshot.state <= 1;
-        if !active && (snapshot.id == UPDATE_CHECK_TASK
-            || (snapshot.id == SCAN_TASK && matches!(snapshot.state, 2 | 5)))
-        {
-            if let Some(index) = index {
-                self.tasks.remove(index);
-                self.rebuild_task_model();
-            }
-            return;
-        }
-        if snapshot.state == 2 && (was_active || index.is_none()) {
-            self.task_check_until = Some(Instant::now() + Duration::from_millis(900));
-            self.ui.global::<App>().set_task_completed(true);
-        }
-        if important {
-            let app = self.ui.global::<App>();
-            let begins = index.is_none() || (active && !was_active);
-            if begins {
-                self.important_task = Some(snapshot.id);
-                app.set_task_notice_open(true);
-            }
-            if self.important_task == Some(snapshot.id) && app.get_task_notice_open() {
-                app.set_task_notice_title(snapshot.title.as_str().into());
-                app.set_task_notice_status(snapshot.status.as_str().into());
-                app.set_task_notice_detail(snapshot.detail.as_str().into());
-                app.set_task_notice_progress(snapshot.progress);
-                app.set_task_notice_active(active);
-                app.set_task_notice_error(matches!(snapshot.state, 3 | 4 | 6));
-                self.task_notice_until = (!active).then(|| Instant::now() + Duration::from_secs(5));
-            }
-        }
-        if let Some(index) = index {
-            self.tasks[index] = snapshot;
-        } else {
-            self.tasks.push(snapshot);
-        }
-        self.rebuild_task_model();
-    }
-
-    fn tick_task_status(&mut self, now: Instant) {
-        let progress = self.core.thumbnail_progress(self.generation);
-        if progress != self.thumbnail_progress {
-            self.thumbnail_progress = progress;
-            if let Some(progress) = progress.filter(|progress| progress.done < progress.total) {
-                let pending = progress.total - progress.done - progress.running;
-                let detail = format!("等待 {pending} · 处理中 {}", progress.running);
-                self.background_task(THUMBNAIL_TASK, "加载缩略图", &detail, 1,
-                    progress.done, progress.total, progress.failed);
-            } else if let Some(index) = self.tasks.iter().position(|task| task.id == THUMBNAIL_TASK) {
-                self.tasks.remove(index);
-                self.rebuild_task_model();
-            }
-        }
-        if !self.ui.global::<App>().get_scanning() && self.tasks.iter().any(|task| task.id == SCAN_TASK && task.state == 1) {
-            self.background_task(SCAN_TASK, "扫描文件", "", 5, 0, 0, 0);
-        }
-        let app = self.ui.global::<App>();
-        if self.task_check_until.is_some_and(|until| now >= until) {
-            self.task_check_until = None;
-            app.set_task_completed(false);
-        }
-        if self.task_notice_until.is_some_and(|until| now >= until) {
-            self.task_notice_until = None;
-            app.set_task_notice_open(false);
-        }
-    }
-
-    fn rebuild_task_model(&mut self) {
-        let rows: Vec<TaskRow> = self
-            .tasks
-            .iter()
-            .rev()
-            .map(|task| TaskRow {
-                id: task.id as i32,
-                title: task.title.clone().into(),
-                detail: task.detail.clone().into(),
-                status: task.status.clone().into(),
-                progress: task.progress,
-                done: task.done as i32,
-                total: task.total as i32,
-                failed: task.failed as i32,
-                state: task.state,
-                cancelable: task.cancelable,
-                retryable: task.retryable,
-            })
-            .collect();
-        let mut active = 0;
-        let mut known = 0;
-        let mut sum = 0.0;
-        for task in self.tasks.iter().filter(|task| task.state <= 1) {
-            active += 1;
-            if task.progress >= 0.0 {
-                known += 1;
-                sum += task.progress;
-            }
-        }
-        self.task_model.set_vec(rows);
-        if let Some(app) = self.app() {
-            app.set_tasks(ModelRc::new(self.task_model.clone()));
-            app.set_active_tasks(active);
-            app.set_task_progress(if known > 0 { sum / known as f32 } else { -1.0 });
-            app.set_task_spinning(active > known);
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Editing callbacks
-    // -----------------------------------------------------------------------
-    fn jump_to_editor_for_selected(&mut self) {
-        if let Some(id) = self.browser.selected {
-            self.open_editor(id);
-        }
-    }
-
-    fn crop_preset(&mut self, preset: i32) {
-        let (mut width, mut height) = (self.edit.base_width, self.edit.base_height);
-        if self.edit.params.rotation.swaps_axes() {
-            std::mem::swap(&mut width, &mut height);
-        }
-        if width == 0 || height == 0 {
-            return;
-        }
-        let target = match preset {
-            0 => 1.0f32,
-            1 => 16.0 / 9.0,
-            2 => 4.0 / 3.0,
-            _ => return,
-        };
-        let image_aspect = width as f32 / height as f32;
-        let (cw, ch) = if image_aspect > target {
-            (target / image_aspect, 1.0)
-        } else {
-            (1.0, image_aspect / target)
-        };
-        let crop = CropRect {
-            x: (1.0 - cw) / 2.0,
-            y: (1.0 - ch) / 2.0,
-            width: cw,
-            height: ch,
-        };
-        self.apply_params(|params| params.crop = Some(crop));
-        if let Some(app) = self.app() {
-            app.set_crop_mode(false);
         }
     }
 
@@ -1748,12 +1152,9 @@ impl UiState {
             self.set_page(5);
             return;
         }
-        let index = self.app().map(|app| app.get_export_format_index()).unwrap_or(0);
         if let Some(app) = self.app() {
-            app.set_export_target_count(1);
             app.set_export_open(true);
         }
-        self.export_hint_for(index);
     }
 
     fn export_confirm(&mut self, format_label: &str, quality: i32, max_w: i32, max_h: i32, policy: i32) {
@@ -1791,6 +1192,7 @@ impl UiState {
     fn confirm_accepted(&mut self) {
         if let Some(app) = self.app() {
             app.set_confirm_open(false);
+            app.set_confirm_wait(false);
             app.set_confirm_discard(false);
         }
         let Some(pending) = self.pending_confirm.take() else {
@@ -1818,6 +1220,9 @@ impl UiState {
                 self.save_destination = Some(destination);
                 self.save_edit();
             }
+            PendingConfirm::RetryOverwrite(id) => self.run_retry(id),
+            PendingConfirm::ExitBusy => self.wait_before_exit(true),
+            PendingConfirm::Exit if self.writes_pending() => self.request_exit(),
             PendingConfirm::Exit => self.close_windows(),
             PendingConfirm::Export(items, options) => {
                 actions::start_export(&self.core, items, options, "导出 1 张图片".into());
@@ -1825,109 +1230,30 @@ impl UiState {
         }
     }
 
-    fn confirm_editor_leave(&mut self, destination: EditorDestination) -> bool {
-        if self.page != 2 || self.edit.params.is_identity() {
-            return false;
-        }
-        if self.pending_confirm.is_none() {
-            self.pending_confirm = Some(PendingConfirm::LeaveEditor(destination));
-            let app = self.ui.global::<App>();
-            app.set_confirm_title("保存编辑后离开？".into());
-            app.set_confirm_body("保存会覆盖原图，重新编码可能移除原有元数据。".into());
-            app.set_confirm_label("保存并离开".into());
-            app.set_confirm_danger(false);
-            app.set_confirm_discard(true);
-            app.set_confirm_open(true);
-        }
-        true
+    fn writes_pending(&self) -> bool {
+        self.library.files_in_flight > 0 || self.inbox.is_moving() || self.core.batches_running()
+            || self.tasks.iter().any(|task| task.cancelable)
     }
 
-    fn complete_editor_leave(&mut self, destination: EditorDestination) {
-        match destination {
-            EditorDestination::Page(page) => self.set_page(page),
-            EditorDestination::Preview(id) => self.open_preview(id),
-            EditorDestination::Editor(id) => self.open_editor(id),
-            EditorDestination::Folder(path, new_root) => self.open_folder_at(path, new_root),
-            EditorDestination::Image(path) => self.open_image_path(path),
-            EditorDestination::Drop(paths) => self.drop_paths(paths),
-            EditorDestination::Inbox(path) => self.open_inbox_folder(path, None, false),
-            EditorDestination::Exit => self.request_exit(),
-        }
-    }
-
-    fn discard_edit_and_leave(&mut self) {
-        let Some(PendingConfirm::LeaveEditor(destination)) = self.pending_confirm.take() else {
-            return;
-        };
+    fn wait_before_exit(&mut self, cancel: bool) {
         self.cancel_confirm();
-        let cleared = self.core.with_image_catalog(self.edit.id, |catalog| catalog.clear_edit_session(self.edit.id));
-        if let Some(Err(error)) = cleared {
-            self.toast(format!("无法丢弃编辑：{error}"), true);
-            return;
-        }
-        self.drafts.remove(&self.edit.id);
-        self.edit.params = EditParams::default();
-        self.edit.history = vec![EditParams::default()];
-        self.edit.cursor = 0;
-        self.sync_params_ui();
-        self.update_history_ui();
-        self.complete_editor_leave(destination);
-        if self.page == 2 && self.edit.params.is_identity() {
-            self.render_edit_immediately();
-        }
-    }
-
-    fn confirm_save_edit(&mut self) {
-        if self.edit.params.is_identity() || self.saving.is_some() || self.page != 2
-            || self.pending_confirm.is_some()
-        {
-            return;
-        }
-        self.pending_confirm = Some(PendingConfirm::SaveEdit);
-        let Some(app) = self.app() else { return };
-        app.set_confirm_title("保存到原文件？".into());
-        app.set_confirm_body("保存会覆盖原文件并清空撤销历史。重新编码可能移除原有元数据。".into());
-        app.set_confirm_label("保存并覆盖".into());
-        app.set_confirm_danger(true);
-        app.set_confirm_open(true);
-    }
-
-    fn save_edit(&mut self) {
-        let id = self.edit.id;
-        let path = self.edit.path.clone();
-        let params = self.edit.params.clone();
-        let version = self.edit.version;
-        let core = Arc::clone(&self.core);
-        self.saving = Some(id);
-        if let Some(app) = self.app() { app.set_edit_saving(true); }
-        std::thread::spawn(move || {
-            let result = (|| -> Result<(), gimage_core::EngineError> {
-                let _editing = core.image_writes.write();
-                let check_version = || {
-                    let current = file_version(&path)
-                        .map_err(|error| gimage_core::EngineError::io(&path, error))?;
-                    if Some(current) == version {
-                        Ok(())
-                    } else {
-                        Err(gimage_core::EngineError::encode(&path, "文件已被其它程序修改，请导出副本"))
-                    }
-                };
-                check_version()?;
-                let format = gimage_engine::replacement_format(&path)?;
-                let image = core.engine.render(&path, &params, None)?;
-                gimage_engine::write_atomic_checked(core.engine.as_ref(), &image, format, 95, &path, check_version)?;
-                if let Some(Err(error)) = core.with_image_catalog(id, |catalog| catalog.clear_edit_session(id)) {
-                    tracing::warn!(%error, id, "failed to clear legacy edit session");
-                }
-                Ok(())
-            })().map_err(|error| error.user_message());
-            core.emit(AppEvent::EditSaved { id, result });
-        });
+        if cancel { self.core.cancel_batches(); }
+        self.exit_after_work = true;
+        self.toast("文件处理结束后将自动退出".into(), false);
     }
 
     pub fn can_exit(&mut self) -> bool {
-        if self.inbox.is_moving() {
-            self.toast("正在移动待收录素材，请稍候。".into(), false);
+        if self.pending_confirm.is_some() { return false; }
+        if self.writes_pending() {
+            self.exit_after_work = false;
+            self.pending_confirm = Some(PendingConfirm::ExitBusy);
+            let app = self.ui.global::<App>();
+            app.set_confirm_title("文件仍在处理中".into());
+            app.set_confirm_body("退出前会等待正在写入的文件完成。".into());
+            app.set_confirm_wait(self.core.batches_running());
+            app.set_confirm_label(if app.get_confirm_wait() { "取消批处理并退出" } else { "完成后退出" }.into());
+            app.set_confirm_danger(app.get_confirm_wait());
+            app.set_confirm_open(true);
             return false;
         }
         if self.ui.global::<App>().get_update_busy() {
@@ -1973,376 +1299,6 @@ impl UiState {
 
     fn open_rename(&mut self) {
         self.set_page(6);
-    }
-
-    fn check_updates(&mut self, automatic: bool) {
-        let app = self.ui.global::<App>();
-        if !app.get_updater_available() || app.get_update_busy() || self.pending_confirm.is_some() {
-            return;
-        }
-        app.set_update_busy(true);
-        app.set_update_status("正在检查…".into());
-        self.background_task(UPDATE_CHECK_TASK, "检查版本更新", "", 1, 0, 0, 0);
-        let core = Arc::clone(&self.core);
-        let started = std::thread::Builder::new().name("gimage-update-check".into()).spawn(move || {
-            core.emit(AppEvent::UpdateChecked { result: updater::check(), automatic });
-        });
-        if let Err(error) = started {
-            self.update_checked(Err(error.to_string()), automatic);
-        }
-    }
-
-    fn update_checked(&mut self, result: Result<Option<updater::Update>, String>, automatic: bool) {
-        let app = self.ui.global::<App>();
-        app.set_update_busy(false);
-        app.set_update_status("".into());
-        let (state, detail) = match &result {
-            Ok(Some(update)) => (2, format!("发现 GImage {}", update.version)),
-            Ok(None) => (2, "已是最新版本".into()),
-            Err(error) => (4, error.clone()),
-        };
-        self.background_task(UPDATE_CHECK_TASK, "检查版本更新", &detail, state, 0, 0, 0);
-        let app = self.ui.global::<App>();
-        match result {
-            Ok(Some(update)) if self.pending_confirm.is_none() && !app.get_export_open()
-                && !app.get_inbox_move_open() && !app.get_transfer_open() => {
-                app.set_confirm_title(format!("发现 GImage {}", update.version).into());
-                app.set_confirm_body(format!("当前版本 {}。确认后将下载并校验新版，完成后重启 GImage。", env!("CARGO_PKG_VERSION")).into());
-                app.set_confirm_label("下载并更新".into());
-                app.set_confirm_danger(false);
-                app.set_confirm_discard(false);
-                self.pending_confirm = Some(PendingConfirm::Update(update));
-                app.set_confirm_open(true);
-            }
-            Ok(Some(update)) => self.update_toast(format!("发现新版 {}，请关闭当前对话框后重新检查。", update.version), false),
-            Ok(None) if !automatic => self.update_toast("已是最新版本".into(), false),
-            Err(error) if !automatic => self.update_toast(error, true),
-            Err(error) => tracing::warn!(%error, "startup update check failed"),
-            Ok(None) => {}
-        }
-    }
-
-    fn update_toast(&mut self, message: String, error: bool) {
-        self.toast(message, error);
-        let visible = self.settings_window.as_ref().is_some_and(|window| window.window().is_visible());
-        self.ui.global::<App>().set_toast_in_settings(visible);
-    }
-
-    fn ready_to_update(&self) -> bool {
-        self.saving.is_none()
-            && self.pending_confirm.is_none()
-            && self.edit.params.is_identity()
-            && self.drafts.values().all(|draft| draft.params.is_identity())
-            && !self.tasks.iter().any(|task| task.cancelable && task.state <= 1)
-            && !self.ui.global::<App>().get_export_open()
-    }
-
-    fn download_update(&mut self, update: updater::Update) {
-        if !self.ready_to_update() {
-            self.toast("请先保存编辑并完成当前任务，再进行更新。".into(), false);
-            return;
-        }
-        let app = self.ui.global::<App>();
-        app.set_update_busy(true);
-        app.set_update_status("正在下载并校验…".into());
-        self.background_task(UPDATE_DOWNLOAD_TASK, "更新 GImage", "正在下载并校验…", 1, 0, 0, 0);
-        let core = Arc::clone(&self.core);
-        let started = std::thread::Builder::new().name("gimage-update-download".into()).spawn(move || {
-            core.emit(AppEvent::UpdateDownloaded(updater::download(update)));
-        });
-        if let Err(error) = started {
-            self.update_downloaded(Err(error.to_string()));
-        }
-    }
-
-    fn update_downloaded(&mut self, result: Result<updater::StagedUpdate, String>) {
-        let app = self.ui.global::<App>();
-        app.set_update_busy(false);
-        app.set_update_status("".into());
-        let outcome = result.and_then(|staged| {
-            if !self.ready_to_update() {
-                return Err("有编辑或任务正在进行。请完成后重新更新。".into());
-            }
-            staged.launch()
-        });
-        match outcome {
-            Ok(()) => {
-                self.background_task(UPDATE_DOWNLOAD_TASK, "更新 GImage", "校验完成，正在重启", 2, 0, 0, 0);
-                self.close_windows();
-            }
-            Err(error) => self.background_task(UPDATE_DOWNLOAD_TASK, "更新 GImage", &error, 4, 0, 0, 0),
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Settings
-    // -----------------------------------------------------------------------
-    fn settings_apply(&mut self) {
-        let Some(app) = self.app() else { return };
-        let draft = self.settings_window.as_ref().map(|window| window.global::<App>())
-            .unwrap_or_else(|| self.ui.global::<App>());
-        let previous = self.core.settings_snapshot();
-        let mut settings = previous.clone();
-        settings.theme = if draft.get_settings_dark() {
-            gimage_core::Theme::Dark
-        } else {
-            gimage_core::Theme::Light
-        };
-        settings.thumbnail_px = draft.get_settings_thumb_px().max(1) as u32;
-        if !Settings::THUMBNAIL_SIZES.contains(&settings.thumbnail_px) {
-            settings.thumbnail_px = 320;
-        }
-        settings.concurrency = draft.get_settings_concurrency().max(1) as u32;
-        settings.memory_cache_mb = draft.get_settings_mem_mb().max(16) as u32;
-        settings.disk_cache_mb = draft.get_settings_disk_mb().max(32) as u32;
-        settings.external_drop_action = gimage_core::settings::ExternalDropAction::from_index(
-            draft.get_settings_external_drop());
-        settings.recursive_scan = draft.get_settings_recursive();
-        settings.include_hidden = draft.get_settings_hidden();
-        settings.low_power = draft.get_settings_low_power();
-        settings.check_updates_on_startup = draft.get_settings_check_updates();
-        settings.clipboard_path_previews = draft.get_settings_clipboard_path_previews();
-        settings.file_menu_positions = [
-            draft.get_settings_context_browse(), draft.get_settings_context_convert(), draft.get_settings_context_rename(),
-        ].map(|position| position.clamp(0, 2) as u8);
-        settings.explorer_menu_enabled = draft.get_settings_explorer_menu();
-        let settings = settings.normalized();
-        let update_explorer_menu =
-            cfg!(windows) && (settings.explorer_menu_enabled || previous.explorer_menu_enabled);
-        if update_explorer_menu {
-            if let Err(error) = crate::native::explorer_menu(settings.explorer_menu_enabled, settings.file_menu_positions) {
-                tracing::warn!(%error, "could not update Explorer context menu");
-                let _ = crate::native::explorer_menu(previous.explorer_menu_enabled, previous.file_menu_positions);
-                self.toast(format!("无法更新资源管理器菜单：{error}"), true);
-                return;
-            }
-        }
-        if let Err(error) = settings.save(&gimage_core::paths::settings_path()) {
-            if update_explorer_menu {
-                let _ = crate::native::explorer_menu(previous.explorer_menu_enabled, previous.file_menu_positions);
-            }
-            app.set_toast_message(format!("保存设置失败：{error}").into());
-            app.set_toast_error(true);
-            self.toast_until = Some(Instant::now() + Duration::from_secs(5));
-            return;
-        }
-        self.core.update_settings(settings.clone());
-
-        let theme = self.ui.global::<Theme>();
-        let [browse, convert, rename] = settings.file_menu_positions.map(i32::from);
-        app.set_context_browse(browse);
-        app.set_context_convert(convert);
-        app.set_context_rename(rename);
-        app.set_settings_external_drop(settings.external_drop_action.index());
-        app.set_settings_clipboard_path_previews(settings.clipboard_path_previews);
-        app.set_scan_depth_limit(i32::from(settings.effective_scan_depth()));
-        theme.set_dark(matches!(settings.theme, gimage_core::Theme::Dark));
-        theme.set_low_power(settings.low_power);
-        self.core.cache.set_memory_budget(settings.thumbnail_memory_bytes());
-        let freed = self
-            .core
-            .cache
-            .set_disk_budget(settings.disk_cache_bytes())
-            .unwrap_or(0);
-        let cache_text = actions::cache_stats_text(&self.core);
-        app.set_cache_stats(cache_text.into());
-        app.set_toast_message(
-            format!(
-                "设置已保存{}",
-                if freed > 0 {
-                    format!("，清理了 {}", size_text(freed))
-                } else {
-                    String::new()
-                }
-            )
-            .into(),
-        );
-        app.set_toast_error(false);
-        self.toast_until = Some(Instant::now() + Duration::from_secs(4));
-        if !settings.clipboard_path_previews {
-            self.clear_clipboard_previews();
-        }
-        if settings.thumbnail_px != previous.thumbnail_px {
-            self.reset_thumbnails();
-        }
-        if settings.include_hidden != previous.include_hidden {
-            self.rebuild_library();
-            self.configure_inbox();
-            self.refresh();
-        } else if settings.effective_scan_depth() != previous.effective_scan_depth() {
-            self.query_view();
-        }
-        if let Some(window) = &self.settings_window {
-            let _ = window.hide();
-        }
-        let app = self.ui.global::<App>();
-        app.set_confirm_in_settings(false);
-        app.set_toast_in_settings(false);
-    }
-
-    fn refresh_settings_stats(&mut self) {
-        let core = Arc::clone(&self.core);
-        let _ = std::thread::Builder::new().name("gimage-settings-stats".into()).spawn(move || {
-            let cache = actions::cache_stats_text(&core);
-            let stats = core.catalog.lock()
-                .db_stats()
-                .map(|stats| {
-                    format!(
-                        "{} 张图片 · {} 个文件夹 · {} 收藏\n数据库 {}（含索引）",
-                        stats.images,
-                        stats.folders,
-                        stats.favorites,
-                        size_text(stats.db_bytes)
-                    )
-                })
-                .unwrap_or_else(|error| format!("索引不可用：{error}"));
-            let caps = &core.capabilities;
-            let engine = format!(
-                "图像引擎：{} {}\n可读：{}\n可写：{}\n编辑、导出按单帧处理：{}\n预览可播放 GIF、动态 WebP 和 APNG",
-                caps.engine_name,
-                caps.engine_version,
-                caps.readable.iter().map(|f| f.label()).collect::<Vec<_>>().join(" / "),
-                caps.writable.iter().map(|f| f.label()).collect::<Vec<_>>().join(" / "),
-                caps.single_frame_only.iter().map(|f| f.label()).collect::<Vec<_>>().join(" / ")
-            );
-            core.emit(AppEvent::SettingsStats { cache, catalog: stats, engine });
-        });
-    }
-
-    fn show_settings(&mut self) {
-        if self.settings_window.is_none() {
-            let window = match SettingsWindow::new() {
-                Ok(window) => window,
-                Err(error) => { self.toast(format!("无法打开设置：{error}"), true); return; }
-            };
-            let app = window.global::<App>();
-            app.set_macos(cfg!(target_os = "macos"));
-            app.set_windows(cfg!(windows));
-            app.set_updater_available(updater::available());
-            let weak = window.as_weak();
-            let main = self.ui.as_weak();
-            window.on_dismiss(move || {
-                if let Some(window) = weak.upgrade() { let _ = window.hide(); }
-                if let Some(main) = main.upgrade() {
-                    let app = main.global::<App>();
-                    app.set_confirm_in_settings(false);
-                    app.set_toast_in_settings(false);
-                }
-            });
-            let main = self.ui.as_weak();
-            window.window().on_close_requested(move || {
-                if let Some(main) = main.upgrade() {
-                    let app = main.global::<App>();
-                    app.set_confirm_in_settings(false);
-                    app.set_toast_in_settings(false);
-                }
-                slint::CloseRequestResponse::HideWindow
-            });
-            macro_rules! forward {
-                ($on:ident, $invoke:ident $(, $argument:ident)*) => {{
-                    let main = self.ui.as_weak();
-                    app.$on(move |$($argument),*| {
-                        if let Some(main) = main.upgrade() {
-                            main.global::<App>().$invoke($($argument),*);
-                        }
-                    });
-                }};
-            }
-            forward!(on_settings_apply, invoke_settings_apply);
-            forward!(on_cache_clear, invoke_cache_clear);
-            forward!(on_check_updates, invoke_check_updates);
-            forward!(on_open_data_folder, invoke_open_data_folder);
-            forward!(on_add_library, invoke_add_library);
-            forward!(on_add_watch_directory, invoke_add_watch_directory);
-            forward!(on_remove_watch_directory, invoke_remove_watch_directory, path);
-            forward!(on_set_watch_recursive, invoke_set_watch_recursive, path, enabled);
-            forward!(on_remove_library, invoke_remove_library, path);
-            forward!(on_folder_action, invoke_folder_action, path, action);
-            forward!(on_theme_toggled, invoke_theme_toggled, dark);
-            forward!(on_confirm_accepted, invoke_confirm_accepted);
-            forward!(on_confirm_discarded, invoke_confirm_discarded);
-            forward!(on_confirm_canceled, invoke_confirm_canceled);
-            use slint::winit_030::{EventResult, WinitWindowAccessor};
-            let weak = window.as_weak();
-            let size_timer = slint::Timer::default();
-            window.window().on_winit_window_event(move |_, event| {
-                if let Some(window) = weak.upgrade() {
-                    crate::native::guard_size(&window, &size_timer, event, (window.get_minimum_w(), window.get_minimum_h()));
-                }
-                EventResult::Propagate
-            });
-            self.settings_window = Some(window);
-        }
-        let window = self.settings_window.as_ref().unwrap();
-        if !window.window().is_visible() {
-            let app = window.global::<App>();
-            let settings = self.core.settings_snapshot();
-            app.set_settings_dark(matches!(settings.theme, gimage_core::Theme::Dark));
-            app.set_settings_thumb_px(settings.thumbnail_px as i32);
-            app.set_settings_concurrency(settings.concurrency as i32);
-            app.set_settings_mem_mb(settings.memory_cache_mb as i32);
-            app.set_settings_disk_mb(settings.disk_cache_mb as i32);
-            app.set_settings_external_drop(settings.external_drop_action.index());
-            app.set_settings_recursive(settings.recursive_scan);
-            app.set_settings_hidden(settings.include_hidden);
-            app.set_settings_low_power(settings.low_power);
-            app.set_settings_check_updates(settings.check_updates_on_startup);
-            app.set_settings_clipboard_path_previews(settings.clipboard_path_previews);
-            app.set_settings_explorer_menu(settings.explorer_menu_enabled);
-            let [browse, convert, rename] = settings.file_menu_positions.map(i32::from);
-            app.set_settings_context_browse(browse);
-            app.set_settings_context_convert(convert);
-            app.set_settings_context_rename(rename);
-        }
-        if let Err(error) = window.show() {
-            self.toast(format!("无法显示设置：{error}"), true);
-        } else {
-            use slint::winit_030::WinitWindowAccessor;
-            crate::native::set_window_shadow(window.window(), true);
-            window.window().set_minimized(false);
-            let _ = window.window().with_winit_window(|native| native.focus_window());
-            self.sync_settings_window();
-            self.refresh_settings_stats();
-        }
-    }
-
-    pub fn sync_settings_window(&self) {
-        let source = self.ui.global::<App>();
-        let Some(window) = self.settings_window.as_ref().filter(|window| window.window().is_visible()) else {
-            source.set_confirm_in_settings(false);
-            source.set_toast_in_settings(false);
-            return;
-        };
-        let owns_confirm = source.get_confirm_open()
-            && matches!(self.pending_confirm, Some(PendingConfirm::Update(_) | PendingConfirm::RemoveLibrary(_)));
-        source.set_confirm_in_settings(owns_confirm);
-        let settings = window.global::<App>();
-        let theme = self.ui.global::<Theme>();
-        let window_theme = window.global::<Theme>();
-        window_theme.set_dark(theme.get_dark());
-        window_theme.set_low_power(theme.get_low_power());
-        window_theme.set_font(theme.get_font());
-        macro_rules! sync {
-            ($($get:ident => $set:ident),* $(,)?) => { $(settings.$set(source.$get());)* };
-        }
-        sync!(
-            get_libraries => set_libraries,
-            get_watch_directories => set_watch_directories,
-            get_cache_stats => set_cache_stats,
-            get_db_stats => set_db_stats,
-            get_engine_detail => set_engine_detail,
-            get_version_info => set_version_info,
-            get_update_busy => set_update_busy,
-            get_update_status => set_update_status,
-            get_toast_message => set_toast_message,
-            get_toast_error => set_toast_error,
-            get_confirm_title => set_confirm_title,
-            get_confirm_body => set_confirm_body,
-            get_confirm_label => set_confirm_label,
-            get_confirm_danger => set_confirm_danger,
-            get_confirm_discard => set_confirm_discard,
-        );
-        settings.set_confirm_open(owns_confirm);
     }
 
     // -----------------------------------------------------------------------
@@ -2425,41 +1381,6 @@ impl UiState {
         self.core.update_settings(settings);
         let core = Arc::clone(&self.core);
         std::thread::spawn(move || actions::publish_library(&core));
-    }
-
-    fn export_hint_for(&mut self, index: i32) {
-        let label = self
-            .app()
-            .map(|app| {
-                let formats = app.get_export_formats();
-                formats
-                    .row_data(index as usize)
-                    .map(|value| value.to_string())
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default();
-        let hint = match label.as_str() {
-            "WebP" => "WebP 使用无损编码，质量参数不生效",
-            "PNG" | "BMP" | "TIFF" => "该格式为无损编码，质量参数不生效",
-            _ => "",
-        };
-        if let Some(app) = self.app() {
-            app.set_export_hint(hint.into());
-        }
-    }
-
-    fn clear_cache(&mut self) {
-        match self.core.cache.clear() {
-            Ok(()) => {
-                self.reset_thumbnails();
-                let text = actions::cache_stats_text(&self.core);
-                if let Some(app) = self.app() {
-                    app.set_cache_stats(text.into());
-                }
-                self.toast("缩略图缓存已清理".into(), false);
-            }
-            Err(error) => self.toast(format!("清理缓存失败：{error}"), true),
-        }
     }
 }
 
@@ -2634,26 +1555,6 @@ impl UiState {
         }
     }
 
-    fn edit_param(&mut self, field: &str, value: f32) {
-        match field {
-            "open-editor" => {
-                if let Some(id) = self.browser.selected {
-                    self.open_editor(id);
-                }
-            }
-            "exposure" => self.apply_params(|params| params.exposure = value),
-            "contrast" => self.apply_params(|params| params.contrast = value),
-            "saturation" => self.apply_params(|params| params.saturation = value),
-            "temperature" => self.apply_params(|params| params.temperature = value),
-            "crop-mode" => {
-                if let Some(app) = self.app() {
-                    app.set_crop_mode(value > 0.5);
-                }
-            }
-            _ => {}
-        }
-    }
-
     fn open_default_app(&mut self, path: PathBuf) {
         let core = Arc::clone(&self.core);
         let generation = self.generation;
@@ -2674,85 +1575,12 @@ impl UiState {
         self.toast(format!("无法打开「{name}」：{detail}"), true);
     }
 
-    fn cancel_task(&mut self, id: i64) {
-        if self.core.task_cancel(id as u64) {
-            self.toast("已请求取消，正在等待当前图片处理完成".into(), false);
-        }
-    }
-
-    fn retry_task(&mut self, id: i64) {
-        let core = Arc::clone(&self.core);
-        actions::retry_task(&core, id as u64);
-    }
-
-    fn clear_finished_tasks(&mut self) {
-        let core = &self.core;
-        self.tasks.retain(|task| {
-            matches!(task.state, 0 | 1)
-                || (task.retryable && matches!(task.state, 3 | 4))
-                || (task.state == 6 && !core.clear_interrupted_task(task.id))
-        });
-        self.rebuild_task_model();
-    }
-
-    fn set_theme(&mut self, dark: bool) {
-        self.ui.global::<Theme>().set_dark(dark);
-        if let Some(window) = &self.settings_window {
-            window.global::<App>().set_settings_dark(dark);
-        }
-        let mut settings = self.core.settings_snapshot();
-        settings.theme = if dark {
-            gimage_core::Theme::Dark
-        } else {
-            gimage_core::Theme::Light
-        };
-        self.core.update_settings(settings.clone());
-        let _ = settings.save(&gimage_core::paths::settings_path());
-    }
-
-    fn open_data_folder(&mut self) {
-        let dir = self.core.data_dir().to_path_buf();
-        let _ = gimage_core::paths::ensure_dir(&dir);
-        reveal_in_explorer(&dir);
-    }
-
     fn cancel_confirm(&mut self) {
         self.pending_confirm = None;
         if let Some(app) = self.app() {
             app.set_confirm_open(false);
+            app.set_confirm_wait(false);
             app.set_confirm_discard(false);
-        }
-    }
-
-    fn apply_crop_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
-        let a = MarkPoint { x, y }.to_source(&self.edit.params);
-        let b = MarkPoint { x: x + w, y: y + h }.to_source(&self.edit.params);
-        self.apply_params(|params| {
-            params.crop = Some(CropRect {
-                x: a.x.min(b.x),
-                y: a.y.min(b.y),
-                width: (a.x - b.x).abs(),
-                height: (a.y - b.y).abs(),
-            });
-        });
-        if let Some(app) = self.app() {
-            app.set_crop_mode(false);
-        }
-    }
-
-    fn toggle_crop_mode(&mut self) {
-        self.cancel_mark();
-        if let Some(app) = self.app() { app.set_mark_tool(0); }
-        let next = !self.app().map(|app| app.get_crop_mode()).unwrap_or(false);
-        if next {
-            let had_crop = self.edit.params.crop.is_some();
-            self.apply_params(|params| params.crop = None);
-            if had_crop {
-                self.edit_render_now();
-            }
-        }
-        if let Some(app) = self.app() {
-            app.set_crop_mode(next);
         }
     }
 }
@@ -2857,6 +1685,23 @@ pub fn wire(ui: &MainWindow, queue: ActionQueue) {
         let queue = Rc::clone(&queue);
         app.on_scan_depth_changed(move |depth| push(&queue, move |s| s.change_scan_depth(depth)));
     }
+    {
+        let queue = Rc::clone(&queue);
+        app.on_task_show_errors(move |id| push(&queue, move |s| s.show_task_errors(id)));
+    }
+    {
+        let queue = Rc::clone(&queue);
+        app.on_task_open_directory(move |id| push(&queue, move |s| s.open_task_directory(id)));
+    }
+    simple!(on_convert_add_files, |s| s.conversion_add_files());
+    {
+        let queue = Rc::clone(&queue);
+        app.on_convert_scope_changed(move |scope| push(&queue, move |s| s.change_conversion_scope(scope)));
+    }
+    {
+        let queue = Rc::clone(&queue);
+        app.on_convert_remove(move |index| push(&queue, move |s| s.remove_conversion_file(index)));
+    }
     simple!(on_convert_pick_folder, |s| s.choose_conversion_directory());
     simple!(on_convert_open_folder, |s| s.open_conversion_directory());
     simple!(on_convert_reset_folder, |s| s.reset_conversion_directory());
@@ -2878,7 +1723,7 @@ pub fn wire(ui: &MainWindow, queue: ActionQueue) {
     simple!(on_rename_apply, |s| s.confirm_rename_plan());
     simple!(on_settings_apply, |s| s.settings_apply());
     simple!(on_check_updates, |s| s.check_updates(false));
-    simple!(on_cache_clear, |s| s.clear_cache());
+    simple!(on_cache_clear, |s| s.maintain_cache(true));
     simple!(on_open_data_folder, |s| s.open_data_folder());
     simple!(on_file_associations, |s| {
         if let Err(error) = crate::native::file_associations() {
@@ -2887,7 +1732,16 @@ pub fn wire(ui: &MainWindow, queue: ActionQueue) {
     });
     simple!(on_confirm_accepted, |s| s.confirm_accepted());
     simple!(on_confirm_discarded, |s| s.discard_edit_and_leave());
+    simple!(on_confirm_export, |s| {
+        if matches!(s.pending_confirm, Some(PendingConfirm::LeaveEditor(_))) {
+            s.cancel_confirm();
+            s.open_export_copy();
+        }
+    });
     simple!(on_confirm_canceled, |s| s.cancel_confirm());
+    simple!(on_confirm_waiting, |s| {
+        if matches!(s.pending_confirm, Some(PendingConfirm::ExitBusy)) { s.wait_before_exit(false); }
+    });
     simple!(on_tasks_clear_finished, |s| s.clear_finished_tasks());
     simple!(on_rotate_cw, |s| s.apply_params(|params| params.rotation = params.rotation.rotate_cw()));
     simple!(on_rotate_ccw, |s| s.apply_params(|params| params.rotation = params.rotation.rotate_ccw()));
@@ -3075,13 +1929,6 @@ pub fn wire(ui: &MainWindow, queue: ActionQueue) {
         app.on_crop_preset(move |preset| {
             let queue = Rc::clone(&queue);
             push(&queue, move |s| s.crop_preset(preset));
-        });
-    }
-    {
-        let queue = Rc::clone(&queue);
-        app.on_export_format_changed(move |index| {
-            let queue = Rc::clone(&queue);
-            push(&queue, move |s| s.export_hint_for(index));
         });
     }
     {
@@ -3326,6 +2173,53 @@ mod update_dialog_tests {
         wire(&ui, Rc::clone(&queue));
         crate::thumbnails::spawn_thumbnail_workers(Arc::clone(&core), thumb_rx, 2);
         (temp, core, ui, state, queue)
+    }
+
+    #[test]
+    fn unindexed_files_have_no_editor_draft_and_active_jobs_guard_exit() {
+        let (_temp, core, ui, mut state, _queue) = browser_fixture();
+        assert!(state.draft_for(-1).is_none());
+        let (id, token) = core.register_task();
+        assert!(!state.can_exit());
+        assert!(ui.global::<App>().get_confirm_wait());
+        state.confirm_accepted();
+        assert!(token.is_cancelled());
+        assert!(state.exit_after_work);
+        core.tasks.lock().remove(&id);
+    }
+
+    #[test]
+    fn dropped_conversion_retry_does_not_replace_a_successful_source() {
+        let (temp, core, ui, mut state, queue) = browser_fixture();
+        let first = temp.path().join("a.png");
+        let protected = temp.path().join("a-export.png");
+        for (path, red) in [(&first, 30), (&protected, 210)] {
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([red, 20, 40, 255])).save(path).unwrap();
+        }
+        let original = std::fs::read(&protected).unwrap();
+        let app = ui.global::<App>();
+        state.set_page(5);
+        state.conversion_drop_paths(vec![first, protected.clone()]);
+        browser_wait(&mut state, &queue, Duration::from_secs(5), |_| {
+            !app.get_convert_loading() && app.get_convert_files().row_count() == 2
+        });
+        state.start_conversion(ExportOptions {
+            format: ExportFormat::Png, output: OutputPolicy::Overwrite, ..Default::default()
+        });
+        browser_wait(&mut state, &queue, Duration::from_secs(5), |s| {
+            s.tasks.iter().any(|task| task.state == 3 && task.failed == 1)
+        });
+        assert!(temp.path().join("a-export-export.png").is_file());
+        let id = state.tasks.iter().find(|task| task.retryable).unwrap().id;
+        state.retry_task(id as i64);
+        assert!(app.get_confirm_open());
+        state.confirm_accepted();
+        browser_wait(&mut state, &queue, Duration::from_secs(5), |s| {
+            s.tasks.iter().any(|task| task.id != id && task.state == 4 && task.failed == 1)
+        });
+        assert_eq!(std::fs::read(protected).unwrap(), original);
+        state.clear_finished_tasks();
+        assert!(core.tasks.lock().is_empty());
     }
 
     fn browser_wait(state: &mut UiState, queue: &ActionQueue, timeout: Duration, mut done: impl FnMut(&UiState) -> bool) {

@@ -6,11 +6,10 @@ The converter walks the document body (not just ``document.paragraphs``), so
 paragraphs and tables stay interleaved exactly as they appear in Word. It is
 re-runnable: the output file is fully rewritten from the .docx on every run.
 
-Run with the DSH runtime Python (python-docx is preinstalled):
+The Word source is not included in this repository. Read docs/spec.md directly
+or install python-docx and supply the Word document to regenerate the Markdown.
 
-    $env:PYTHONIOENCODING='utf-8'
-    & "C:\\Users\\firmm\\.dsh\\dsh-runtimes\\dsh-primary-runtime\\dependencies\\python\\python.exe" `
-        scripts/extract_spec.py
+    python scripts/extract_spec.py --docx "path/to/spec.docx"
 
 Options:
     --docx PATH   source .docx (default: Image_Toolbox_开发规格书_v1.0.docx)

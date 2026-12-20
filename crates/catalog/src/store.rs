@@ -341,11 +341,17 @@ impl Catalog {
                      file_size = excluded.file_size, \
                      mtime_ns = excluded.mtime_ns, \
                      format = excluded.format, \
+                     width = CASE WHEN images.file_size = excluded.file_size AND images.mtime_ns = excluded.mtime_ns THEN images.width END,
+                     height = CASE WHEN images.file_size = excluded.file_size AND images.mtime_ns = excluded.mtime_ns THEN images.height END,
+                     orientation = CASE WHEN images.file_size = excluded.file_size AND images.mtime_ns = excluded.mtime_ns THEN images.orientation ELSE 1 END,
                      indexed_at = excluded.indexed_at, \
                      missing = 0 RETURNING id",
             )?;
             let mut update_stmt = tx.prepare(
                 "UPDATE images SET file_name = ?1, file_size = ?2, mtime_ns = ?3, \
+                 width = CASE WHEN file_size = ?2 AND mtime_ns = ?3 THEN width END,
+                 height = CASE WHEN file_size = ?2 AND mtime_ns = ?3 THEN height END,
+                 orientation = CASE WHEN file_size = ?2 AND mtime_ns = ?3 THEN orientation ELSE 1 END,
                  format = ?4, missing = 0 WHERE id = ?5",
             )?;
 
@@ -660,6 +666,29 @@ impl Catalog {
         Ok(self.conn.query_row(&sql, params![path.to_string_lossy()], map_image).optional()?)
     }
 
+    /// Read just the columns needed by conversion, in browser order, without repeated COUNT/OFFSET.
+    pub fn conversion_inputs(
+        &self, folder: i64, sort: &SortSpec, filter: &ImageFilter, selected: Option<&[i64]>,
+    ) -> Result<Vec<(i64, PathBuf)>, CatalogError> {
+        let (mut predicate, mut args) = filter_predicate(folder, filter);
+        if let Some(ids) = selected {
+            predicate.push_str(" AND id IN (SELECT value FROM json_each(?))");
+            args.push(Value::Text(serde_json::to_string(ids).expect("integer ids")));
+        }
+        let mut query = self.conn.prepare(&format!(
+            "SELECT id, canonical_path FROM images WHERE {predicate} AND NOT is_video(format)
+             ORDER BY {} LIMIT 200001", order_by(sort)
+        ))?;
+        let rows = query.query_map(params_from_iter(args), |row| {
+            Ok((row.get::<_, i64>(0)?, PathBuf::from(row.get::<_, String>(1)?)))
+        })?;
+        let files = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        if files.len() > 200_000 {
+            return Err(CatalogError::InvalidPath("超过 20 万张图片，请分批选择".into()));
+        }
+        Ok(files)
+    }
+
     pub fn selected_paths(&self, folder: i64, filter: &ImageFilter, ids: &[i64]) -> Result<Vec<PathBuf>, CatalogError> {
         if ids.is_empty() { return Ok(Vec::new()); }
         let (predicate, mut args) = filter_predicate(folder, filter);
@@ -790,19 +819,18 @@ impl Catalog {
         Ok(image)
     }
 
-    pub fn update_probe(&self, id: i64, info: &ImageInfo) -> Result<(), CatalogError> {
-        self.conn.execute(
-            "UPDATE images SET width = ?1, height = ?2, orientation = ?3, format = ?4, \
-             missing = 0 WHERE id = ?5",
-            params![
-                i64::from(info.width),
-                i64::from(info.height),
-                i64::from(info.orientation),
-                info.format.as_str(),
-                id
-            ],
+    /// Ignore late results from a previous file at the same path.
+    pub fn update_probe(
+        &self, id: i64, path: &Path, version: (u64, SystemTime), info: &ImageInfo,
+    ) -> Result<bool, CatalogError> {
+        let updated = self.conn.execute(
+            "UPDATE images SET width = ?1, height = ?2, orientation = ?3, format = ?4,
+             missing = 0 WHERE id = ?5 AND canonical_path = ?6 AND file_size = ?7 AND mtime_ns = ?8",
+            params![i64::from(info.width), i64::from(info.height), i64::from(info.orientation),
+                info.format.as_str(), id, path_to_string(path)?, i64::try_from(version.0).unwrap_or(i64::MAX),
+                crate::scan::system_time_ns(Some(version.1))],
         )?;
-        Ok(())
+        Ok(updated != 0)
     }
 
     pub fn set_favorite(&self, id: i64, favorite: bool) -> Result<(), CatalogError> {
@@ -2168,6 +2196,26 @@ mod tests {
     }
 
     #[test]
+    fn conversion_respects_selection_hidden_paths_and_media_type() {
+        let (tmp, mut catalog) = new_catalog();
+        let root = tmp.path().join("photos");
+        for file in ["a.jpg", "b.png", "hidden.jpg", "video.mp4"] {
+            write_file(&root.join(file), 10);
+        }
+        let (folder, _) = index_folder(&mut catalog, &root);
+        let filter = ImageFilter {
+            excluded_paths: vec![root.join("hidden.jpg").canonicalize().unwrap()],
+            ..Default::default()
+        };
+        let sort = SortSpec::default();
+        let b = image_id(&catalog, folder, "b.png");
+        assert_eq!(catalog.conversion_inputs(folder, &sort, &filter, None).unwrap().len(), 2);
+        let selected = catalog.conversion_inputs(folder, &sort, &filter, Some(&[b])).unwrap();
+        assert_eq!(selected, vec![(b, root.join("b.png").canonicalize().unwrap())]);
+        assert!(catalog.conversion_inputs(folder, &sort, &filter, Some(&[])).unwrap().is_empty());
+    }
+
+    #[test]
     fn update_probe_persists_dimensions_and_clears_missing() {
         let (tmp, mut catalog) = new_catalog();
         let root = tmp.path().join("photos");
@@ -2187,7 +2235,9 @@ mod tests {
             animated: false,
             frames: 1,
         };
-        catalog.update_probe(a_id, &info).unwrap();
+        let path = root.join("a.jpg").canonicalize().unwrap();
+        let version = (10, path.metadata().unwrap().modified().unwrap());
+        assert!(catalog.update_probe(a_id, &path, version, &info).unwrap());
 
         let meta = catalog.get_image(a_id).unwrap().unwrap();
         assert_eq!(meta.width, Some(1920));
@@ -2195,6 +2245,12 @@ mod tests {
         assert_eq!(meta.orientation, 6);
         assert_eq!(meta.format, ImageFormat::Jpeg);
         assert!(!meta.missing);
+
+        write_file(&path, 20);
+        index_folder(&mut catalog, &root);
+        let changed = catalog.get_image(a_id).unwrap().unwrap();
+        assert_eq!((changed.width, changed.height, changed.orientation), (None, None, 1));
+        assert!(!catalog.update_probe(a_id, &path, version, &info).unwrap());
     }
 
     #[test]

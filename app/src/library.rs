@@ -25,7 +25,7 @@ pub(super) struct LibraryState {
     name_operation: Option<NameOperation>,
     file_operations: Option<crossbeam_channel::Sender<FileJob>>,
     file_history: History,
-    files_in_flight: usize,
+    pub(super) files_in_flight: usize,
 }
 
 struct DroppedTransfer {
@@ -687,8 +687,35 @@ impl UiState {
         self.queue_file_operation(FileOperation::Rename { path, name: name.into() });
     }
 
+    pub(super) fn batch_renamed(&mut self, moves: Vec<(PathBuf, PathBuf)>, history: FileHistoryEntry) {
+        self.library.file_history.record(history, true);
+        self.publish_file_history();
+        // Batch rename changes file names only. Apply all mappings to the original
+        // paths and persist once, even for a large selection.
+        let paths: HashMap<_, _> = moves.into_iter().collect();
+        let remap = |path: &mut PathBuf| {
+            if let Some(new) = paths.get(path) { path.clone_from(new); }
+        };
+        let mut settings = self.core.settings_snapshot();
+        settings.hidden_assets = settings.hidden_assets.into_iter().map(|mut path| {
+            remap(&mut path);
+            path
+        }).collect();
+        for cover in settings.folder_cover_paths.values_mut() { remap(cover); }
+        for visit in &mut self.library.history {
+            if let Some(preview) = &mut visit.preview { remap(preview); }
+        }
+        for draft in self.drafts.values_mut() { remap(&mut draft.path); }
+        remap(&mut self.edit.path);
+        if settings != self.core.settings_snapshot() { self.save_libraries(settings); }
+        self.refresh();
+    }
+
     pub(super) fn remap_library_paths(&mut self, path: &Path, destination: &Path, preserve_inbox: bool) {
         let remap = |item: &Path| remap_under(item, path, destination);
+        for draft in self.drafts.values_mut().chain(std::iter::once(&mut self.edit)) {
+            if let Some(new) = remap(&draft.path) { draft.path = new; }
+        }
         if path.parent() == destination.parent() {
             let app = self.ui.global::<App>();
             let focus = app.get_tree_focus();
@@ -1234,6 +1261,7 @@ impl UiState {
                 .name("gimage-file-operations".into())
                 .spawn(move || {
                     while let Ok(job) = receive.recv() {
+                        let _editing = core.image_writes.write();
                         let mut changes = FolderChanges::default();
                         let intake = matches!(&job.operation, FileOperation::Intake { .. } | FileOperation::IntakeFolder { .. });
                         let mut replay = None;

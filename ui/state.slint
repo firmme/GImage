@@ -57,6 +57,8 @@ export struct TaskRow {
     state: int,
     cancelable: bool,
     retryable: bool,
+    can-open: bool,
+    has-errors: bool,
 }
 
 export struct FolderRow {
@@ -520,6 +522,7 @@ export global App {
     in-out property <int> settings-context-rename: 1;
     in-out property <bool> settings-explorer-menu: false;
     in-out property <string> cache-stats: "";
+    in-out property <bool> cache-busy: false;
     in-out property <string> db-stats: "";
     in-out property <string> engine-info: "";
     in-out property <string> engine-detail: "";
@@ -534,11 +537,12 @@ export global App {
     in-out property <int> export-max-w: 1920;
     in-out property <int> export-max-h: 1080;
     in-out property <int> export-policy: 0;
-    in-out property <int> export-target-count: 0;
-    in-out property <string> export-hint: "";
     in-out property <[ConvertRow]> convert-files: [];
     in-out property <int> convert-index: -1;
-    in-out property <bool> convert-selected-only: false;
+    in-out property <int> convert-scope: 3;
+    callback convert-scope-changed(int);
+    callback convert-add-files();
+    callback convert-remove(int);
     in-out property <bool> convert-loading: false;
     in-out property <string> convert-error: "";
     in-out property <image> convert-preview;
@@ -588,6 +592,8 @@ export global App {
     in-out property <string> confirm-body: "";
     in-out property <string> confirm-label: "继续";
     in-out property <bool> confirm-danger: false;
+    in-out property <bool> confirm-wait: false;
+    callback confirm-waiting();
     in-out property <bool> confirm-discard: false;
 
     // ---- callbacks --------------------------------------------------------
@@ -668,13 +674,16 @@ export global App {
     callback convert-open-folder();
     callback convert-start();
     callback convert-preset(int);
-    callback export-format-changed(int);
     callback export-confirm(string, int, int, int, int);
     callback open-rename();
     callback rename-changed();
     callback rename-add-files();
     callback rename-apply();
 
+    in-out property <int> error-task: 0;
+    in-out property <[string]> task-errors: [];
+    callback task-show-errors(int);
+    callback task-open-directory(int);
     callback task-cancel(int);
     callback task-retry(int);
     callback tasks-clear-finished();
@@ -688,6 +697,7 @@ export global App {
     in-out property <bool> update-busy: false;
     in-out property <string> update-status: "";
     callback check-updates();
+    callback confirm-export();
     callback confirm-discarded();
     callback confirm-canceled();
 

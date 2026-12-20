@@ -66,28 +66,12 @@ export component ExportDialog inherits DialogShell {
         title: "导出副本";
     }
 
-    HorizontalLayout {
-        spacing: 8px;
-        Text {
-            text: "目标";
-            color: Theme.text-dim;
-            font-size: 12px;
-            vertical-alignment: center;
-        }
-        Text {
-            text: "\{App.export-target-count} 张图片";
-            color: Theme.text;
-            font-size: 12px;
-            font-weight: 500;
-            vertical-alignment: center;
-        }
-        Rectangle { horizontal-stretch: 1; }
-        Text {
-            text: App.export-hint;
-            color: Theme.text-dim;
-            font-size: 11px;
-            vertical-alignment: center;
-        }
+    Text {
+        text: App.sel-name;
+        color: Theme.text-muted;
+        font-size: 12px;
+        overflow: elide;
+        Tooltip { text: @markdown("\{App.sel-path}"); }
     }
 
     Divider {}
@@ -98,11 +82,10 @@ export component ExportDialog inherits DialogShell {
         current: App.export-format-index;
         changed(i) => {
             App.export-format-index = i;
-            App.export-format-changed(i);
         }
     }
 
-    VerticalLayout {
+    if App.export-formats[App.export-format-index] == "JPEG": VerticalLayout {
         spacing: 2px;
         HorizontalLayout {
             Text {
@@ -137,10 +120,10 @@ export component ExportDialog inherits DialogShell {
         Rectangle { horizontal-stretch: 1; }
         AppToggle { checked <=> App.export-resize; }
     }
-    HorizontalLayout {
+    if App.export-resize: HorizontalLayout {
         spacing: 8px;
         Text {
-            text: "最长边不超过";
+            text: "最大宽高";
             color: Theme.text-muted;
             font-size: 11px;
             vertical-alignment: center;
@@ -176,13 +159,6 @@ export component ExportDialog inherits DialogShell {
         current: App.export-policy;
         changed(i) => { App.export-policy = i; }
     }
-    if App.export-policy == 2: Text {
-        text: "⚠ 覆盖会替换目标位置已存在的文件，但绝不会改动源图；确认后才会执行。";
-        color: Theme.warning;
-        font-size: 11px;
-        wrap: word-wrap;
-    }
-
     HorizontalLayout {
         spacing: 8px;
         Rectangle { horizontal-stretch: 1; }
@@ -210,7 +186,7 @@ export component ExportDialog inherits DialogShell {
 
 
 export component ConfirmDialog inherits DialogShell {
-    panel-width: 440px;
+    panel-width: App.confirm-discard || App.confirm-wait ? 500px : 440px;
     dismissed => { App.confirm-canceled(); }
 
     Text {
@@ -232,6 +208,14 @@ export component ConfirmDialog inherits DialogShell {
             text: "取消";
             ghost: true;
             clicked => { App.confirm-canceled(); }
+        }
+        if App.confirm-wait: AppButton {
+            text: "完成后退出";
+            clicked => { App.confirm-waiting(); }
+        }
+        if App.confirm-discard: AppButton {
+            text: "导出副本";
+            clicked => { App.confirm-export(); }
         }
         if App.confirm-discard: AppButton {
             text: "不保存";

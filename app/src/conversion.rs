@@ -50,7 +50,7 @@ pub(super) struct ConversionState {
         ExportFormat,
     )>,
     directory: Option<PathBuf>,
-    pub(super) waiting_for_scan: bool,
+    pub(super) waiting_for_scan: Option<i32>,
     initial_loading: bool,
     drops_pending: usize,
 }
@@ -76,47 +76,60 @@ impl UiState {
         app.set_convert_error("".into());
         let token = self.conversion.token;
         if let Some(item) = self.workbench_file.take() {
-            app.set_convert_selected_only(true);
+            app.set_convert_scope(3);
             self.conversion_loaded(token, Ok(vec![item]));
             return;
         }
+        let scope = if self.browser.marked.is_empty() { 1 } else { 0 };
+        self.load_conversion_scope(scope);
+    }
+
+    pub(super) fn conversion_scan_failed(&mut self, error: String) {
+        self.conversion_loaded(self.conversion.token, Err(error));
+    }
+
+    pub(super) fn load_conversion_scope(&mut self, scope: i32) {
+        if self.page != 5 { return; }
         let Some(mut session) = self.core.current_session() else {
-            app.set_convert_loading(false);
+            self.ui.global::<App>().set_convert_scope(3);
+            self.conversion_loaded(self.conversion.token, Ok(Vec::new()));
             return;
         };
+        let app = self.ui.global::<App>();
         if app.get_scanning() {
-            self.conversion.waiting_for_scan = true;
+            self.conversion.waiting_for_scan = Some(scope);
             self.conversion.initial_loading = true;
             app.set_convert_loading(true);
             return;
         }
-        self.conversion.waiting_for_scan = false;
+        self.conversion.waiting_for_scan = None;
+        let selected = match scope {
+            0 => Some(self.browser.marked.iter().copied().collect::<Vec<_>>()),
+            1 => None,
+            2 => {
+                session.filter = ImageFilter {
+                    max_directory_depth: session.filter.max_directory_depth,
+                    excluded_paths: session.filter.excluded_paths,
+                    ..ImageFilter::default()
+                };
+                None
+            }
+            _ => return,
+        };
         self.conversion.initial_loading = true;
-        let marked = self.browser.marked.clone();
-        app.set_convert_selected_only(!marked.is_empty());
+        app.set_convert_scope(scope);
         app.set_convert_loading(true);
         let core = Arc::clone(&self.core);
-        session.filter = ImageFilter {
-            max_directory_depth: session.filter.max_directory_depth,
-            ..ImageFilter::default()
-        };
+        let token = self.conversion.token;
         let started = std::thread::Builder::new()
             .name("gimage-conversion-list".into())
             .spawn(move || {
-                let items =
-                    crate::core::collect_filtered_images(&core, &session, 0).map(|images| {
-                        images
-                            .into_iter()
-                            .filter(|image| !image.format.is_video())
-                            .filter(|image| marked.is_empty() || marked.contains(&image.id))
-                            .map(|image| TaskItem {
-                                id: image.id,
-                                path: image.path,
-                                edits: None,
-                                rename_target: None,
-                            })
-                            .collect()
-                    });
+                let items = core.catalog_for(&session)
+                    .conversion_inputs(session.id, &session.sort, &session.filter, selected.as_deref())
+                    .map(|rows| rows.into_iter().map(|(id, path)| TaskItem {
+                        id, path, edits: None, rename_target: None,
+                    }).collect())
+                    .map_err(|error| error.to_string());
                 core.emit(AppEvent::ConversionLoaded { token, items });
             });
         if let Err(error) = started {
@@ -138,6 +151,9 @@ impl UiState {
                 return;
             }
         };
+        if self.conversion.drops_pending > 0 || !self.conversion.files.is_empty() {
+            app.set_convert_scope(3);
+        }
         self.append_conversion_files(files);
     }
 
@@ -190,7 +206,10 @@ impl UiState {
             self.conversion.initial_loading || self.conversion.drops_pending > 0,
         );
         match items {
-            Ok(files) => self.append_conversion_files(files),
+            Ok(files) => {
+                self.ui.global::<App>().set_convert_scope(3);
+                self.append_conversion_files(files);
+            }
             Err(error) => self.toast(error, true),
         }
     }
@@ -213,25 +232,58 @@ impl UiState {
             item.edits = self.draft_for(item.id).map(EditState::export_edits);
         }
         self.conversion.files.extend(files);
-        let rows: Vec<_> = self
-            .conversion
-            .files
-            .iter()
-            .map(|item| ConvertRow {
-                name: file_name_of(&item.path).into(),
-                path: display_path(&item.path).into(),
-            })
-            .collect();
+        self.publish_conversion_rows();
         let initial = self.browser
             .selected
             .and_then(|id| self.conversion.files.iter().position(|item| item.id == id))
             .unwrap_or(0);
         let app = self.ui.global::<App>();
-        app.set_convert_files(ModelRc::new(VecModel::from(rows)));
         app.set_convert_error("".into());
         if self.conversion.selected.is_none() {
             self.select_conversion(initial as i32);
         }
+    }
+
+    fn publish_conversion_rows(&self) {
+        let rows: Vec<_> = self.conversion.files.iter().map(|item| ConvertRow {
+            name: file_name_of(&item.path).into(),
+            path: display_path(&item.path).into(),
+        }).collect();
+        self.ui.global::<App>().set_convert_files(ModelRc::new(VecModel::from(rows)));
+    }
+
+    pub(super) fn conversion_add_files(&mut self) {
+        if self.page != 5 || self.pending_confirm.is_some() { return; }
+        if let Some(paths) = rfd::FileDialog::new().set_title("添加图片").pick_files() {
+            self.conversion_drop_paths(paths);
+        }
+    }
+
+    pub(super) fn change_conversion_scope(&mut self, scope: i32) {
+        if self.page != 5 || self.pending_confirm.is_some()
+            || self.ui.global::<App>().get_convert_loading() { return; }
+        self.leave_conversion_if_open();
+        self.ui.global::<App>().set_convert_scope(3);
+        if (0..=2).contains(&scope) { self.load_conversion_scope(scope); }
+    }
+
+    pub(super) fn remove_conversion_file(&mut self, index: i32) {
+        if self.page != 5 || self.pending_confirm.is_some() || self.ui.global::<App>().get_convert_loading() || index < 0
+            || index as usize >= self.conversion.files.len() { return; }
+        let index = index as usize;
+        let old = self.conversion.selected.unwrap_or(0);
+        self.conversion.files.remove(index);
+        if self.conversion.files.is_empty() {
+            self.leave_conversion_if_open();
+            self.ui.global::<App>().set_convert_scope(3);
+            return;
+        }
+        self.publish_conversion_rows();
+        self.ui.global::<App>().set_convert_scope(3);
+        self.conversion.selected = None;
+        self.conversion.preview_key = None;
+        let next = if index < old { old - 1 } else { old.min(self.conversion.files.len() - 1) };
+        self.select_conversion(next as i32);
     }
 
     pub(super) fn leave_conversion_if_open(&mut self) {
@@ -246,9 +298,10 @@ impl UiState {
         self.conversion.render_due = None;
         self.conversion.preview_key = None;
         self.conversion.render_seq = 0;
-        self.conversion.waiting_for_scan = false;
+        self.conversion.waiting_for_scan = None;
         let app = self.ui.global::<App>();
         app.set_convert_loading(false);
+        app.set_convert_error("".into());
         app.set_convert_files(ModelRc::default());
         app.set_convert_index(-1);
         app.set_convert_preview(slint::Image::default());
@@ -349,11 +402,11 @@ impl UiState {
             .selected
             .and_then(|index| self.conversion.files.get(index))
         {
-            let params = item
-                .edits
-                .as_ref()
-                .map(|edits| edits.params.clone())
-                .unwrap_or_else(|| actions::load_edit_params(&self.core, item.id));
+            let params = match &item.edits {
+                Some(edits) => edits.params.clone(),
+                None if item.id >= 0 => actions::load_edit_params(&self.core, item.id),
+                None => EditParams::default(),
+            };
             self.conversion.render_seq = actions::queue_render(
                 &self.core,
                 RenderKind::Conversion,
@@ -415,18 +468,17 @@ impl UiState {
     }
 
     pub(super) fn open_conversion_directory(&mut self) {
-        if let Some(path) = self
-            .conversion
-            .directory
-            .clone()
-            .or_else(|| self.core.current_session().map(|s| s.path))
+        let source = self.conversion.selected.and_then(|i| self.conversion.files.get(i));
+        if let Some(path) = self.conversion.directory.as_deref()
+            .or_else(|| source.and_then(|item| item.path.parent()))
         {
-            open_folder_in_shell(&path);
+            open_folder_in_shell(path);
         }
     }
 
     pub(super) fn confirm_conversion(&mut self) {
-        if self.page != 5 || self.pending_confirm.is_some() || self.conversion.files.is_empty() {
+        if self.page != 5 || self.pending_confirm.is_some() || self.conversion.files.is_empty()
+            || self.ui.global::<App>().get_convert_loading() {
             return;
         }
         let options = self.conversion_options();

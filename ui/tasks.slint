@@ -1,4 +1,4 @@
-import { ScrollView } from "std-widgets.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { App, TaskRow } from "state.slint";
 import { AppButton, Badge, EmptyHint, HProgress, IconButton } from "widgets.slint";
@@ -59,13 +59,21 @@ component TaskCard inherits Rectangle {
                 font-size: 11px;
                 vertical-alignment: center;
             }
-            if root.task.failed > 0: Text {
+            if root.task.failed > 0 && !root.task.has-errors: Text {
                 text: "\{root.task.failed} 项失败";
                 color: Theme.danger;
                 font-size: 11px;
                 vertical-alignment: center;
             }
             Rectangle { horizontal-stretch: 1; }
+            if root.task.has-errors: AppButton {
+                text: App.error-task == root.task.id ? "收起明细" : "查看 \{root.task.failed} 项失败";
+                clicked => { App.task-show-errors(root.task.id); }
+            }
+            if root.task.can-open: AppButton {
+                text: "打开输出目录"; icon: "folder"; ghost: true;
+                clicked => { App.task-open-directory(root.task.id); }
+            }
             if root.task.cancelable: AppButton {
                 text: "取消";
                 icon: "close";
@@ -73,9 +81,24 @@ component TaskCard inherits Rectangle {
                 clicked => { App.task-cancel(root.task.id); }
             }
             if root.task.retryable: AppButton {
-                text: "重试失败项";
+                text: root.task.state == 5 ? "继续未完成项" : root.task.failed == 0 ? "重新启动" : "重试失败项";
                 icon: "refresh";
                 clicked => { App.task-retry(root.task.id); }
+            }
+        }
+        if root.task.has-errors && App.error-task == root.task.id: ListView {
+            height: min(160px, App.task-errors.length * 34px);
+            horizontal-scrollbar-policy: always-off;
+            for line in App.task-errors: Rectangle {
+                height: 34px;
+                Text {
+                    text: line;
+                    color: Theme.danger;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Tooltip { text: @markdown("\{line}"); }
             }
         }
     }

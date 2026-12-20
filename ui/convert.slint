@@ -67,13 +67,35 @@ export component ConvertPage inherits Rectangle {
                 vertical-alignment: center;
             }
             Text {
-                text: App.convert-loading ? "正在读取"
-                    : "\{App.convert-files.length} 张 · " + (App.convert-selected-only ? "浏览页所选" : "当前目录");
+                text: App.convert-loading ? "正在读取…" : "\{App.convert-files.length} 张";
                 color: Theme.text-muted;
                 font-size: 13px;
                 vertical-alignment: center;
             }
+            if App.marked-count > 0: AppButton {
+                text: "已选图片"; compact: true;
+                active: App.convert-scope == 0;
+                enabled: !App.convert-loading;
+                clicked => { App.convert-scope-changed(0); }
+            }
+            if App.folder-path != "": AppButton {
+                text: "当前筛选"; compact: true;
+                active: App.convert-scope == 1;
+                enabled: !App.convert-loading;
+                clicked => { App.convert-scope-changed(1); }
+            }
+            if App.folder-path != "": AppButton {
+                text: "整个目录"; compact: true;
+                active: App.convert-scope == 2;
+                enabled: !App.convert-loading;
+                clicked => { App.convert-scope-changed(2); }
+            }
             Rectangle { horizontal-stretch: 1; }
+            AppButton {
+                icon: "plus"; text: "添加文件"; compact: true;
+                enabled: !App.convert-loading;
+                clicked => { App.convert-add-files(); }
+            }
             if App.active-tasks > 0: AppButton {
                 icon: "tasks";
                 text: "查看任务";
@@ -92,10 +114,27 @@ export component ConvertPage inherits Rectangle {
                 VerticalLayout {
                     padding: 10px;
                     spacing: 6px;
-                    FieldLabel { text: "文件"; height: 24px; }
+                    HorizontalLayout {
+                        FieldLabel { text: App.convert-scope == 3 ? "自定义列表" : "文件"; }
+                        Rectangle { horizontal-stretch: 1; }
+                        AppButton {
+                            text: "清空"; compact: true; ghost: true;
+                            enabled: !App.convert-loading && App.convert-files.length > 0;
+                            clicked => { App.convert-scope-changed(3); }
+                        }
+                    }
                     Divider {}
                     Rectangle {
                         vertical-stretch: 1;
+                        file-keys := FocusScope {
+                            key-pressed(event) => {
+                                if (event.text == Key.Delete && !App.convert-loading && !App.confirm-open && App.convert-index >= 0) {
+                                    App.convert-remove(App.convert-index);
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                        }
                         file-list := ListView {
                             width: parent.width - 8px;
                             height: parent.height;
@@ -108,7 +147,7 @@ export component ConvertPage inherits Rectangle {
                                     : file-touch.has-hover ? Theme.hover : transparent;
                                 HorizontalLayout {
                                     padding-left: 7px;
-                                    padding-right: 5px;
+                                    padding-right: 30px;
                                     spacing: 7px;
                                     Icon { name: "image"; size: 15px; }
                                     Text {
@@ -121,9 +160,16 @@ export component ConvertPage inherits Rectangle {
                                 }
                                 file-touch := TouchArea {
                                     mouse-cursor: pointer;
-                                    clicked => { App.convert-select(index); }
+                                    clicked => { file-keys.focus(); App.convert-select(index); }
                                 }
                                 Tooltip { text: @markdown("\{file.path}"); }
+                                IconButton {
+                                    x: parent.width - self.width - 3px; y: 4px;
+                                    side: 24px; icon: "close"; tip: "从列表移除";
+                                    enabled: !App.convert-loading;
+                                    opacity: file-touch.has-hover || self.hovered || index == App.convert-index ? 1 : 0;
+                                    clicked => { App.convert-remove(index); }
+                                }
                             }
                         }
                         SlimScrollbar {
@@ -176,7 +222,7 @@ export component ConvertPage inherits Rectangle {
                         alignment: center;
                         EmptyHint {
                             title: App.convert-error != "" ? "无法加载文件"
-                                : App.convert-loading ? "正在读取文件…" : "此目录没有可转换的图片";
+                                : App.convert-loading ? "正在读取文件…" : "添加或拖入图片";
                             body: App.convert-error;
                         }
                     }
@@ -205,7 +251,7 @@ export component ConvertPage inherits Rectangle {
                         Segmented {
                             options: App.export-formats;
                             current: App.export-format-index;
-                            changed(index) => { App.export-format-index = index; App.export-format-changed(index); }
+                            changed(index) => { App.export-format-index = index; }
                         }
                         if App.export-formats[App.export-format-index] == "JPEG": VerticalLayout {
                             spacing: 4px;
@@ -219,9 +265,9 @@ export component ConvertPage inherits Rectangle {
                             current: App.convert-rotation;
                             changed(index) => { App.convert-rotation = index; }
                         }
-                        FieldLabel { text: "裁切方式"; }
+                        FieldLabel { text: "尺寸调整"; }
                         ComboBox {
-                            model: ["不裁切", "保持原比例", "适合宽度", "添加填充", "裁剪", "拉伸"];
+                            model: ["原尺寸", "等比缩放", "按宽度", "填充", "裁剪", "拉伸"];
                             current-index <=> App.convert-resize-mode;
                         }
                         ComboBox {
@@ -271,8 +317,8 @@ export component ConvertPage inherits Rectangle {
             spacing: 8px;
             AppButton {
                 icon: "folder";
-                text: "打开输出目录";
-                enabled: App.folder-path != "";
+                text: App.convert-directory == "" ? "打开所在目录" : "打开输出目录";
+                enabled: App.convert-directory != "" || App.convert-index >= 0;
                 ghost: true;
                 clicked => { App.convert-open-folder(); }
             }

@@ -370,8 +370,12 @@ impl ThumbnailCache {
         self.mem.lock().unwrap().clear();
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
-            if entry.metadata()?.is_file() {
-                let _ = fs::remove_file(entry.path());
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == CACHE_EXT) && entry.file_type()?.is_file() {
+                match fs::remove_file(path) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                    _ => {}
+                }
             }
         }
         disk.bytes = disk_usage(&self.root)?.0;
@@ -483,6 +487,20 @@ mod tests {
             max_edge: px,
             version: CACHE_VERSION,
         }
+    }
+
+    #[test]
+    fn clear_only_removes_thumbnail_files() {
+        let dir = temp_dir("clear-owned");
+        let cache = ThumbnailCache::new(dir.clone(), 1024 * 1024).unwrap();
+        let unrelated = dir.join("notes.txt");
+        fs::write(&unrelated, b"keep").unwrap();
+        let thumbnail = dir.join(format!("sample.{CACHE_EXT}"));
+        fs::write(&thumbnail, b"cached").unwrap();
+        cache.clear().unwrap();
+        assert!(unrelated.exists());
+        assert!(!thumbnail.exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

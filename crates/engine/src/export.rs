@@ -36,6 +36,15 @@ pub fn export_image(
     engine: &dyn ImageEngine,
     request: &ExportRequest,
 ) -> Result<ExportStatus, EngineError> {
+    export_image_checked(engine, request, |_| Ok(()))
+}
+
+/// Revalidate the caller's output plan after encoding, just before publication.
+pub fn export_image_checked(
+    engine: &dyn ImageEngine,
+    request: &ExportRequest,
+    check: impl FnOnce(&Path) -> Result<(), EngineError>,
+) -> Result<ExportStatus, EngineError> {
     let options = request.options.normalized();
 
     // Resolve first so `SkipExisting` can skip without decoding anything.
@@ -49,6 +58,7 @@ pub fn export_image(
         .map_err(|message| EngineError::encode(&destination, message))?;
 
     let (temp, bytes) = stage_export(engine, &image, options.format, options.quality, &destination)?;
+    check(&destination)?;
     commit_export(temp, bytes, request, destination, options.output)
 }
 

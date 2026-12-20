@@ -100,7 +100,7 @@ fn entry_allowed(entry: &DirEntry, options: &ScanOptions) -> bool {
 
 /// `SystemTime` -> nanoseconds since the UNIX epoch, saturating instead of
 /// panicking/overflowing for dates before 1970 or beyond 2922.
-fn system_time_ns(time: Option<std::time::SystemTime>) -> i64 {
+pub fn system_time_ns(time: Option<std::time::SystemTime>) -> i64 {
     let Some(time) = time else {
         return 0;
     };

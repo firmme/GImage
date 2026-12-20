@@ -108,7 +108,7 @@ impl Change {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FileIdentity {
+pub(crate) enum FileIdentity {
     #[cfg(windows)]
     Windows {
         volume: u32,
@@ -117,7 +117,7 @@ enum FileIdentity {
     Created(SystemTime),
 }
 
-fn file_identity(path: &Path) -> Option<FileIdentity> {
+pub(crate) fn file_identity(path: &Path) -> Option<FileIdentity> {
     #[cfg(windows)]
     {
         use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};

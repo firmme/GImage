@@ -452,7 +452,8 @@ component SettingsPage inherits Rectangle {
                                     alignment: start;
                                     spacing: 8px;
                                     AppButton {
-                                        text: "清理缩略图缓存";
+                                        text: App.cache-busy ? "正在整理缓存…" : "清理缩略图缓存";
+                                        enabled: !App.cache-busy;
                                         icon: "trash";
                                         ghost: true;
                                         clicked => { App.cache-clear(); }
@@ -506,7 +507,7 @@ component SettingsPage inherits Rectangle {
                             sec-data := SettingsSection {
                                 title: "数据";
                                 Text {
-                                    text: App.db_stats;
+                                    text: App.db-stats;
                                     color: Theme.text-dim;
                                     font-size: 11px;
                                     wrap: word-wrap;

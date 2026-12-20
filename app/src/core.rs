@@ -9,7 +9,7 @@ use gimage_cache::ThumbnailCache;
 use gimage_catalog::Catalog;
 use gimage_core::{
     CancellationToken, CodecCapabilities, EditParams, ExportOptions, ImageEngine, ImageFilter,
-    RenameOptions, Settings, SortSpec,
+    Settings, SortSpec,
 };
 use parking_lot::{Mutex, RwLock};
 
@@ -37,7 +37,7 @@ pub struct TaskItem {
     pub id: i64,
     pub path: PathBuf,
     pub edits: Option<ExportEdits>,
-    pub rename_target: Option<String>,
+    pub rename_target: Option<RenameTarget>,
 }
 
 #[derive(Clone, Debug)]
@@ -47,24 +47,19 @@ pub struct ExportEdits {
 }
 
 #[derive(Clone, Debug)]
-pub enum BatchOperation {
-    Export(ExportOptions),
-    Rename(RenameOptions),
+pub struct RenameTarget {
+    pub name: String,
+    pub version: Option<crate::util::FileVersion>,
+    pub identity: Option<crate::file_history::FileIdentity>,
 }
 
-pub struct TaskRuntime {
-    pub cancel: CancellationToken,
-    pub operation: BatchOperation,
-    pub items: Vec<TaskItem>,
-    pub title: String,
-    pub failed: Mutex<Vec<TaskItem>>,
-}
-
-#[derive(Clone, Debug)]
-pub enum ThumbTarget {
-    Asset { id: i64, index: usize },
-    Preview(i64),
-    Folder { path: String, slot: usize },
+pub enum TaskRuntime {
+    Running(CancellationToken),
+    Finished {
+        retry: Option<Box<crate::batch::Batch>>,
+        failures: Vec<String>,
+        directory: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -127,6 +122,7 @@ pub struct AppCore {
     /// Latest requested render sequence; workers drop stale jobs.
     pub render_seq: Arc<AtomicU64>,
     pub tasks: Mutex<HashMap<u64, TaskRuntime>>,
+    pub batch_queue: Mutex<Option<std::collections::VecDeque<crate::batch::Job>>>,
     journal: std::io::Result<TaskJournal>,
     interrupted_tasks: Mutex<HashMap<u64, PathBuf>>,
     next_task_id: AtomicU64,
@@ -173,6 +169,7 @@ impl AppCore {
             folder_watch: Mutex::new(None),
             render_seq: Arc::new(AtomicU64::new(0)),
             tasks: Mutex::new(HashMap::new()),
+            batch_queue: Mutex::new(None),
             journal,
             interrupted_tasks: Mutex::new(HashMap::new()),
             next_task_id: AtomicU64::new(1),
@@ -315,25 +312,20 @@ impl AppCore {
     }
 
     /// Register a batch task, returning its id and cancellation token.
-    pub fn register_task(&self, title: String, operation: BatchOperation, items: Vec<TaskItem>) -> (u64, CancellationToken) {
+    pub fn register_task(&self) -> (u64, CancellationToken) {
         let id = self.next_task_id.fetch_add(1, Ordering::SeqCst);
         let cancel = CancellationToken::new();
-        self.tasks.lock().insert(
-            id,
-            TaskRuntime {
-                cancel: cancel.clone(),
-                operation,
-                items,
-                title,
-                failed: Mutex::new(Vec::new()),
-            },
-        );
+        self.tasks.lock().insert(id, TaskRuntime::Running(cancel.clone()));
         (id, cancel)
     }
 
-    pub fn set_task_failed(&self, id: u64, items: Vec<TaskItem>) {
-        if let Some(task) = self.tasks.lock().get_mut(&id) {
-            *task.failed.lock() = items;
+    pub fn batches_running(&self) -> bool {
+        self.tasks.lock().values().any(|task| matches!(task, TaskRuntime::Running(_)))
+    }
+
+    pub fn cancel_batches(&self) {
+        for task in self.tasks.lock().values() {
+            if let TaskRuntime::Running(cancel) = task { cancel.cancel(); }
         }
     }
 
@@ -389,29 +381,13 @@ impl AppCore {
         true
     }
 
-    pub fn task_failed(&self, id: u64) -> Vec<TaskItem> {
-        self.tasks
-            .lock()
-            .get(&id)
-            .map(|task| task.failed.lock().clone())
-            .unwrap_or_default()
-    }
-
     pub fn task_cancel(&self, id: u64) -> bool {
-        match self.tasks.lock().get(&id) {
-            Some(task) => {
-                task.cancel.cancel();
-                true
-            }
-            None => false,
+        if let Some(TaskRuntime::Running(cancel)) = self.tasks.lock().get(&id) {
+            cancel.cancel();
+            true
+        } else {
+            false
         }
-    }
-
-    pub fn task_items(&self, id: u64) -> Option<(Vec<TaskItem>, BatchOperation, String)> {
-        self.tasks
-            .lock()
-            .get(&id)
-            .map(|t| (t.items.clone(), t.operation.clone(), t.title.clone()))
     }
 
     pub fn set_ui_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
@@ -458,33 +434,4 @@ impl AppCore {
         &self.data_dir
     }
 
-}
-
-/// Collect every image matching the session filter (paged, so a 100k-image
-/// folder never allocates one giant query). Runs on a background thread.
-pub fn collect_filtered_images(
-    core: &AppCore,
-    session: &FolderSession,
-    limit_pages: u32,
-) -> Result<Vec<gimage_core::ImageMeta>, String> {
-    let catalog = core.catalog_for(session);
-    let mut all = Vec::new();
-    let mut offset = 0u32;
-    let page_size = 500;
-    loop {
-        let page = catalog
-            .images_page(session.id, &session.sort, &session.filter, offset, page_size)
-            .map_err(|e| e.to_string())?;
-        let total = page.total;
-        let count = page.items.len();
-        all.extend(page.items);
-        offset += count as u32;
-        if count == 0 || offset as u64 >= total || all.len() >= 200_000 {
-            break;
-        }
-        if limit_pages > 0 && offset >= limit_pages * page_size {
-            break;
-        }
-    }
-    Ok(all)
 }

@@ -34,7 +34,7 @@ impl ExportFormat {
     }
 
     pub fn supports_quality(self) -> bool {
-        matches!(self, Self::Jpeg | Self::WebP)
+        matches!(self, Self::Jpeg)
     }
 
     pub fn supports_alpha(self) -> bool {
@@ -81,7 +81,7 @@ impl OutputPolicy {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExportOptions {
     pub format: ExportFormat,
-    /// 1..=100, used by JPEG/WebP.
+    /// 1..=100, used by JPEG.
     pub quality: u8,
     pub resize: Option<ResizeSpec>,
     #[serde(default)]

@@ -9,6 +9,7 @@ pub(crate) struct RenameEntry {
     size: u64,
     created: Option<SystemTime>,
     modified: Option<SystemTime>,
+    identity: Option<crate::file_history::FileIdentity>,
 }
 
 #[derive(Default)]
@@ -129,6 +130,7 @@ impl UiState {
                                 size: metadata.len(),
                                 created: metadata.created().ok(),
                                 modified: metadata.modified().ok(),
+                                identity: crate::file_history::file_identity(&resolved),
                                 item: TaskItem {
                                     id,
                                     path: resolved,
@@ -373,8 +375,13 @@ impl UiState {
             .preview
             .iter()
             .map(|(index, name)| {
-                let mut item = self.rename.entries[*index].item.clone();
-                item.rename_target = Some(name.clone());
+                let entry = &self.rename.entries[*index];
+                let mut item = entry.item.clone();
+                item.rename_target = Some(crate::core::RenameTarget {
+                    name: name.clone(),
+                    identity: entry.identity,
+                    version: entry.modified.map(|time| (entry.size, time)),
+                });
                 item
             })
             .collect();

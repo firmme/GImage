@@ -77,9 +77,9 @@ pub fn run_batch<T, W, E>(
     emit: E,
 ) -> BatchOutcome
 where
-    T: Send + Sync + 'static,
-    W: Fn(&T, &CancellationToken) -> Result<(), String> + Send + Sync + 'static,
-    E: Fn(BatchEvent) + Send + Sync + 'static,
+    T: Send + Sync,
+    W: Fn(&T, &CancellationToken) -> Result<(), String> + Send + Sync,
+    E: Fn(BatchEvent) + Send + Sync,
 {
     let total = items.len();
     let started = Instant::now();
@@ -161,7 +161,8 @@ where
         total,
         succeeded,
         failed,
-        canceled: canceled.load(Ordering::SeqCst) || cancel.is_cancelled(),
+        canceled: done.load(Ordering::SeqCst) < total
+            && (canceled.load(Ordering::SeqCst) || cancel.is_cancelled()),
         elapsed: started.elapsed(),
     };
     emit(BatchEvent::Finished);

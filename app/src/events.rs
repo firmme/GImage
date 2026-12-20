@@ -132,7 +132,9 @@ pub enum AppEvent {
     },
     ProbeReady {
         id: i64,
-        info: Result<ImageInfo, String>,
+        path: PathBuf,
+        version: crate::util::FileVersion,
+        info: ImageInfo,
     },
     RenderReady {
         seq: u64,
@@ -156,8 +158,9 @@ pub enum AppEvent {
         folders: Vec<FolderSummary>,
         stats: String,
     },
-    CacheStats(String),
-    /// The catalog is stale (e.g. files were renamed) and the current folder
-    /// should be rescanned.
-    RefreshRequested,
+    CacheMaintained { cleared: bool, budget: u64, result: Result<String, String> },
+    BatchRenamed {
+        moves: Vec<(PathBuf, PathBuf)>,
+        history: crate::file_history::Entry,
+    },
 }

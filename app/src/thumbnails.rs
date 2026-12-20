@@ -305,19 +305,15 @@ pub fn spawn_probe_worker(
         .name("gimage-probe".into())
         .spawn(move || {
             while let Ok((id, path)) = rx.recv() {
-                let result = core.engine.probe(&path);
-                match result {
-                    Ok(info) => {
-                        {
-                            let _ = core.with_image_catalog(id, |catalog| catalog.update_probe(id, &info));
-                        }
-                        core.emit(AppEvent::ProbeReady { id, info: Ok(info) });
-                    }
-                    Err(error) => core.emit(AppEvent::ProbeReady {
-                        id,
-                        info: Err(error.user_message()),
-                    }),
+                let Ok(version) = file_version(&path) else { continue };
+                let Ok(info) = core.engine.probe(&path) else { continue };
+                if file_version(&path).ok() != Some(version) { continue; }
+                if let Some(Err(error)) = core.with_image_catalog(id, |catalog| {
+                    catalog.update_probe(id, &path, version, &info)
+                }) {
+                    tracing::warn!(%error, id, "failed to update image dimensions");
                 }
+                core.emit(AppEvent::ProbeReady { id, path, version, info });
             }
         });
 }

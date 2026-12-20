@@ -47,7 +47,7 @@ use gimage_core::{
     ImageEngine, ImageInfo, RgbaImage,
 };
 
-pub use export::{export_image, resolve_destination, transform_export, unique_destination, write_atomic, write_atomic_checked};
+pub use export::{export_image, export_image_checked, resolve_destination, transform_export, unique_destination, write_atomic, write_atomic_checked};
 pub use pipeline::{apply_orientation, rotate_image};
 pub use annotations::text_available as annotation_text_available;
 pub use annotations::draw_from as draw_annotations_from;

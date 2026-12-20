@@ -43,14 +43,6 @@ impl RenameOptions {
         out.start_index = out.start_index.max(1);
         out
     }
-
-    pub fn is_noop(&self) -> bool {
-        self.prefix.is_empty()
-            && self.suffix.is_empty()
-            && self.extension.trim().is_empty()
-            && self.find.is_empty()
-            && self.start_index == 1
-    }
 }
 
 /// Invalid Windows file-name characters are replaced with `_`.
