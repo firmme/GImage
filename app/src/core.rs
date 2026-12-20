@@ -62,6 +62,13 @@ pub enum TaskRuntime {
     },
 }
 
+#[derive(Clone, Debug)]
+pub enum ThumbTarget {
+    Asset { id: i64, index: usize },
+    Preview(i64),
+    Folder { path: String, slot: usize },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ThumbRequest {
     pub generation: u64,
