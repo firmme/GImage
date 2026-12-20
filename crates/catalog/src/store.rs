@@ -1520,10 +1520,10 @@ mod tests {
             .indexed_folder_files(folder_id)
             .unwrap()
             .into_iter()
-            .map(|file| file.path.strip_prefix(&root).unwrap().to_string_lossy().into_owned())
+            .map(|file| file.path.strip_prefix(&root).unwrap().to_path_buf())
             .collect();
         paths.sort();
-        assert_eq!(paths, ["a/b/deep.png", "a/mid.png", "top.png"]);
+        assert_eq!(paths, [PathBuf::from("a/b/deep.png"), PathBuf::from("a/mid.png"), PathBuf::from("top.png")]);
     }
 
     #[test]
