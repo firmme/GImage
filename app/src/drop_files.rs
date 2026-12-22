@@ -100,11 +100,13 @@ impl GridGeometry {
 
     fn intersecting(&self, [left, top, right, bottom]: [f32; 4]) -> Vec<usize> {
         if let Some(tiles) = &self.placements {
-            return tiles.iter().filter(|p| {
+            let mut slots: Vec<_> = tiles.iter().filter(|p| {
                 let x = self.x + p.x;
                 let y = self.y + self.scroll + p.y;
                 x < right && x + p.w > left && y < bottom && y + p.h > top
             }).map(|p| p.slot as usize).collect();
+            slots.sort_unstable();
+            return slots;
         }
         let first_row = ((top - self.y - self.scroll) / self.row).floor().max(0.0) as usize;
         let end_row = ((bottom - self.y - self.scroll) / self.row).ceil().max(0.0) as usize;
@@ -352,6 +354,8 @@ pub(crate) fn navigation_ready(window: &MainWindow) -> bool {
 #[derive(Default)]
 pub(crate) struct NavigationInput {
     cursor: Option<(f32, f32)>,
+    #[cfg(target_os = "macos")]
+    wheel_gesture: bool,
 }
 
 impl NavigationInput {
@@ -363,34 +367,82 @@ impl NavigationInput {
                 let point = position.to_logical::<f32>(scale);
                 self.cursor = Some((point.x, point.y));
             }
-            WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false) => self.cursor = None,
+            WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false) => {
+                self.cursor = None;
+                #[cfg(target_os = "macos")]
+                {
+                    self.wheel_gesture = false;
+                }
+            }
             WindowEvent::MouseInput { state: ElementState::Pressed,
                 button: button @ (MouseButton::Back | MouseButton::Forward), .. }
                 if navigation_ready(window) => {
                 app.invoke_folder_navigation(if *button == MouseButton::Back { "back" } else { "forward" }.into());
                 return true;
             }
-            #[cfg(windows)]
-            WindowEvent::MouseWheel {
-                delta: slint::winit_030::winit::event::MouseScrollDelta::LineDelta(0., y),
-                ..
-            } if y.is_finite() && *y != 0. && app.get_page() == 0
-                && app.get_browser_layout() != 0 && navigation_ready(window) => {
+            #[cfg(any(windows, target_os = "macos"))]
+            WindowEvent::MouseWheel { delta, phase, .. } => {
+                use slint::winit_030::winit::event::{MouseScrollDelta, TouchPhase};
+                #[cfg(target_os = "macos")]
+                match phase {
+                    TouchPhase::Started => {
+                        self.wheel_gesture = true;
+                        return false;
+                    }
+                    TouchPhase::Ended | TouchPhase::Cancelled => {
+                        self.wheel_gesture = false;
+                        return false;
+                    }
+                    TouchPhase::Moved => {
+                        if matches!(delta, MouseScrollDelta::LineDelta(..)) {
+                            self.wheel_gesture = false;
+                        } else if self.wheel_gesture {
+                            return false;
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = phase;
+                let delta_y = match delta {
+                    MouseScrollDelta::LineDelta(x, y)
+                        if x.is_finite() && y.is_finite() && *y != 0. && x.abs() <= y.abs() =>
+                    {
+                        *y * 60.
+                    }
+                    #[cfg(target_os = "macos")]
+                    MouseScrollDelta::PixelDelta(d) => {
+                        let logical = d.to_logical::<f32>(scale);
+                        if logical.x.is_finite()
+                            && logical.y.is_finite()
+                            && logical.y != 0.
+                            && logical.x.abs() <= logical.y.abs()
+                        {
+                            logical.y
+                        } else {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                };
+                if app.get_page() != 0 || app.get_browser_layout() == 0 || !navigation_ready(window) {
+                    return false;
+                }
                 let Some((x, cursor_y)) = self.cursor else { return false };
                 let left = app.get_file_grid_x();
                 let top = app.get_file_grid_y();
                 if !(left..left + app.get_file_grid_width()).contains(&x)
-                    || !(top..top + app.get_file_grid_height()).contains(&cursor_y) {
+                    || !(top..top + app.get_file_grid_height()).contains(&cursor_y)
+                {
                     return false;
                 }
-                // Winit's line wheel is animated by Slint for 180 ms per tick.
-                // Use the instant event route for these heavier layouts, retaining
-                // Slint's own hit testing, modifiers and bounds. Pixel gestures
-                // retain the backend's native scrolling.
+                // Winit wheel ticks without a Started phase are animated by Slint
+                // for 180 ms per event. Use the instant PointerScrolled route for
+                // flow layouts, while phased trackpad/touchpad gestures retain
+                // native scrolling and momentum.
                 window.window().dispatch_event(slint::platform::WindowEvent::PointerScrolled {
                     position: slint::LogicalPosition::new(x, cursor_y),
                     delta_x: 0.,
-                    delta_y: *y * 60.,
+                    delta_y,
                 });
                 return true;
             }

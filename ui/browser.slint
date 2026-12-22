@@ -26,6 +26,7 @@ component CardView inherits Rectangle {
     callback clicked(int);
     callback double-clicked();
     callback star-clicked();
+    callback context-requested(length, length);
 
     property <int> click-mode: 0;
     property <length> press-x: 0px;
@@ -35,7 +36,7 @@ component CardView inherits Rectangle {
     function open-file-menu(x: length, y: length) {
         App.focus-grid += 1;
         root.clicked(4);
-        file-menu.show-at-pointer(x, y);
+        root.context-requested(x, y);
     }
 
     VerticalLayout {
@@ -101,57 +102,52 @@ component CardView inherits Rectangle {
         Rectangle { height: App.label-height; }
     }
 
-    file-menu := FileMenu {
-        file-id: root.cell.id;
-        video: root.cell.video;
-        hidden: root.cell.hidden;
-        file-keys := FocusScope {
+    file-keys := FocusScope {
+        width: parent.width;
+        height: parent.height;
+        accessible-role: button;
+        accessible-label: root.cell.name;
+        accessible-action-default => { root.double-clicked(); }
+        card-ta := TouchArea {
             width: parent.width;
             height: parent.height;
-            accessible-role: button;
-            accessible-label: root.cell.name;
-            accessible-action-default => { root.double-clicked(); }
-            card-ta := TouchArea {
-                width: parent.width;
-                height: parent.height;
-                mouse-cursor: App.drop-active ? (App.drop-valid ? MouseCursor.move : MouseCursor.not-allowed) : MouseCursor.pointer;
-                clicked => { App.focus-grid += 1; }
-                changed has-hover => {
-                    if (self.has-hover && App.search-active && !App.search-loading) {
-                        App.search-hit-text = "";
-                        App.search-hit-id = root.cell.id;
-                        App.search-hover(root.cell.id);
-                    } else if (App.search-hit-id == root.cell.id) {
-                        App.search-hit-id = -1;
-                    }
+            mouse-cursor: App.drop-active ? (App.drop-valid ? MouseCursor.move : MouseCursor.not-allowed) : MouseCursor.pointer;
+            clicked => { App.focus-grid += 1; }
+            changed has-hover => {
+                if (self.has-hover && App.search-active && !App.search-loading) {
+                    App.search-hit-text = "";
+                    App.search-hit-id = root.cell.id;
+                    App.search-hover(root.cell.id);
+                } else if (App.search-hit-id == root.cell.id) {
+                    App.search-hit-id = -1;
                 }
-                double-clicked => { if (root.click-mode == 0 && !root.drag-started) { root.double-clicked(); } }
-                moved => {
-                    if (self.pressed && root.click-mode == 0 && !root.drag-started &&
-                        (abs(self.mouse-x - root.press-x) > 6px || abs(self.mouse-y - root.press-y) > 6px)) {
-                        root.drag-started = true;
-                        App.drag-files(root.cell.id);
-                    }
+            }
+            double-clicked => { if (root.click-mode == 0 && !root.drag-started) { root.double-clicked(); } }
+            moved => {
+                if (self.pressed && root.click-mode == 0 && !root.drag-started &&
+                    (abs(self.mouse-x - root.press-x) > 6px || abs(self.mouse-y - root.press-y) > 6px)) {
+                    root.drag-started = true;
+                    App.drag-files(root.cell.id);
                 }
-                if App.hide-filenames || (App.search-active && !App.search-loading): Tooltip {
-                    text: @markdown("\{(App.hide-filenames ? root.cell.name + "\n" : "") + (App.search-active && App.search-hit-id == root.cell.id ? App.search-hit-text : "")}");
-                }
-                pointer-event(event) => {
-                    if (event.kind == PointerEventKind.down) {
-                        if (event.button == PointerEventButton.right) {
-                            root.open-file-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
-                        } else if (event.button == PointerEventButton.left) {
-                            root.click-mode = event.modifiers.shift ? 2 : event.modifiers.control ? 1 : 0;
-                            root.press-x = self.mouse-x;
-                            root.press-y = self.mouse-y;
-                            root.drag-started = false;
-                        }
-                    } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left
-                        && self.mouse-x >= 0px && self.mouse-x < self.width
-                        && self.mouse-y >= 0px && self.mouse-y < self.height && !root.drag-started)
-                    {
-                        root.clicked(event.modifiers.shift ? 2 : event.modifiers.control ? 1 : root.click-mode);
+            }
+            if App.hide-filenames || (App.search-active && !App.search-loading): Tooltip {
+                text: @markdown("\{(App.hide-filenames ? root.cell.name + "\n" : "") + (App.search-active && App.search-hit-id == root.cell.id ? App.search-hit-text : "")}");
+            }
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down) {
+                    if (event.button == PointerEventButton.right) {
+                        root.open-file-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                    } else if (event.button == PointerEventButton.left) {
+                        root.click-mode = event.modifiers.shift ? 2 : event.modifiers.control ? 1 : 0;
+                        root.press-x = self.mouse-x;
+                        root.press-y = self.mouse-y;
+                        root.drag-started = false;
                     }
+                } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left
+                    && self.mouse-x >= 0px && self.mouse-x < self.width
+                    && self.mouse-y >= 0px && self.mouse-y < self.height && !root.drag-started)
+                {
+                    root.clicked(event.modifiers.shift ? 2 : event.modifiers.control ? 1 : root.click-mode);
                 }
             }
         }
@@ -515,6 +511,7 @@ component Inspector inherits Rectangle {
 
 component FolderCard inherits Rectangle {
     in property <ChildFolder> folder;
+    callback context-requested(length, length);
     property <bool> drop-targeted: App.drop-highlight == root.folder.path && App.drop-tree-index < 0;
     property <bool> has-cover: (root.folder.covers.length > 0 && root.folder.covers[0].width > 0)
         || (root.folder.covers.length > 1 && root.folder.covers[1].width > 0)
@@ -586,17 +583,12 @@ component FolderCard inherits Rectangle {
             }
         }
     }
-    folder-menu := DirectoryMenu {
-        directory: root.folder.path;
-        pinned: root.folder.pinned;
-        color-index: root.folder.color-index;
-    }
     keys := FocusScope {
         open := FolderDragArea {
             directory: root.folder.path;
             inbox: App.inbox-path != "";
             browser-card: true;
-            context-requested(x, y) => { App.focus-grid += 1; App.folder-card-clicked(root.folder.path, 4); App.refresh-clipboard(); folder-menu.show-at-pointer(x, y); }
+            context-requested(x, y) => { App.focus-grid += 1; App.folder-card-clicked(root.folder.path, 4); App.refresh-clipboard(); root.context-requested(x, y); }
             clicked => { if (!self.drag-started) { App.focus-grid += 1; App.folder-card-clicked(root.folder.path, self.click-mode); } }
             double-clicked => { if (!self.drag-started && self.click-mode == 0) { App.open-folder-path(root.folder.path); } }
         }
@@ -632,6 +624,8 @@ component GridRowView inherits Rectangle {
     in property <GridRow> row-data;
     in property <length> cell-width;
     in property <int> row-index;
+    callback file-context-requested(ImageCell, length, length);
+    callback folder-context-requested(ChildFolder, length, length);
     property <int> first-column-index: root.row-index * App.columns;
     property <int> folder-count: clamp(App.file-grid-prefix - root.first-column-index, 0, App.columns);
     height: self.cell-width * 0.74 + 1px + App.label-height + App.card-gap;
@@ -643,6 +637,7 @@ component GridRowView inherits Rectangle {
             width: root.cell-width;
             height: parent.height - App.card-gap;
             folder: App.child-folders[root.first-column-index + column];
+            context-requested(x, y) => { root.folder-context-requested(self.folder, x, y); }
         }
         for cell in root.row-data.cells: CardView {
             width: root.cell-width;
@@ -651,11 +646,13 @@ component GridRowView inherits Rectangle {
             clicked(mode) => { App.cell-clicked(cell.id, mode); }
             double-clicked => { App.cell-double-clicked(cell.id); }
             star-clicked => { App.star-clicked(cell.id); }
+            context-requested(x, y) => { root.file-context-requested(cell, x, y); }
         }
     }
 }
 
 component FolderPane inherits Rectangle {
+    callback folder-context-requested(ChildFolder, length, length);
     property <int> columns: max(1, App.columns);
     property <length> card-width: max(1px, min(App.card-size, folders.visible-width));
     property <length> row-height: card-width * 0.74 + 28px + App.card-gap;
@@ -720,6 +717,7 @@ component FolderPane inherits Rectangle {
             width: root.card-width;
             height: root.row-height - App.card-gap;
             folder: folder;
+            context-requested(x, y) => { root.folder-context-requested(folder, x, y); }
         }
     }
     SlimScrollbar {
@@ -784,6 +782,24 @@ component SidebarWidthGrip inherits Rectangle {
 export component BrowserPage inherits Rectangle {
     background: Theme.bg;
     callback fullscreen-requested();
+    property <int> menu-file-id: -1;
+    property <bool> menu-file-video: false;
+    property <bool> menu-file-hidden: false;
+    property <string> menu-folder-path: "";
+    property <bool> menu-folder-pinned: false;
+    property <int> menu-folder-color: 0;
+    function show-file-menu(cell: ImageCell, x: length, y: length) {
+        root.menu-file-id = cell.id;
+        root.menu-file-video = cell.video;
+        root.menu-file-hidden = cell.hidden;
+        card-file-menu.show-at-pointer(x, y);
+    }
+    function show-folder-menu(folder: ChildFolder, x: length, y: length) {
+        root.menu-folder-path = folder.path;
+        root.menu-folder-pinned = folder.pinned;
+        root.menu-folder-color = folder.color-index;
+        card-folder-menu.show-at-pointer(x, y);
+    }
     property <length> left-minimum: 180px;
     property <length> right-minimum: 205px;
     property <length> sidebar-budget: root.width - 360px;
@@ -864,7 +880,9 @@ export component BrowserPage inherits Rectangle {
                     padding-right: App.grid-padding;
                     padding-top: min(12px, App.grid-padding);
 
-                    if !App.search-active && App.child-folders.length > 0 && App.file-grid-prefix == 0: FolderPane {}
+                    if !App.search-active && App.child-folders.length > 0 && App.file-grid-prefix == 0: FolderPane {
+                        folder-context-requested(folder, x, y) => { root.show-folder-menu(folder, x, y); }
+                    }
                     if !App.search-active && App.show-descendants && App.child-folders.length > 0: SectionResize {
                         label: "调整子文件夹区域高度";
                         content-height: App.child-height;
@@ -1006,12 +1024,14 @@ export component BrowserPage inherits Rectangle {
                             height: item.h;
                             if item.slot < App.file-grid-prefix: FolderCard {
                                 folder: App.child-folders[item.slot];
+                                context-requested(x, y) => { root.show-folder-menu(self.folder, x, y); }
                             }
                             if item.slot >= App.file-grid-prefix: CardView {
                                 cell: App.grid-rows[item.row].cells[item.col];
                                 clicked(mode) => { App.cell-clicked(self.cell.id, mode); }
                                 double-clicked => { App.cell-double-clicked(self.cell.id); }
                                 star-clicked => { App.star-clicked(self.cell.id); }
+                                context-requested(x, y) => { root.show-file-menu(self.cell, x, y); }
                             }
                         }
                       }
@@ -1092,6 +1112,8 @@ export component BrowserPage inherits Rectangle {
                             row-data: row;
                             cell-width: grid-area.card-width;
                             row-index: index;
+                            file-context-requested(cell, x, y) => { root.show-file-menu(cell, x, y); }
+                            folder-context-requested(folder, x, y) => { root.show-folder-menu(folder, x, y); }
                         }
                         changed content-y => {
                             self.report-box-grid();
@@ -1156,6 +1178,24 @@ export component BrowserPage inherits Rectangle {
             }
             if root.right-width > 0px: Inspector { width: root.right-width - 7px; }
         }
+    }
+    card-file-menu := FileMenu {
+        x: 0px;
+        y: 0px;
+        width: 0px;
+        height: 0px;
+        file-id: root.menu-file-id;
+        video: root.menu-file-video;
+        hidden: root.menu-file-hidden;
+    }
+    card-folder-menu := DirectoryMenu {
+        x: 0px;
+        y: 0px;
+        width: 0px;
+        height: 0px;
+        directory: root.menu-folder-path;
+        pinned: root.menu-folder-pinned;
+        color-index: root.menu-folder-color;
     }
 }
 

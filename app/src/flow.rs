@@ -35,41 +35,106 @@ impl Model for PlacementModel {
     fn model_tracker(&self) -> &dyn slint::ModelTracker { &self.notify }
 }
 
-fn update_placements(model: &PlacementModel, tiles: &[Placement]) {
-    let mut index = 0;
-    while let Some(tile) = tiles.get(index) {
-        let old = model.row_data(index);
-        match old {
-            Some(old) if old.slot < tile.slot => {
-                let count = {
-                    let mut rows = model.rows.borrow_mut();
-                    let count = rows[index..].partition_point(|p| p.slot < tile.slot);
-                    rows.drain(index..index + count);
-                    count
-                };
-                model.notify.row_removed(index, count);
-            }
-            Some(old) if old.slot == tile.slot => {
-                if &old != tile {
-                    model.rows.borrow_mut()[index] = tile.clone();
-                    model.notify.row_changed(index);
+fn update_placements(model: &PlacementModel, tiles: &[Placement], folders: usize) {
+    if tiles.is_empty() {
+        let len = {
+            let mut rows = model.rows.borrow_mut();
+            let len = rows.len();
+            rows.clear();
+            len
+        };
+        if len > 0 {
+            model.notify.row_removed(0, len);
+        }
+        return;
+    }
+    if model.row_count() == 0 {
+        model.rows.borrow_mut().extend_from_slice(tiles);
+        model.notify.row_added(0, tiles.len());
+        return;
+    }
+
+    // Recycle departing off-screen slots in place instead of removing from
+    // index 0: Slint's Repeater marks every shifted tail instance dirty on a
+    // front removal, and destroying/recreating items also forces AccessKit to
+    // rebuild the window tree.
+    let mut changed = Vec::new();
+    let mut append = Vec::new();
+    let mut tail_removed = 0;
+    let new_len;
+    let added_start;
+    {
+        let mut rows = model.rows.borrow_mut();
+        let mut placed = vec![false; tiles.len()];
+        let mut free_folders = Vec::new();
+        let mut free_assets = Vec::new();
+        for (row_idx, row) in rows.iter_mut().enumerate() {
+            if let Ok(tile_idx) = tiles.binary_search_by_key(&row.slot, |tile| tile.slot) {
+                placed[tile_idx] = true;
+                if *row != tiles[tile_idx] {
+                    *row = tiles[tile_idx].clone();
+                    changed.push(row_idx);
                 }
-                index += 1;
+            } else if (row.slot as usize) < folders {
+                free_folders.push(row_idx);
+            } else {
+                free_assets.push(row_idx);
             }
-            old => {
-                let count = old.map_or(tiles.len() - index, |old| {
-                    tiles[index..].partition_point(|p| p.slot < old.slot)
-                });
-                model.rows.borrow_mut().splice(index..index, tiles[index..index + count].iter().cloned());
-                model.notify.row_added(index, count);
-                index += count;
+        }
+        for (tile_idx, tile) in tiles.iter().enumerate() {
+            if placed[tile_idx] {
+                continue;
+            }
+            let is_folder = (tile.slot as usize) < folders;
+            let slot = if is_folder {
+                free_folders.pop().or_else(|| free_assets.pop())
+            } else {
+                free_assets.pop().or_else(|| free_folders.pop())
+            };
+            if let Some(row_idx) = slot {
+                rows[row_idx] = tile.clone();
+                changed.push(row_idx);
+            } else {
+                append.push(tile.clone());
+            }
+        }
+        added_start = rows.len();
+        if !append.is_empty() {
+            rows.extend(append.iter().cloned());
+            new_len = rows.len();
+        } else {
+            let mut unused = free_folders;
+            unused.extend(free_assets);
+            if unused.is_empty() {
+                new_len = rows.len();
+            } else {
+                unused.sort_unstable();
+                tail_removed = unused.len();
+                new_len = rows.len() - tail_removed;
+                let tail_start = unused.partition_point(|&idx| idx < new_len);
+                let tail_unused = &unused[tail_start..];
+                let mut dst = unused[..tail_start].iter().copied();
+                for src in new_len..rows.len() {
+                    if tail_unused.binary_search(&src).is_ok() {
+                        continue;
+                    }
+                    if let Some(target) = dst.next() {
+                        rows[target] = rows[src].clone();
+                        changed.push(target);
+                    }
+                }
+                rows.truncate(new_len);
+                changed.retain(|&idx| idx < new_len);
             }
         }
     }
-    let tail = model.row_count() - index;
-    if tail > 0 {
-        model.rows.borrow_mut().truncate(index);
-        model.notify.row_removed(index, tail);
+    for idx in changed {
+        model.notify.row_changed(idx);
+    }
+    if !append.is_empty() {
+        model.notify.row_added(added_start, append.len());
+    } else if tail_removed > 0 {
+        model.notify.row_removed(new_len, tail_removed);
     }
 }
 
@@ -412,7 +477,7 @@ impl UiState {
             let resident = tiles.iter()
                 .filter_map(|tile| (tile.slot as usize).checked_sub(folders))
                 .collect();
-            update_placements(&flow.placements, &tiles);
+            update_placements(&flow.placements, &tiles, folders);
             flow.mount_window = Some((low, high));
             std::mem::replace(&mut flow.resident, resident)
         } else {
@@ -477,11 +542,13 @@ mod tests {
                     let next: Vec<_> = tiles.iter().map(|p| p.slot).collect();
                     mutations += update_count(&previous_mount, &next);
                     previous_mount = next;
-                    update_placements(&flow.placements, &tiles);
+                    update_placements(&flow.placements, &tiles, 8);
                     flow.mount_window = Some((low, high));
                     updates += 1;
                 }
-                let mounted: Vec<_> = flow.placements.iter().map(|p| p.slot).collect();
+                let mut mounted: Vec<_> = flow.placements.iter().map(|p| p.slot).collect();
+                mounted.sort_unstable();
+                assert!(mounted.windows(2).all(|pair| pair[0] < pair[1]), "slots must stay unique");
                 assert!(flow.intersecting(top, bottom).all(|p| mounted.binary_search(&p.slot).is_ok()));
                 assert!(mounted.len() < 150, "must keep virtualization bounded");
             }
@@ -549,5 +616,52 @@ mod tests {
         assert_eq!(tiles[3].x, 0.);
         assert_eq!(tiles[3].w, 50.);
         assert_eq!(tiles[3].h, 100. + 27.);
+    }
+
+    #[test]
+    fn placement_recycling_keeps_surviving_indices_and_avoids_front_removals() {
+        let tile = |slot: i32| Placement {
+            slot,
+            row: slot,
+            col: 0,
+            x: 0.,
+            y: slot as f32 * 100.,
+            w: 100.,
+            h: 90.,
+        };
+        let model = PlacementModel::default();
+        let initial: Vec<_> = (0..10).map(tile).collect();
+        update_placements(&model, &initial, 2);
+        assert_eq!(model.iter().map(|p| p.slot).collect::<Vec<_>>(), (0..10).collect::<Vec<_>>());
+
+        // Scroll forward with the same count: surviving slots 4..10 stay at
+        // indices 4..10, while entering slots 10..14 recycle indices 0..4.
+        let shifted: Vec<_> = (4..14).map(tile).collect();
+        update_placements(&model, &shifted, 2);
+        assert_eq!(model.row_count(), 10);
+        for slot in 4..10 {
+            assert_eq!(model.row_data(slot as usize).unwrap().slot, slot);
+        }
+        let mut all: Vec<_> = model.iter().map(|p| p.slot).collect();
+        all.sort_unstable();
+        assert_eq!(all, (4..14).collect::<Vec<_>>());
+
+        // Shrink the window: tail elements move into gaps so only tail indices are removed.
+        let shrunk: Vec<_> = (6..11).map(tile).collect();
+        update_placements(&model, &shrunk, 2);
+        assert_eq!(model.row_count(), 5);
+        let mut all: Vec<_> = model.iter().map(|p| p.slot).collect();
+        all.sort_unstable();
+        assert_eq!(all, (6..11).collect::<Vec<_>>());
+
+        // Grow back up: appends at the tail without disturbing existing indices.
+        let grown: Vec<_> = (6..15).map(tile).collect();
+        let before: Vec<_> = model.iter().map(|p| p.slot).collect();
+        update_placements(&model, &grown, 2);
+        assert_eq!(model.row_count(), 9);
+        assert_eq!(model.iter().take(5).map(|p| p.slot).collect::<Vec<_>>(), before);
+        let mut all: Vec<_> = model.iter().map(|p| p.slot).collect();
+        all.sort_unstable();
+        assert_eq!(all, (6..15).collect::<Vec<_>>());
     }
 }

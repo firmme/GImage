@@ -2341,7 +2341,7 @@ mod update_dialog_tests {
                 app.get_file_grid_x() + app.get_file_grid_width() * 0.5,
                 app.get_file_grid_y() + app.get_file_grid_height() * 0.5,
             );
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             {
                 use slint::winit_030::winit::event::{
                     DeviceId, MouseScrollDelta, TouchPhase, WindowEvent as NativeEvent,
@@ -2369,11 +2369,46 @@ mod update_dialog_tests {
                 i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
                 assert!((app.get_file_grid_scroll() - offset).abs() < 0.1,
                     "{layout:?}: motion continued after the last wheel event");
+                #[cfg(windows)]
                 assert!(!input.handle(&ui, 1., &NativeEvent::MouseWheel {
                     device_id,
                     delta: MouseScrollDelta::PixelDelta((0., -5.).into()),
                     phase: TouchPhase::Moved,
                 }), "native touchpad input should not be replaced");
+                #[cfg(target_os = "macos")]
+                {
+                    // Phaseless PixelDelta (third-party mouse smooth-scroll drivers)
+                    // should also scroll immediately in flow layouts.
+                    let before = app.get_file_grid_scroll();
+                    let handled = input.handle(&ui, 2., &NativeEvent::MouseWheel {
+                        device_id,
+                        delta: MouseScrollDelta::PixelDelta((0., -40.).into()),
+                        phase: TouchPhase::Moved,
+                    });
+                    assert_eq!(handled, layout != BrowserLayout::Grid);
+                    if handled {
+                        let after = app.get_file_grid_scroll();
+                        assert!((after - before - -20.).abs() < 0.1,
+                            "{layout:?}: phaseless pixel wheel moved {} px instead of -20 px", after - before);
+                    }
+                    // Phased trackpad gestures (Started -> Moved -> Ended) must keep
+                    // Slint's native scrolling untouched.
+                    assert!(!input.handle(&ui, 2., &NativeEvent::MouseWheel {
+                        device_id,
+                        delta: MouseScrollDelta::PixelDelta((0., 0.).into()),
+                        phase: TouchPhase::Started,
+                    }));
+                    assert!(!input.handle(&ui, 2., &NativeEvent::MouseWheel {
+                        device_id,
+                        delta: MouseScrollDelta::PixelDelta((0., -10.).into()),
+                        phase: TouchPhase::Moved,
+                    }), "phased trackpad gesture must not be replaced");
+                    assert!(!input.handle(&ui, 2., &NativeEvent::MouseWheel {
+                        device_id,
+                        delta: MouseScrollDelta::PixelDelta((0., 0.).into()),
+                        phase: TouchPhase::Ended,
+                    }));
+                }
             }
             for _ in 0..60 {
                 ui.window().dispatch_event(WindowEvent::PointerScrolled {
