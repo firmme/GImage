@@ -128,9 +128,7 @@ fn publish_folder_snapshot(
     prepare_search: bool,
     refreshing: bool,
 ) -> Result<(), gimage_catalog::CatalogError> {
-    let mut children = crate::util::child_directories(path, settings.include_hidden);
-    let folder_sort = settings.folder_sorts.get(path).copied().unwrap_or_default();
-    crate::util::sort_directories(&mut children, folder_sort);
+    let children = crate::util::child_directories(path, settings.include_hidden);
     let has_direct_media = files.iter().any(|file| {
         crate::util::strip_root_relative(&file.path, scan_root)
             .is_some_and(|relative| relative.components().count() == 1)
@@ -161,6 +159,7 @@ fn publish_folder_snapshot(
         session.filter = filter.clone();
     }
     let mut children = crate::util::child_folder_infos(scan_root, children, files, settings, show_hidden_assets);
+    crate::util::sort_browser_folders(&mut children, sort, |child| (&child.path, child.media_bytes));
     if refreshing {
         // The child list is live, but a newly discovered directory may have no index yet.
         for child in &mut children {
@@ -170,7 +169,7 @@ fn publish_folder_snapshot(
     if !core.is_current(generation) {
         return Ok(());
     }
-    core.emit(AppEvent::DirectoryContents { generation, children, descendants, sort: folder_sort });
+    core.emit(AppEvent::DirectoryContents { generation, children, descendants, sort: sort.clone() });
     if prepare_search
         && let Some(session) = core.current_session().filter(|session| session.generation == generation)
         && let Err(error) = crate::search_index::prepare(core, &session)

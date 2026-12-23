@@ -1673,7 +1673,7 @@ dependencies = [
 
 [[package]]
 name = "gimage-app"
-version = "0.3.27"
+version = "0.3.28"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1712,7 +1712,7 @@ dependencies = [
 
 [[package]]
 name = "gimage-cache"
-version = "0.3.27"
+version = "0.3.28"
 dependencies = [
  "gimage-core",
  "image",
@@ -1722,7 +1722,7 @@ dependencies = [
 
 [[package]]
 name = "gimage-catalog"
-version = "0.3.27"
+version = "0.3.28"
 dependencies = [
  "gimage-core",
  "rusqlite",
@@ -1735,7 +1735,7 @@ dependencies = [
 
 [[package]]
 name = "gimage-core"
-version = "0.3.27"
+version = "0.3.28"
 dependencies = [
  "regex",
  "serde",
@@ -1745,7 +1745,7 @@ dependencies = [
 
 [[package]]
 name = "gimage-engine"
-version = "0.3.27"
+version = "0.3.28"
 dependencies = [
  "ab_glyph",
  "cc",
@@ -1763,7 +1763,7 @@ dependencies = [
 
 [[package]]
 name = "gimage-task-queue"
-version = "0.3.27"
+version = "0.3.28"
 dependencies = [
  "gimage-core",
 ]

@@ -927,6 +927,7 @@ impl UiState {
                         }
                     };
                     cover.media = child.media;
+                    cover.media_bytes = child.media_bytes;
                     folders.push(ChildFolder {
                         name: actions::folder_display_name(&child.path).into(),
                         path: path.as_str().into(),
@@ -952,7 +953,7 @@ impl UiState {
                 self.queue_directory_scroll_restore();
                 self.request_visible_thumbnails();
                 if let Some(session) = self.core.current_session() {
-                    let current_sort = self.core.settings.read().folder_sorts.get(&session.path).copied().unwrap_or_default();
+                    let current_sort = self.browser.sort.clone();
                     if sort != current_sort {
                         self.sort_folder_cards(&session.path, current_sort);
                     }

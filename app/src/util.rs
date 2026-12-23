@@ -429,6 +429,41 @@ pub fn sort_directories(paths: &mut [PathBuf], sort: gimage_core::FolderSort) {
     }
 }
 
+/// Sort the browser's folder cards using the same toolbar sort as its files.
+/// The size is the sum of indexed visible media, not the directory inode size.
+pub fn sort_browser_folders<T>(
+    folders: &mut [T], sort: &SortSpec, details: impl Fn(&T) -> (&Path, u64),
+) {
+    use std::cmp::Reverse;
+    use std::time::SystemTime;
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum Primary {
+        NameAscending(String),
+        NameDescending(Reverse<String>),
+        DateAscending(bool, Option<SystemTime>),
+        DateDescending(bool, Reverse<Option<SystemTime>>),
+        SizeAscending(u64),
+        SizeDescending(Reverse<u64>),
+    }
+    let descending = sort.direction == SortDirection::Descending;
+    folders.sort_by_cached_key(|item| {
+        let (path, bytes) = details(item);
+        let name = file_name_of(path).to_lowercase();
+        let primary = match sort.key {
+            SortKey::Modified => {
+                let date = path.metadata().and_then(|meta| meta.modified()).ok();
+                if descending { Primary::DateDescending(date.is_none(), Reverse(date)) }
+                else { Primary::DateAscending(date.is_none(), date) }
+            }
+            SortKey::Size if descending => Primary::SizeDescending(Reverse(bytes)),
+            SortKey::Size => Primary::SizeAscending(bytes),
+            _ if descending => Primary::NameDescending(Reverse(name.clone())),
+            _ => Primary::NameAscending(name.clone()),
+        };
+        (primary, name, path.to_owned())
+    });
+}
+
 fn folder_name_key(name: &std::ffi::OsStr) -> String {
     let text = name.to_string_lossy();
     #[cfg(windows)]
@@ -487,6 +522,7 @@ pub fn child_folder_infos(
         pinned: settings.pinned_folders.contains(&path),
         path,
         media: 0,
+        media_bytes: 0,
         covers: Vec::new(),
     }).collect();
     let indexes: std::collections::HashMap<_, _> = folders.iter().enumerate()
@@ -506,6 +542,7 @@ pub fn child_folder_infos(
         if !show_hidden_assets && settings.hidden_assets.contains(&path) { continue; }
 
         folder.media = folder.media.saturating_add(1);
+        folder.media_bytes = folder.media_bytes.saturating_add(file.size_bytes);
         // Prefer direct files. Reuse a few indexed descendants as fallback
         // without scanning or decoding additional files here.
         if rest.components().count() == 1 {

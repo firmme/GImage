@@ -35,6 +35,7 @@ pub(super) struct FolderCovers {
     pub(super) path: String,
     pub(super) source_path: PathBuf,
     pub(super) media: i32,
+    pub(super) media_bytes: u64,
     pub(super) sources: Vec<gimage_catalog::ScannedFile>,
     pub(super) images: Rc<VecModel<slint::Image>>,
     candidate: usize,
@@ -52,6 +53,7 @@ impl FolderCovers {
             path: display_path(&source_path),
             source_path,
             media,
+            media_bytes: 0,
             sources,
             images: Rc::new(VecModel::from(vec![slint::Image::default(); count])),
             candidate: 0,
@@ -489,21 +491,21 @@ impl UiState {
         }
     }
 
-    pub(super) fn sort_folder_cards(&mut self, parent: &std::path::Path, sort: gimage_core::FolderSort) {
-        if self.core.current_session().is_none_or(|session| session.temporary_catalog.is_some() || session.path != parent) {
+    pub(super) fn sort_folder_cards(&mut self, parent: &std::path::Path, sort: SortSpec) {
+        if self.core.current_session().is_none_or(|session| session.path != parent) {
             return;
         }
         self.browser.folder_order_revision = self.browser.folder_order_revision.wrapping_add(1);
         let revision = self.browser.folder_order_revision;
-        let mut paths: Vec<_> = self.browser.folder_covers.iter().map(|cover| cover.source_path.clone()).collect();
+        let mut paths: Vec<_> = self.browser.folder_covers.iter().map(|cover| (cover.source_path.clone(), cover.media_bytes)).collect();
         if paths.len() < 2 {
             return;
         }
         let parent = parent.to_owned();
         let core = Arc::clone(&self.core);
         if let Err(error) = std::thread::Builder::new().name("gimage-folder-sort".into()).spawn(move || {
-            crate::util::sort_directories(&mut paths, sort);
-            core.emit(AppEvent::FolderCardOrder { revision, parent, paths });
+            crate::util::sort_browser_folders(&mut paths, &sort, |(path, bytes)| (path, *bytes));
+            core.emit(AppEvent::FolderCardOrder { revision, parent, paths: paths.into_iter().map(|(path, _)| path).collect() });
         }) {
             self.toast(format!("无法排序文件夹：{error}"), true);
         }
@@ -511,7 +513,7 @@ impl UiState {
 
     pub(super) fn finish_folder_card_sort(&mut self, revision: u64, parent: &std::path::Path, paths: Vec<PathBuf>) {
         if revision != self.browser.folder_order_revision
-            || self.core.current_session().is_none_or(|session| session.temporary_catalog.is_some() || session.path != parent)
+            || self.core.current_session().is_none_or(|session| session.path != parent)
             || paths.len() != self.browser.folder_covers.len()
             || paths.iter().eq(self.browser.folder_covers.iter().map(|cover| &cover.source_path))
         {
@@ -1603,7 +1605,7 @@ impl UiState {
         }
         let path = session.path.clone();
         let folder_id = session.id;
-        let folder_sort = self.core.settings.read().folder_sorts.get(&path).copied().unwrap_or_default();
+        let folder_sort = self.browser.sort.clone();
         let generation = self.generation;
         let core = Arc::clone(&self.core);
         let show_hidden_assets = self.ui.global::<App>().get_show_hidden_assets();
@@ -1618,14 +1620,14 @@ impl UiState {
                 if !core.is_current(generation) {
                     return;
                 }
-                let mut children = crate::util::child_directories(&path, settings.include_hidden);
-                crate::util::sort_directories(&mut children, folder_sort);
+                let children = crate::util::child_directories(&path, settings.include_hidden);
                 let has_direct_media = files.iter().any(|file| {
                     file.path.parent() == Some(path.as_path())
                         && (show_hidden_assets || !settings.hidden_assets.contains(&file.path))
                 });
                 let descendants = actions::show_folder_descendants(!children.is_empty(), has_direct_media);
-                let children = crate::util::child_folder_infos(&path, children, &files, &settings, show_hidden_assets);
+                let mut children = crate::util::child_folder_infos(&path, children, &files, &settings, show_hidden_assets);
+                crate::util::sort_browser_folders(&mut children, &folder_sort, |child| (&child.path, child.media_bytes));
                 if core.is_current(generation) {
                     core.emit(AppEvent::DirectoryContents { generation, children, descendants, sort: folder_sort });
                 }
@@ -1757,6 +1759,9 @@ impl UiState {
         let app = self.app();
         app.set_sort_index(index);
         app.set_sort_descending(descending);
+        if let Some(session) = self.core.current_session() {
+            self.sort_folder_cards(&session.path, self.browser.sort.clone());
+        }
         self.query_view();
     }
 

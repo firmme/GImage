@@ -531,12 +531,13 @@ impl UiState {
             self.publish_inbox_folders();
         }
         let scope = session.filter.directory_prefix.clone();
+        let sort = session.sort.clone();
         self.show_temporary_browser(session, items, true);
         self.handle_event(AppEvent::DirectoryContents {
             generation: self.generation,
             children,
             descendants: show_descendants,
-            sort: gimage_core::FolderSort::default(),
+            sort,
         });
         if let Some(scope) = scope {
             let app = self.ui.global::<App>();
@@ -782,15 +783,14 @@ fn build_inbox_session(
             })
         })
         .collect();
-    let mut folders = if recursive {
+    let folders = if recursive {
         child_directories(&path, include_hidden)
     } else {
         Vec::new()
     };
-    sort_directories(&mut folders, gimage_core::FolderSort::default());
     let mut children: std::collections::BTreeMap<_, _> = folders
         .iter()
-        .map(|child| (child.clone(), (0i32, Vec::new())))
+        .map(|child| (child.clone(), (0i32, 0u64, Vec::new())))
         .collect();
     let has_direct_media = files.iter().any(|file| {
         file.path.parent() == Some(path.as_path()) && !filter.excluded_paths.contains(&file.path)
@@ -808,26 +808,29 @@ fn build_inbox_session(
         }) else {
             continue;
         };
-        if let Some((count, covers)) = children.get_mut(&child) {
+        if let Some((count, bytes, covers)) = children.get_mut(&child) {
             *count = count.saturating_add(1);
+            *bytes = bytes.saturating_add(file.size_bytes);
             if covers.len() < 4 {
                 covers.push(file.clone());
             }
         }
     }
-    let children = folders
+    let mut children: Vec<_> = folders
         .into_iter()
         .filter_map(|path| {
-            let (media, covers) = children.remove(&path)?;
+            let (media, media_bytes, covers) = children.remove(&path)?;
             Some(ChildFolderInfo {
                 path,
                 media,
+                media_bytes,
                 covers,
                 color_index: 0,
                 pinned: false,
             })
         })
         .collect();
+    crate::util::sort_browser_folders(&mut children, &sort, |child| (&child.path, child.media_bytes));
     let offset = core
         .reserve_temp_image_ids(files.len())
         .ok_or("临时列表编号已用完，请重新启动应用")?;

@@ -981,9 +981,7 @@ impl UiState {
                     } else {
                         settings.folder_sorts.insert(parent.to_owned(), sort);
                     }
-                    if self.save_libraries(settings) {
-                        self.sort_folder_cards(parent, sort);
-                    }
+                    self.save_libraries(settings);
                 }
             }
             "siblings" | "expand-all" => {

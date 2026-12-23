@@ -51,6 +51,7 @@ pub struct FolderSummary {
 pub struct ChildFolderInfo {
     pub path: PathBuf,
     pub media: i32,
+    pub media_bytes: u64,
     pub color_index: i32,
     pub pinned: bool,
     pub covers: Vec<gimage_catalog::ScannedFile>,
@@ -118,7 +119,7 @@ pub enum AppEvent {
         generation: u64,
         report: Result<ScanReport, String>,
     },
-    DirectoryContents { generation: u64, children: Vec<ChildFolderInfo>, descendants: bool, sort: gimage_core::FolderSort },
+    DirectoryContents { generation: u64, children: Vec<ChildFolderInfo>, descendants: bool, sort: gimage_core::SortSpec },
     DirectoryStats { generation: u64, stats: Result<DirectoryStats, String> },
     FolderCardOrder { revision: u64, parent: PathBuf, paths: Vec<PathBuf> },
     PageReady {

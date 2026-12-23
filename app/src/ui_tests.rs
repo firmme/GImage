@@ -1011,6 +1011,67 @@ fn folder_cards_decode_indexed_descendants_when_direct_cover_is_missing_or_inval
 }
 
 #[test]
+fn toolbar_sort_reorders_folder_cards_and_survives_refresh() {
+    use std::time::{Duration, Instant};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("gallery");
+    std::fs::create_dir(&root).unwrap();
+    for (name, size) in [("b", 100), ("c", 5), ("a", 50)] {
+        let folder = root.join(name);
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("sample.png"), vec![0; size]).unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    let root = root.canonicalize().unwrap();
+    let (event_tx, event_rx) = crossbeam_channel::unbounded();
+    let (thumb_tx, _thumb_rx) = crossbeam_channel::unbounded();
+    let (render_tx, _render_rx) = crossbeam_channel::unbounded();
+    let (probe_tx, _probe_rx) = crossbeam_channel::unbounded();
+    let mut settings = Settings::default();
+    // The library tree's independent per-folder sort must not override the browser.
+    settings.folder_sorts.insert(root.clone(), gimage_core::FolderSort::NameDescending);
+    let core = Arc::new(AppCore::new(
+        Arc::new(RustImageEngine::new(EngineOptions::default())),
+        Arc::new(ThumbnailCache::new(temp.path().join("cache"), 1024 * 1024).unwrap()),
+        Catalog::open_in_memory().unwrap(), settings, event_tx, event_rx, thumb_tx,
+        render_tx, probe_tx, temp.path().to_owned(),
+    ));
+    let window = window();
+    let app = window.global::<App>();
+    let mut state = ui::UiState::new(Arc::clone(&core), &window);
+    let queue: ui::ActionQueue = Rc::new(RefCell::new(Default::default()));
+    ui::wire(&window, Rc::clone(&queue));
+    let mut wait_for = |expected: &[&str]| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            while let Some(action) = { queue.borrow_mut().pop_front() } { action(&mut state); }
+            state.tick();
+            let names: Vec<_> = app.get_child_folders().iter().map(|row| row.name.to_string()).collect();
+            if !app.get_scanning() && names == expected { break; }
+            assert!(Instant::now() < deadline, "expected {expected:?}, got {names:?}");
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    app.invoke_open_folder_path(crate::util::display_path(&root).into());
+    wait_for(&["a", "b", "c"]);
+    app.invoke_sort_changed(0, true);
+    wait_for(&["c", "b", "a"]);
+    app.invoke_sort_changed(1, false);
+    wait_for(&["b", "c", "a"]);
+    app.invoke_sort_changed(1, true);
+    wait_for(&["a", "c", "b"]);
+    app.invoke_sort_changed(2, false);
+    wait_for(&["c", "a", "b"]);
+    app.invoke_sort_changed(2, true);
+    wait_for(&["b", "a", "c"]);
+    app.invoke_refresh();
+    wait_for(&["b", "a", "c"]);
+    assert_eq!(core.settings_snapshot().sort, crate::util::sort_spec(2, true));
+    assert_eq!(core.settings_snapshot().folder_sorts.get(&root), Some(&gimage_core::FolderSort::NameDescending));
+}
+
+#[test]
 fn browser_shares_a_grid_and_selection_for_folders_and_files() {
     let temp = tempfile::tempdir().unwrap();
     let folder = temp.path().join("child");
@@ -1056,7 +1117,7 @@ fn browser_shares_a_grid_and_selection_for_folders_and_files() {
         generation: 0,
         children: vec![crate::util::scan_child_folder_info(folder.clone(), &Settings::default(), false)],
         descendants: false,
-        sort: gimage_core::FolderSort::default(),
+        sort: gimage_core::SortSpec::default(),
     });
     state.tick();
     assert_eq!(app.get_directory_stats().directories, "1");
@@ -1186,7 +1247,7 @@ fn browser_shares_a_grid_and_selection_for_folders_and_files() {
         generation: 0,
         children: vec![crate::util::scan_child_folder_info(folder.clone(), &Settings::default(), false)],
         descendants: true,
-        sort: gimage_core::FolderSort::default(),
+        sort: gimage_core::SortSpec::default(),
     });
     publish_asset(gimage_core::ImageMeta { path: file, dir: folder, file_name: "one.png".into(), ..asset });
     state.tick();

@@ -620,6 +620,8 @@ export component DirectoryMenu inherits IconMenu {
     chosen(action) => {
         if (action == "remove-library") {
             App.remove-library(root.directory);
+        } else if (!root.tree && !root.sort-library-roots && (action == "sort-name-asc" || action == "sort-name-desc" || action == "sort-time-desc" || action == "sort-time-asc")) {
+            App.sort-changed(action == "sort-name-asc" || action == "sort-name-desc" ? 0 : 1, action == "sort-name-desc" || action == "sort-time-desc");
         } else {
             App.directory-action(root.directory, root.sort-library-roots && (action == "sort-name-asc" || action == "sort-name-desc" || action == "sort-time-desc" || action == "sort-time-asc") ? "root-" + action : action);
         }
