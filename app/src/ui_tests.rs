@@ -1786,6 +1786,9 @@ fn folder_organization_submenu_applies_color_and_sibling_sort() {
     let received = Rc::new(RefCell::new(Vec::new()));
     let capture = Rc::clone(&received);
     app.on_directory_action(move |path, action| capture.borrow_mut().push((path, action)));
+    let sorts = Rc::new(RefCell::new(Vec::new()));
+    let captured_sorts = Rc::clone(&sorts);
+    app.on_sort_changed(move |index, descending| captured_sorts.borrow_mut().push((index, descending)));
     let card = ElementHandle::find_by_accessible_label(&window, "Destination").next().unwrap();
     card.mock_single_click(Button::Right);
     assert!(ElementHandle::find_by_accessible_label(&window, "红色").next().is_none());
@@ -1799,9 +1802,8 @@ fn folder_organization_submenu_applies_color_and_sibling_sort() {
     sort.mock_single_click(Button::Left);
     ElementHandle::find_by_accessible_label(&window, "同级排序：修改时间从新到旧")
         .next().expect("sort choices").mock_single_click(Button::Left);
-    assert_eq!(*received.borrow(), [
-        (folder.path.clone(), "color-1".into()), (folder.path, "sort-time-desc".into()),
-    ]);
+    assert_eq!(*received.borrow(), [(folder.path, "color-1".into())]);
+    assert_eq!(*sorts.borrow(), [(1, true)]);
 }
 
 #[test]
