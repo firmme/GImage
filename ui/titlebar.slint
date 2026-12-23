@@ -206,7 +206,6 @@ export component TitleBar inherits Rectangle {
     changed sort-open => { App.toolbar-menu-open = root.sort-open || root.main-menu-open; }
     changed main-menu-open => { App.toolbar-menu-open = root.sort-open || root.main-menu-open; }
     property <bool> image-tools: root.preview-actions && !App.preview-video && !App.sel-missing;
-    property <bool> show-tasks-button: (App.page >= 2 && !App.fullscreen && !root.overflow-actions) || App.active-tasks > 0;
 
     height: 40px;
     background: App.page == 1 ? Theme.canvas : Theme.bg;
@@ -378,12 +377,6 @@ export component TitleBar inherits Rectangle {
             icon: "folder"; tip: "打开目录"; clicked => { App.open-folder(); }
         }
 
-        if root.show-tasks-button: IconButton {
-            icon: "tasks";
-            tip: App.active-tasks > 0 ? "\{App.active-tasks} 个任务运行中" : "任务";
-            active: App.page == 3;
-            clicked => { App.page-requested(3); }
-        }
         menu-anchor := IconMenu {
             changed open => { root.main-menu-open = self.open; }
             width: 32px;
@@ -396,10 +389,9 @@ export component TitleBar inherits Rectangle {
             property <bool> s-export: root.preview-actions && !App.preview-video;
             property <bool> s-browser: root.browser-actions;
             property <bool> s-refresh: root.browser-actions && !App.scanning;
-            property <bool> s-tasks: !root.show-tasks-button;
             property <bool> s-update: App.updater-available;
             property <bool> s-assoc: App.native-tools;
-            shown-count: 3
+            shown-count: 4
                 + (self.s-folder ? 1 : 0)
                 + (self.s-preview ? 2 : 0)
                 + (self.s-edit ? 1 : 0)
@@ -408,7 +400,6 @@ export component TitleBar inherits Rectangle {
                 + (self.s-export ? 1 : 0)
                 + (self.s-browser ? 2 : 0)
                 + (self.s-refresh ? 1 : 0)
-                + (self.s-tasks ? 1 : 0)
                 + (self.s-update ? 1 : 0)
                 + (self.s-assoc ? 1 : 0);
             commands: [
@@ -424,7 +415,7 @@ export component TitleBar inherits Rectangle {
                 { label: App.show-hidden-assets ? "仅显示正常素材" : "显示已隐藏素材", icon: "eye", action: "hidden-assets", shown: self.s-browser },
                 { label: "重新扫描", icon: "refresh", action: "refresh", shown: self.s-refresh },
                 { label: Theme.dark ? "切换浅色主题" : "切换深色主题", icon: "theme", action: "theme", shown: true, divider: true },
-                { label: "任务", icon: "tasks", action: "tasks", shown: self.s-tasks },
+                { label: "任务", icon: "tasks", action: "tasks", shown: true },
                 { label: "检查更新", icon: "refresh", action: "check-updates", shown: self.s-update },
                 { label: "设置", icon: "settings", action: "settings", shown: true },
                 { label: "文件关联", icon: "link", action: "association", shown: self.s-assoc },

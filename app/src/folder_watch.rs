@@ -167,6 +167,15 @@ impl FolderWatch {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn mark_pending_at(&self, at: Instant) {
+        *self.pending.lock() = Some(PendingChanges {
+            first: at,
+            last: at,
+            changed: FolderChanges::all(),
+        });
+    }
+
     pub fn take_due(&self, generation: u64, now: Instant) -> Option<FolderChanges> {
         if self.generation != generation {
             return None;

@@ -111,6 +111,137 @@ fn begin_scan_with_policy(core: &Arc<AppCore>, mut launch: ScanLaunch) -> u64 {
     generation
 }
 
+/// Populate a page with already-known ratios or a small number of cheap local
+/// header probes before publishing it. Do not eagerly open files on SMB/NAS.
+const PAGE_DIMENSION_BUDGET: Duration = Duration::from_millis(200);
+
+pub(super) fn needs_page_dimensions(image: &ImageMeta) -> bool {
+    !image.missing && !image.format.is_video()
+        && (image.width.unwrap_or(0) == 0 || image.height.unwrap_or(0) == 0
+            || !(1..=8).contains(&image.orientation))
+}
+
+fn inexpensive_page_probe(image: &ImageMeta) -> bool {
+    use gimage_core::ImageFormat::*;
+    matches!(image.format, Jpeg | Png | WebP | Gif | Bmp | Tiff | Ico)
+}
+
+fn page_directory_is_local(path: &std::path::Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        // An unclassified volume must not cause an eager series of network reads.
+        matches!(crate::macos::library_volume(path), 0 | 2 | 3)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        !crate::util::is_remote_directory(path)
+    }
+}
+
+pub(super) fn hydrate_page_dimensions(
+    core: &AppCore, session: &FolderSession, generation: u64, items: &mut [ImageMeta],
+) {
+    hydrate_page_dimensions_with(core, session, generation, items, page_directory_is_local);
+}
+
+fn hydrate_page_dimensions_with(
+    core: &AppCore, session: &FolderSession, generation: u64, items: &mut [ImageMeta],
+    local: impl Fn(&std::path::Path) -> bool,
+) {
+    if !items.iter().any(needs_page_dimensions) {
+        return;
+    }
+    let active = || core.is_current(generation)
+        // A dropped/inbox session can be prepared before the first browser
+        // session is installed; the caller still validates the request token.
+        || (session.generation == 0 && core.current_session().is_none());
+    if !active() {
+        return;
+    }
+    let started = Instant::now();
+    let mut updates = Vec::<(usize, ImageMeta)>::new();
+    let mut found = std::collections::HashSet::new();
+
+    // Temporary file lists have a separate in-memory catalog. Reuse the
+    // persistent index when the source path and file version both match.
+    if session.temporary_catalog.is_some() {
+        let catalog = core.read_catalog();
+        for (index, image) in items.iter().enumerate().filter(|(_, image)| needs_page_dimensions(image)).take(PAGE_SIZE as usize) {
+            if started.elapsed() >= PAGE_DIMENSION_BUDGET || !active() {
+                break;
+            }
+            if let Ok(Some(cached)) = catalog.image_at_path(&image.path)
+                && cached.size_bytes == image.size_bytes
+                && cached.modified_ns == image.modified_ns
+                && !cached.missing && !needs_page_dimensions(&cached)
+            {
+                let mut updated = image.clone();
+                updated.width = cached.width;
+                updated.height = cached.height;
+                updated.orientation = cached.orientation;
+                updates.push((index, updated));
+                found.insert(index);
+            }
+        }
+    }
+
+    // Querying the volume once per root/parent and never reading a remote
+    // image keeps page publication fast for SMB, including cold listings.
+    // Limit eager work for refreshes that restore multiple already-loaded pages.
+    if started.elapsed() < PAGE_DIMENSION_BUDGET && active() && local(&session.path) {
+        let mut local_dirs = std::collections::HashMap::new();
+        local_dirs.insert(session.path.as_path(), true);
+        for (index, image) in items.iter().enumerate()
+            .filter(|(index, image)| needs_page_dimensions(image) && inexpensive_page_probe(image) && !found.contains(index))
+            .take(PAGE_SIZE as usize)
+        {
+            if started.elapsed() >= PAGE_DIMENSION_BUDGET || !active() {
+                break;
+            }
+            if !*local_dirs.entry(image.dir.as_path()).or_insert_with(|| local(&image.dir)) {
+                continue;
+            }
+            // The global image-write read guard is held only while touching
+            // this file, never during database work or an editor write wait.
+            let Some(reading) = core.image_writes.try_read() else { break };
+            let Ok(version) = crate::util::file_version(&image.path) else { continue };
+            if version.0 != image.size_bytes
+                || gimage_catalog::scan::system_time_ns(Some(version.1)) != image.modified_ns
+            {
+                continue;
+            }
+            let Ok(info) = core.engine.probe(&image.path) else { continue };
+            if info.width == 0 || info.height == 0 || !(1..=8).contains(&info.orientation)
+                || crate::util::file_version(&image.path).ok() != Some(version)
+            {
+                continue;
+            }
+            drop(reading);
+            let mut updated = image.clone();
+            updated.width = Some(info.width);
+            updated.height = Some(info.height);
+            updated.orientation = info.orientation;
+            updates.push((index, updated));
+        }
+    }
+    if updates.is_empty() || !active() {
+        return;
+    }
+    // One short version-checked transaction; no filesystem operation while
+    // holding either the catalog lock or the writer transaction.
+    let result = core.catalog_for(session).update_page_dimensions(updates.iter().map(|(_, image)| image));
+    match result {
+        Ok(applied) => {
+            for ((index, updated), changed) in updates.into_iter().zip(applied) {
+                if changed {
+                    items[index] = updated;
+                }
+            }
+        }
+        Err(error) => tracing::warn!(%error, "could not persist page image dimensions"),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn publish_folder_snapshot(
     core: &Arc<AppCore>,
@@ -189,6 +320,10 @@ fn publish_folder_snapshot(
             break;
         }
         page.items.extend(additional);
+    }
+    drop(catalog);
+    if let Some(session) = core.current_session().filter(|session| session.generation == generation) {
+        hydrate_page_dimensions(core, &session, generation, &mut page.items);
     }
     if !core.set_total(generation, page.total) {
         return Ok(());
@@ -530,10 +665,11 @@ pub fn load_page(core: &Arc<AppCore>, generation: u64, offset: u32) {
                 catalog.images_page(session.id, &session.sort, &session.filter, offset, PAGE_SIZE)
             })();
             match page {
-                Ok(page) => {
+                Ok(mut page) => {
                     if !core.is_current(generation) {
                         return;
                     }
+                    hydrate_page_dimensions(&core, &session, generation, &mut page.items);
                     if !core.set_total(generation, page.total) {
                         return;
                     }
@@ -776,4 +912,171 @@ pub fn folder_display_name(path: &std::path::Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| crate::util::display_path(path))
+}
+
+#[cfg(test)]
+mod page_dimension_tests {
+    use super::*;
+    use gimage_cache::ThumbnailCache;
+    use gimage_catalog::{Catalog, ScanOptions, scan_folder};
+    use gimage_core::{ImageEngine, EngineOptions, RgbaImage, Settings};
+    use gimage_engine::RustImageEngine;
+    use std::path::Path;
+
+    fn rotated_jpeg(path: &Path) {
+        let engine = RustImageEngine::new(EngineOptions::default());
+        engine.encode(
+            &RgbaImage::new(30, 20, [30, 40, 50, 255].repeat(600)),
+            ExportFormat::Jpeg, 90, path,
+        ).unwrap();
+        let jpeg = std::fs::read(path).unwrap();
+        // Little-endian EXIF APP1 segment containing Orientation = 6.
+        let exif = b"Exif\0\0II\x2a\x00\x08\x00\x00\x00\x01\x00\x12\x01\x03\x00\x01\x00\x00\x00\x06\x00\x00\x00\x00\x00\x00\x00";
+        let mut patched = vec![0xff, 0xd8, 0xff, 0xe1];
+        patched.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+        patched.extend_from_slice(exif);
+        patched.extend_from_slice(&jpeg[2..]);
+        std::fs::write(path, patched).unwrap();
+    }
+
+    fn scanned_core(root: &Path, data: &Path) -> (Arc<AppCore>, FolderSession, crossbeam_channel::Receiver<AppEvent>) {
+        let scanned = scan_folder(root, &ScanOptions::default(), &Default::default(), |_| {}).unwrap();
+        let mut catalog = Catalog::open(&data.join("index.sqlite3")).unwrap();
+        let id = catalog.upsert_folder(root).unwrap();
+        catalog.sync_scan(id, &scanned).unwrap();
+        let (event_tx, event_rx) = crossbeam_channel::unbounded();
+        let (thumb_tx, _thumb_rx) = crossbeam_channel::unbounded();
+        let (render_tx, _render_rx) = crossbeam_channel::unbounded();
+        let (probe_tx, _probe_rx) = crossbeam_channel::unbounded();
+        let core = Arc::new(AppCore::new(
+            Arc::new(RustImageEngine::new(EngineOptions::default())),
+            Arc::new(ThumbnailCache::new(data.join("cache"), 1024 * 1024).unwrap()),
+            catalog, Settings::default(), event_tx, event_rx.clone(), thumb_tx,
+            render_tx, probe_tx, data.to_owned(),
+        ));
+        let session = FolderSession {
+            id, path: root.canonicalize().unwrap(), generation: core.next_generation(),
+            sort: SortSpec::default(), filter: ImageFilter::default(), total: scanned.files.len() as u64,
+            temporary_catalog: None,
+        };
+        core.set_session(Some(session.clone()));
+        (core, session, event_rx)
+    }
+
+    fn read_page(core: &AppCore, session: &FolderSession) -> Vec<ImageMeta> {
+        core.read_catalog_for(session)
+            .images_page(session.id, &session.sort, &session.filter, 0, PAGE_SIZE)
+            .unwrap().items
+    }
+
+    #[test]
+    fn page_ready_contains_persisted_raw_dimensions_and_exif_orientation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("gallery");
+        std::fs::create_dir(&root).unwrap();
+        rotated_jpeg(&root.join("rotated.jpg"));
+        let (core, session, events) = scanned_core(&root, &temp.path().join("data"));
+        let mut items = read_page(&core, &session);
+        assert_eq!(items.len(), 1);
+        assert!(needs_page_dimensions(&items[0]));
+
+        // A cold remote page must not eagerly open files.
+        hydrate_page_dimensions_with(&core, &session, session.generation, &mut items, |_| false);
+        assert!(needs_page_dimensions(&items[0]));
+        assert!(needs_page_dimensions(&read_page(&core, &session)[0]));
+
+        load_page(&core, session.generation, 0);
+        let published = loop {
+            match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                AppEvent::PageReady { items, .. } => break items,
+                AppEvent::PageFailed { error, .. } => panic!("{error}"),
+                _ => {}
+            }
+        };
+        let image = &published[0];
+        assert_eq!((image.width, image.height, image.orientation), (Some(30), Some(20), 6));
+        assert_eq!(crate::util::oriented_dimensions(image), (20, 30));
+        let mut cached = read_page(&core, &session);
+        assert_eq!(cached, published, "the first published dimensions are persisted");
+        hydrate_page_dimensions_with(&core, &session, session.generation, &mut cached,
+            |_| panic!("known dimensions must not access the volume"));
+        assert_eq!(cached, published);
+    }
+
+    #[test]
+    fn page_probe_rejects_changed_source_and_catalog_versions() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("gallery");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("rotated.jpg");
+        rotated_jpeg(&path);
+        let (core, session, _) = scanned_core(&root, &temp.path().join("data"));
+        let mut items = read_page(&core, &session);
+        let mut stale = items[0].clone();
+        stale.size_bytes += 1;
+        stale.width = Some(30);
+        stale.height = Some(20);
+        stale.orientation = 6;
+        assert_eq!(core.catalog_for(&session).update_page_dimensions([&stale]).unwrap(), [false]);
+
+        // Change the on-disk file without scanning; its old row cannot be hydrated.
+        let mut changed = std::fs::read(&path).unwrap();
+        changed.push(0);
+        std::fs::write(&path, changed).unwrap();
+        hydrate_page_dimensions_with(&core, &session, session.generation, &mut items, |_| true);
+        assert!(needs_page_dimensions(&items[0]));
+        assert!(needs_page_dimensions(&read_page(&core, &session)[0]));
+    }
+
+    #[test]
+    fn lazy_viewport_dimensions_skip_stale_requests_and_persist_current_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("gallery");
+        std::fs::create_dir(&root).unwrap();
+        rotated_jpeg(&root.join("rotated.jpg"));
+        let (core, session, events) = scanned_core(&root, &temp.path().join("data"));
+        let image = read_page(&core, &session).pop().unwrap();
+        let mut request = crate::core::ThumbRequest {
+            generation: session.generation + 1,
+            cache_epoch: core.cache.epoch(), path: image.path.clone(),
+            size_bytes: image.size_bytes, mtime_ns: image.modified_ns, px: 256,
+        };
+        crate::thumbnails::backfill_thumbnail_dimensions(&core, &request);
+        assert!(needs_page_dimensions(&read_page(&core, &session)[0]));
+        request.generation = session.generation;
+        crate::thumbnails::backfill_thumbnail_dimensions(&core, &request);
+        assert_eq!(
+            (read_page(&core, &session)[0].width, read_page(&core, &session)[0].orientation),
+            (Some(30), 6),
+        );
+        assert!(matches!(events.try_recv(), Ok(AppEvent::ProbeReady { .. })));
+    }
+
+    #[test]
+    fn cold_local_page_dimension_budget() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("gallery");
+        std::fs::create_dir(&root).unwrap();
+        let first = root.join("0000.jpg");
+        rotated_jpeg(&first);
+        for index in 1..PAGE_SIZE {
+            std::fs::copy(&first, root.join(format!("{index:04}.jpg"))).unwrap();
+        }
+        let (core, session, _) = scanned_core(&root, &temp.path().join("data"));
+        let mut items = read_page(&core, &session);
+        assert_eq!(items.len(), PAGE_SIZE as usize);
+        let start = Instant::now();
+        hydrate_page_dimensions(&core, &session, session.generation, &mut items);
+        let elapsed = start.elapsed();
+        let known = items.iter().filter(|image| !needs_page_dimensions(image)).count();
+        eprintln!("cold local page header prefetch: {known}/{} in {} ms", items.len(), elapsed.as_millis());
+        assert!(known > 0);
+        let mut cached = read_page(&core, &session);
+        assert_eq!(cached, items);
+        let hot_start = Instant::now();
+        hydrate_page_dimensions(&core, &session, session.generation, &mut cached);
+        eprintln!("hot local page header prefetch: {}/{} in {} ms",
+            cached.iter().filter(|image| !needs_page_dimensions(image)).count(),
+            cached.len(), hot_start.elapsed().as_millis());
+    }
 }

@@ -5,7 +5,7 @@ use gimage_cache::ThumbKey;
 use gimage_core::{EditParams, RgbaImage};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 
-use crate::core::{AppCore, RenderRequest};
+use crate::core::{AppCore, RenderRequest, ThumbRequest};
 use crate::events::{AppEvent, RenderKind};
 use crate::preview_buffer::PREVIEW_EDGE;
 use crate::util::{FileVersion, file_version, pixel_buffer};
@@ -29,13 +29,26 @@ pub fn spawn_thumbnail_workers(core: Arc<AppCore>, rx: Receiver<()>, count: usiz
                 cache.persist(&job.key, &job.image, job.epoch);
             }
         });
+    // Separate, bounded metadata work: a slow SMB probe must not queue
+    // behind or stall thumbnail decoding, disk-cache writes, or detail probes.
+    let (dimensions_tx, dimensions_rx) = bounded::<ThumbRequest>(8);
+    let dimensions_core = Arc::downgrade(&core);
+    let _ = std::thread::Builder::new()
+        .name("gimage-thumb-dimensions".into())
+        .spawn(move || {
+            while let Ok(request) = dimensions_rx.recv() {
+                let Some(core) = dimensions_core.upgrade() else { break };
+                backfill_thumbnail_dimensions(&core, &request);
+            }
+        });
     for index in 0..count.max(1) {
         let core = Arc::downgrade(&core);
         let rx = rx.clone();
         let disk_tx = disk_tx.clone();
+        let dimensions_tx = dimensions_tx.clone();
         let _ = std::thread::Builder::new()
             .name(format!("gimage-thumb-{index}"))
-            .spawn(move || thumb_worker(core, rx, disk_tx));
+            .spawn(move || thumb_worker(core, rx, disk_tx, dimensions_tx));
     }
 }
 
@@ -45,7 +58,9 @@ struct CacheWrite {
     epoch: u64,
 }
 
-fn thumb_worker(core: Weak<AppCore>, rx: Receiver<()>, disk: Sender<CacheWrite>) {
+fn thumb_worker(
+    core: Weak<AppCore>, rx: Receiver<()>, disk: Sender<CacheWrite>, dimensions: Sender<ThumbRequest>,
+) {
     while rx.recv().is_ok() {
         let Some(core) = core.upgrade() else { break };
         let Some(request) = core.take_thumbnail() else { continue };
@@ -61,14 +76,14 @@ fn thumb_worker(core: Weak<AppCore>, rx: Receiver<()>, disk: Sender<CacheWrite>)
             request.mtime_ns,
             request.px,
         );
-        let cached = core.cache.get(&key);
+        let cached = core.cache.get_for_path(&key, &request.path);
         let base = core.settings.read().thumbnail_px;
         if cached.is_none() && request.px > base {
             let mut fallback = key.clone();
             for edge in fallback_edges(request.px, base) {
                 fallback.max_edge = edge;
                 if core.cache.get_memory(&fallback).is_some() { break; }
-                if core.cache.get(&fallback).is_some() {
+                if core.cache.get_for_path(&fallback, &request.path).is_some() {
                     core.emit(AppEvent::ThumbnailCacheHit);
                     break;
                 }
@@ -98,6 +113,9 @@ fn thumb_worker(core: Weak<AppCore>, rx: Receiver<()>, disk: Sender<CacheWrite>)
             }
         };
         let epoch = request.cache_epoch;
+        // Try, never wait: scrolling may enqueue more thumbnail requests than
+        // the header worker can serve. The display uses the thumbnail ratio.
+        let _ = dimensions.try_send(request.clone());
         core.emit(AppEvent::Thumbnail { request, result: Ok(Arc::clone(&image)) });
         if generated {
             let _ = disk.try_send(CacheWrite {
@@ -106,6 +124,44 @@ fn thumb_worker(core: Weak<AppCore>, rx: Receiver<()>, disk: Sender<CacheWrite>)
                 epoch,
             });
         }
+    }
+}
+
+// Persist header metadata only for media the viewport already requested.
+// A network share can stop responding, so do not hold the global image
+// I/O guard or either catalog lock while reading source metadata.
+pub(super) fn backfill_thumbnail_dimensions(core: &AppCore, request: &ThumbRequest) {
+    if !core.is_current(request.generation) || request.cache_epoch != core.cache.epoch() {
+        return;
+    }
+    let Some(session) = core.current_session().filter(|session| session.generation == request.generation) else { return };
+    let image = core.read_catalog_for(&session).image_at_path(&request.path);
+    let Ok(Some(mut image)) = image else { return };
+    if !crate::actions::needs_page_dimensions(&image)
+        || image.size_bytes != request.size_bytes || image.modified_ns != request.mtime_ns
+    {
+        return;
+    }
+    let Ok(version) = file_version(&image.path) else { return };
+    if version.0 != image.size_bytes || gimage_catalog::scan::system_time_ns(Some(version.1)) != image.modified_ns {
+        return;
+    }
+    let Ok(info) = core.engine.probe(&image.path) else { return };
+    if info.width == 0 || info.height == 0 || !(1..=8).contains(&info.orientation)
+        || file_version(&image.path).ok() != Some(version)
+    {
+        return;
+    }
+    image.width = Some(info.width);
+    image.height = Some(info.height);
+    image.orientation = info.orientation;
+    let result = core.catalog_for(&session).update_page_dimensions([&image]);
+    match result {
+        Ok(applied) if applied.first() == Some(&true) && core.is_current(request.generation) => {
+            core.emit(AppEvent::ProbeReady { id: image.id, path: image.path, version, info });
+        }
+        Err(error) => tracing::warn!(%error, "could not persist viewport image dimensions"),
+        _ => {}
     }
 }
 

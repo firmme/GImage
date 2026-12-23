@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -73,6 +74,24 @@ impl ThumbKey {
             max_edge,
             version: CACHE_VERSION,
         }
+    }
+
+    fn legacy_v2_stem(&self, path: &Path) -> Option<String> {
+        use gimage_core::ImageFormat::*;
+        // The ordinary raster thumbnail pipeline is compatible. Native
+        // formats, documents and videos with changed decoders must regenerate.
+        if self.version != CACHE_VERSION || self.path_hash != hash_path(path) || !matches!(
+            gimage_core::ImageFormat::from_path(path),
+            Some(Jpeg | Png | WebP | Gif | Bmp | Tiff | Ico)
+        ) {
+            return None;
+        }
+        let mut path_hasher = DefaultHasher::new();
+        path.hash(&mut path_hasher);
+        let old = Self { path_hash: path_hasher.finish(), version: 2, ..self.clone() };
+        let mut key_hasher = DefaultHasher::new();
+        old.hash(&mut key_hasher);
+        Some(format!("{:016x}", key_hasher.finish()))
     }
 
     fn file_stem(&self) -> String {
@@ -317,12 +336,33 @@ impl ThumbnailCache {
 
     /// Memory hit -> disk hit -> miss. Disk hits are promoted into memory.
     pub fn get(&self, key: &ThumbKey) -> Option<Arc<RgbaImage>> {
+        self.get_inner(key, None)
+    }
+
+    /// Reuse compatible pre-v3 disk entries on demand. No rescan of the
+    /// library, no source decode and no re-encoding of a valid cache image.
+    pub fn get_for_path(&self, key: &ThumbKey, path: &Path) -> Option<Arc<RgbaImage>> {
+        self.get_inner(key, Some(path))
+    }
+
+    fn get_inner(&self, key: &ThumbKey, source_path: Option<&Path>) -> Option<Arc<RgbaImage>> {
         let epoch = self.epoch();
         if let Some(hit) = self.mem.lock().get(key) {
             self.memory_hits.fetch_add(1, Ordering::Relaxed);
             return Some(hit);
         }
-        match self.read_disk(key) {
+        let current = self.file_path(key);
+        let disk_hit = self.read_disk_path(&current, key.max_edge).or_else(|| {
+            let legacy = self.root.join(format!("{}.{CACHE_EXT}", key.legacy_v2_stem(source_path?)?));
+            let image = self.read_disk_path(&legacy, key.max_edge)?;
+            let _disk = self.disk.lock();
+            if epoch == self.epoch() && !current.exists() {
+                // Same directory rename: byte and file counts stay unchanged.
+                let _ = fs::rename(&legacy, &current);
+            }
+            Some(image)
+        });
+        match disk_hit {
             Some(image) => {
                 let image = Arc::new(image);
                 self.put_memory(key, image.clone(), epoch);
@@ -396,22 +436,24 @@ impl ThumbnailCache {
         }
     }
 
-    fn read_disk(&self, key: &ThumbKey) -> Option<RgbaImage> {
-        let path = self.file_path(key);
-        let max_bytes = png_limit(key.max_edge);
-        let mut file = fs::File::open(&path).ok()?;
+    fn read_disk_path(&self, path: &Path, max_edge: u32) -> Option<RgbaImage> {
+        let max_bytes = png_limit(max_edge);
+        let mut file = fs::File::open(path).ok()?;
         let mut bytes = Vec::new();
         let read_ok = (&mut file)
             .take((max_bytes + 1) as u64)
             .read_to_end(&mut bytes)
             .is_ok();
         drop(file);
-        if !read_ok || bytes.len() > max_bytes {
-            self.remove_corrupt_file(&path);
+        if !read_ok {
             return None;
         }
-        let Some(image) = decode_cached_bytes(bytes, key.max_edge) else {
-            self.remove_corrupt_file(&path);
+        if bytes.len() > max_bytes {
+            self.remove_corrupt_file(path);
+            return None;
+        }
+        let Some(image) = decode_cached_bytes(bytes, max_edge) else {
+            self.remove_corrupt_file(path);
             return None;
         };
         Some(image)
@@ -672,6 +714,75 @@ mod tests {
             mtime_ns: 7,
             max_edge: px,
             version: CACHE_VERSION,
+        }
+    }
+
+    #[test]
+    fn reuses_v2_thumbnail_without_regenerating_source() {
+        let dir = temp_dir("legacy-v2");
+        fs::create_dir_all(&dir).unwrap();
+        // Deliberately no source image exists: the original raster cache
+        // must satisfy the request, preserving version-based invalidation.
+        let source = Path::new("sample/image.jpg");
+        let k = ThumbKey::for_path(source, 1234, 88, 320);
+        let old = dir.join(format!("{}.gthc", k.legacy_v2_stem(source).unwrap()));
+        let mut image = sample(64, 32);
+        for rgb in image.pixels.chunks_exact_mut(4) { rgb[3] = 255; }
+        fs::write(&old, encode_thumbnail(&image, 320).unwrap().unwrap()).unwrap();
+        let cache = ThumbnailCache::new(dir.clone(), 1 << 20).unwrap();
+        let bytes = cache.stats().disk_bytes;
+        assert!(cache.get(&k).is_none(), "v0.3.28 would miss the old disk key");
+        let hit = cache.get_for_path(&k, source).expect("legacy cache restored");
+        assert_eq!((hit.width, hit.height), (64, 32));
+        assert!(cache.file_path(&k).exists());
+        assert!(!old.exists());
+        assert_eq!(cache.stats().disk_bytes, bytes);
+        assert_eq!(cache.stats().disk_files, 1);
+        assert!(cache.get_for_path(&ThumbKey::for_path(source, 1234, 89, 320), source).is_none());
+        let pdf = Path::new("sample/design.ai");
+        assert!(ThumbKey::for_path(pdf, 1234, 88, 320).legacy_v2_stem(pdf).is_none());
+        drop(cache);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[ignore = "synthetic thumbnail memory LRU A/B"]
+    fn lru_eviction_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        // v0.3.27 used a full map scan to choose the oldest entry.
+        let slots = 2048;
+        let iterations = 40_000;
+        let image = Arc::new(RgbaImage::new(1, 1, vec![128; 4]));
+        let mk = |id| ThumbKey { path_hash: id, ..key(320) };
+        for churn in [false, true] {
+            let mut old = HashMap::<ThumbKey, (u64, Arc<RgbaImage>)>::new();
+            let mut new = MemCache::new(slots * 4);
+            for n in 0..slots as u64 {
+                old.insert(mk(n), (n, image.clone()));
+                new.put(mk(n), image.clone());
+            }
+            let start = Instant::now();
+            for n in slots as u64..(slots + iterations) as u64 {
+                let key = mk(if churn { n } else { n % slots as u64 });
+                if let Some(entry) = old.get_mut(&key) {
+                    entry.0 = n;
+                    black_box(entry.1.clone());
+                } else {
+                    let victim = old.iter().min_by_key(|(_, e)| e.0).map(|(k, _)| k.clone()).unwrap();
+                    old.remove(&victim);
+                    old.insert(key, (n, image.clone()));
+                }
+            }
+            let old_us = start.elapsed().as_micros();
+            let start = Instant::now();
+            for n in slots as u64..(slots + iterations) as u64 {
+                let key = mk(if churn { n } else { n % slots as u64 });
+                if let Some(hit) = new.get(&key) { black_box(hit); }
+                else { new.put(key, image.clone()); }
+            }
+            let new_us = start.elapsed().as_micros();
+            assert_eq!(old.len(), new.len());
+            eprintln!("{} {iterations} lookups with {slots} residents: old {old_us} us new {new_us} us", if churn {"evictions"} else {"hits"});
         }
     }
 

@@ -1039,6 +1039,45 @@ export component BrowserPage inherits Rectangle {
                         horizontal-scrollbar-policy: always-off;
                         content-width: self.visible-width;
                         content-height: App.flow-height;
+                        property <int> wheel-serial: App.flow-wheel-serial;
+                        property <int> wheel-cancel-serial: App.flow-wheel-cancel-serial;
+                        property <length> wheel-consumed: 0px;
+                        property <length> reported-y: 0px;
+                        property <length> wheel-goal: 0px;
+                        property <length> wheel-last: 0px;
+                        function stop-wheel() { wheel-timer.stop(); self.report-box-grid(); }
+                        // A single retargetable animation, not a queue of 180 ms
+                        // animations. Direction changes take effect immediately.
+                        function wheel-step() {
+                            if (abs(self.content-y - self.wheel-last) > 0.5px) {
+                                self.stop-wheel();
+                                return;
+                            }
+                            let remaining = self.wheel-goal - self.content-y;
+                            self.wheel-last = abs(remaining) < 1px ? self.wheel-goal : self.content-y + remaining * 0.38;
+                            self.content-y = self.wheel-last;
+                            if (abs(remaining) < 1px) { self.stop-wheel(); }
+                        }
+                        changed wheel-serial => {
+                            let delta = App.flow-wheel-delta - self.wheel-consumed;
+                            self.wheel-consumed = App.flow-wheel-delta;
+                            let base = wheel-timer.running && abs(self.content-y - self.wheel-last) < 0.5px
+                                && ((self.wheel-goal > self.content-y && delta > 0px) || (self.wheel-goal < self.content-y && delta < 0px))
+                                ? self.wheel-goal : self.content-y;
+                            self.wheel-goal = clamp(base + delta,
+                                max(min(0px, self.visible-height - self.content-height), self.content-y - 480px),
+                                min(0px, self.content-y + 480px));
+                            self.wheel-last = self.content-y;
+                            self.wheel-step();
+                            if (abs(self.wheel-goal - self.content-y) >= 1px) { wheel-timer.start(); }
+                        }
+                        changed wheel-cancel-serial => { self.stop-wheel(); self.wheel-consumed = App.flow-wheel-delta; }
+                        wheel-timer := Timer {
+                            interval: 12ms;
+                            running: false;
+                            triggered => { flow-area.wheel-step(); }
+                        }
+
                         property <length> card-width: max(1px, min(App.card-size, self.visible-width));
                         property <length> row-height: self.card-width * 0.74 + 1px + App.label-height + App.card-gap;
                         property <length> origin-x: self.absolute-position.x;
@@ -1048,6 +1087,7 @@ export component BrowserPage inherits Rectangle {
                             App.file-grid-width = self.visible-width; App.file-grid-height = self.visible-height;
                             App.file-grid-scroll = self.content-y; App.file-card-width = self.card-width;
                             App.file-row-height = self.row-height;
+                            self.reported-y = self.content-y;
                             App.flow-viewport();
                         }
                         changed origin-x => { self.report-box-grid(); }
@@ -1058,11 +1098,13 @@ export component BrowserPage inherits Rectangle {
                         changed row-height => { self.report-box-grid(); }
                         property <int> restore-serial: App.file-restore-serial;
                         changed restore-serial => {
+                            self.stop-wheel();
                             self.content-y = -clamp(App.file-restore-offset, 0px, max(0px, self.content-height - self.visible-height));
                             self.report-box-grid();
                         }
                         property <int> sequence: App.reveal-sequence;
                         function reveal() {
+                            self.stop-wheel();
                             let top = App.reveal-top;
                             if (top < -self.content-y || App.reveal-height >= self.visible-height) {
                                 self.content-y = -top;
@@ -1071,12 +1113,13 @@ export component BrowserPage inherits Rectangle {
                             }
                         }
                         changed sequence => { self.reveal(); }
-                        init => { App.columns-changed(root.cols); self.report-box-grid(); self.reveal(); }
+                        init => { self.wheel-consumed = App.flow-wheel-delta; App.columns-changed(root.cols); self.report-box-grid(); self.reveal(); }
                         changed content-height => {
                             self.content-y = clamp(self.content-y, min(0px, self.visible-height - self.content-height), 0px);
                         }
                         changed content-y => {
-                            self.report-box-grid();
+                            App.file-grid-scroll = self.content-y;
+                            if (abs(self.content-y - self.reported-y) >= 20px) { self.report-box-grid(); }
                             if (App.can-load-more && !App.loading-more
                                 && -self.content-y + self.visible-height > self.content-height - 900px) {
                                 App.load-more();
@@ -1106,7 +1149,7 @@ export component BrowserPage inherits Rectangle {
                           content: flow-area.content-height;
                           viewport: flow-area.visible-height;
                           offset: -flow-area.content-y;
-                          moved(offset) => { flow-area.content-y = -offset; }
+                          moved(offset) => { flow-area.stop-wheel(); flow-area.content-y = -offset; }
                       }
                       }
                       if App.browser-layout == 0: Rectangle {

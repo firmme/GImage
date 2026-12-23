@@ -3,6 +3,7 @@ use crate::Placement;
 use super::browser::GridItem;
 use gimage_core::BrowserLayout;
 
+#[derive(Clone, Copy, PartialEq)]
 struct FlowMetrics {
     width: f32,
     card: f32,
@@ -15,10 +16,17 @@ struct FlowMetrics {
 #[derive(Default)]
 pub(in crate::ui) struct Flow {
     tiles: Vec<Placement>,
+    metrics: Option<FlowMetrics>,
+    layout: Option<BrowserLayout>,
+    column_tops: Vec<f32>,
+    committed: usize,
+    asset_ids: Vec<i64>,
     // Tops are monotone, bottoms need not be (a tall portrait can span many cards).
     max_bottom: Vec<f32>,
     pub(in crate::ui) visible: Vec<usize>,
     pub(in crate::ui) nearby: Vec<usize>,
+    scratch_visible: Vec<usize>,
+    scratch_nearby: Vec<usize>,
     size: (f32, f32),
     label: f32,
     placements: Rc<PlacementModel>,
@@ -149,7 +157,8 @@ fn update_placements(model: &PlacementModel, tiles: &[Placement], folders: usize
 
 impl Flow {
     // Wait for a quiet interval so a burst of cache hits produces one reflow.
-    pub(in crate::ui) fn defer_reflow(&mut self) {
+    pub(in crate::ui) fn defer_reflow(&mut self, index: usize) {
+        if self.metrics.is_some_and(|m| index + m.folders < self.committed) { return; }
         self.pending = Some(Instant::now() + Duration::from_millis(260));
     }
 
@@ -165,75 +174,96 @@ impl Flow {
         }
     }
 
+    fn place(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        let m = self.metrics.unwrap();
+        let slot = self.tiles.len();
+        let row = slot / m.columns;
+        let col = (slot % m.columns).saturating_sub(m.folders.saturating_sub(row * m.columns));
+        self.tiles.push(Placement { slot: slot as i32, row: row as i32, col: col as i32, x, y, w, h });
+        self.max_bottom.push(self.max_bottom.last().copied().unwrap_or(0.).max(y + h));
+    }
+
     fn build(layout: BrowserLayout, metrics: FlowMetrics, ratios: &[f32]) -> Self {
         let FlowMetrics { width, card, columns, folders, gap, label } = metrics;
         let mut flow = Self {
-            size: (width, card),
-            label,
+            size: (width, card), label, metrics: Some(metrics), layout: Some(layout),
             ..Default::default()
-        };
-        let mut place = |x, y, w, h| {
-            let slot = flow.tiles.len();
-            let row = slot / columns;
-            let col = (slot % columns).saturating_sub(folders.saturating_sub(row * columns));
-            flow.tiles.push(Placement {
-                slot: slot as i32,
-                row: row as i32,
-                col: col as i32,
-                x,
-                y,
-                w,
-                h,
-            });
-            flow.max_bottom
-                .push(flow.max_bottom.last().copied().unwrap_or(0.).max(y + h));
         };
         let stride = card * 0.74 + 1. + label + gap;
         for i in 0..folders {
-            place(
-                (i % columns) as f32 * (card + gap),
-                (i / columns) as f32 * stride,
-                card,
-                stride - gap,
-            );
+            flow.place((i % columns) as f32 * (card + gap), (i / columns) as f32 * stride, card, stride - gap);
         }
-        let mut y = folders.div_ceil(columns) as f32 * stride;
-        if layout == BrowserLayout::Masonry {
+        flow.column_tops = vec![folders.div_ceil(columns) as f32 * stride; columns];
+        flow.append(ratios);
+        flow
+    }
+
+    // A short final justified row stays as published; new pages start a new row.
+    fn append(&mut self, ratios: &[f32]) {
+        let FlowMetrics { width, card, columns, gap, label, .. } = self.metrics.unwrap();
+        if self.layout == Some(BrowserLayout::Masonry) {
             let w = ((width + gap) / columns as f32 - gap).max(1.);
-            let mut tops = vec![y; columns];
-            for ratio in ratios {
-                let (i, top) = tops
-                    .iter_mut()
-                    .enumerate()
-                    .min_by(|a, b| a.1.total_cmp(b.1))
-                    .unwrap();
+            for &ratio in ratios {
+                let (i, &top) = self.column_tops.iter().enumerate()
+                    .min_by(|a, b| a.1.total_cmp(b.1)).unwrap();
                 let h = w / ratio + label;
-                place(i as f32 * (w + gap), *top, w, h);
-                *top += h + gap;
+                self.place(i as f32 * (w + gap), top, w, h);
+                self.column_tops[i] += h + gap;
             }
         } else {
-            let target = card;
+            let mut y = self.column_tops[0];
             let mut start = 0;
             let mut sum = 0.;
             for (i, r) in ratios.iter().enumerate() {
                 sum += r;
                 let room = width - gap * (i - start) as f32;
-                if sum * target < room && room > gap && i + 1 < ratios.len() {
-                    continue;
-                }
-                let height = (room / sum).min(target);
+                if sum * card < room && room > gap && i + 1 < ratios.len() { continue; }
+                let height = (room / sum).min(card);
                 let mut x = 0.;
                 for ratio in &ratios[start..=i] {
                     let w = ratio * height;
-                    place(x, y, w, height + label);
+                    self.place(x, y, w, height + label);
                     x += w + gap;
                 }
                 y += height + label + gap;
                 start = i + 1;
                 sum = 0.;
             }
+            self.column_tops[0] = y;
         }
-        flow
+    }
+
+    // Freeze the geometry of all cards ever mounted in this browsing session.
+    fn commit_through(&mut self, end: usize) {
+        self.committed = self.committed.max(end.min(self.tiles.len()));
+        if self.layout == Some(BrowserLayout::Justified) && self.committed > 0 {
+            let y = self.tiles[self.committed - 1].y;
+            while self.committed < self.tiles.len() && self.tiles[self.committed].y == y {
+                self.committed += 1;
+            }
+        }
+    }
+
+    fn reflow_tail(&mut self, ratios: &[f32]) {
+        let m = self.metrics.unwrap();
+        let cut = self.committed.max(m.folders).min(self.tiles.len());
+        self.tiles.truncate(cut);
+        self.max_bottom.truncate(cut);
+        let stride = m.card * 0.74 + 1. + m.label + m.gap;
+        self.column_tops.fill(m.folders.div_ceil(m.columns) as f32 * stride);
+        if self.layout == Some(BrowserLayout::Masonry) {
+            let w = ((m.width + m.gap) / m.columns as f32 - m.gap).max(1.);
+            for p in &self.tiles[m.folders..] {
+                let col = (p.x / (w + m.gap)).round() as usize;
+                self.column_tops[col.min(m.columns - 1)] = p.y + p.h + m.gap;
+            }
+        } else if cut > m.folders {
+            let p = &self.tiles[cut - 1];
+            self.column_tops[0] = p.y + p.h + m.gap;
+        }
+        self.append(&ratios[cut - m.folders..]);
+        self.pending = None;
+        self.mount_window = None;
     }
 
     pub(super) fn edge(&self, slot: usize) -> Option<f32> {
@@ -308,6 +338,12 @@ impl Flow {
         }
         best.map(|(_, _, _, idx)| idx)
     }
+}
+
+fn layout_ratio(entry: &Entry) -> f32 {
+    let (w, h) = oriented_dimensions(&entry.meta);
+    let ratio = if w > 0 && h > 0 { w as f32 / h as f32 } else { entry.ratio.unwrap_or(1.) };
+    ratio.clamp(0.05, 20.)
 }
 
 impl UiState {
@@ -386,6 +422,20 @@ impl UiState {
         }
     }
 
+    pub(in crate::ui) fn flow_geometry_matches(&self) -> bool {
+        let app = self.ui.global::<App>();
+        let width = app.get_file_grid_width();
+        let card = app.get_card_size().min(width).max(1.);
+        let folders = app.get_file_grid_prefix() as usize;
+        let flow = &self.browser.flow;
+        self.browser.rows_columns == self.browser.columns.max(1) && self.browser.rows_folders == folders
+            && flow.layout == Some(self.core.settings.read().browser_layout)
+            && flow.tiles.len() == folders + self.browser.entries.len()
+            && flow.metrics.is_some_and(|m| (m.width - width).abs() < 0.5
+                && (m.card - card).abs() < 0.5 && m.columns == self.browser.columns.max(1)
+                && m.folders == folders && m.gap == app.get_card_gap() && m.label == app.get_label_height())
+    }
+
     pub(in crate::ui) fn rebuild_flow(&mut self) {
         let app = self.ui.global::<App>();
         let layout = self.core.settings.read().browser_layout;
@@ -404,39 +454,28 @@ impl UiState {
             return;
         }
         if width <= 1. { return; }
-        let ratios: Vec<_> = self
-            .browser
-            .entries
-            .iter()
-            .map(|entry| {
-                let (w, h) = oriented_dimensions(&entry.meta);
-                if w > 0 && h > 0 {
-                    w as f32 / h as f32
-                } else {
-                    entry.ratio.unwrap_or(1.)
-                }
-            })
-            .collect();
         let card = app.get_card_size().min(app.get_file_grid_width()).max(1.);
-        let columns = self.browser.columns.max(1);
+        let columns = self.browser.rows_columns.max(1);
         let folders = app.get_file_grid_prefix() as usize;
+        let metrics = FlowMetrics { width, card, columns, folders, gap: app.get_card_gap(), label: app.get_label_height() };
         let previous = &self.browser.flow;
         let initial = previous.tiles.is_empty();
-        // Hold a visible tile's top edge when late dimensions change.
+        // Keep established geometry during redundant model rebuilds whenever
+        // the layout and ordered identity prefix are unchanged.
+        if !initial && previous.layout == Some(layout) && previous.metrics == Some(metrics)
+            && previous.tiles.len() == previous.asset_ids.len() + folders
+            && !previous.asset_ids.is_empty()
+            && previous.asset_ids.len() <= self.browser.entries.len()
+            && previous.asset_ids.iter().zip(&self.browser.entries).all(|(&id, e)| id == e.meta.id) {
+            let offset = previous.asset_ids.len();
+            self.append_flow(offset);
+            return;
+        }
+        let ratios: Vec<_> = self.browser.entries.iter().map(layout_ratio).collect();
         let anchor = previous.pending.and_then(|_| self.flow_scroll_anchor());
         let anchor = anchor.and_then(|(item, inside)| self.grid_index(&item, false).map(|slot| (slot, inside)));
-        let mut next = Flow::build(
-            layout,
-            FlowMetrics {
-                width,
-                card,
-                columns,
-                folders,
-                gap: app.get_card_gap(),
-                label: app.get_label_height(),
-            },
-            &ratios,
-        );
+        let mut next = Flow::build(layout, metrics, &ratios);
+        next.asset_ids = self.browser.entries.iter().map(|entry| entry.meta.id).collect();
         next.placements = Rc::clone(&previous.placements);
         next.resident = std::mem::take(&mut self.browser.flow.resident);
         next.first_paint = if initial {
@@ -461,6 +500,32 @@ impl UiState {
         self.flow_viewport();
     }
 
+    pub(in crate::ui) fn append_flow(&mut self, offset: usize) {
+        let app = self.ui.global::<App>();
+        let folders = app.get_file_grid_prefix() as usize;
+        if self.browser.flow.asset_ids.len() == self.browser.entries.len()
+            && self.browser.flow.tiles.len() == self.browser.entries.len() + folders {
+            self.flow_viewport();
+            return;
+        }
+        if self.browser.flow.metrics.is_none_or(|m| m.folders != folders)
+            || self.browser.flow.tiles.len() != offset + folders || self.browser.flow.asset_ids.len() != offset {
+            self.rebuild_flow();
+            return;
+        }
+        let ratios: Vec<_> = self.browser.entries[offset..].iter().map(layout_ratio).collect();
+        self.browser.flow.append(&ratios);
+        self.browser.flow.asset_ids.extend(self.browser.entries[offset..].iter().map(|entry| entry.meta.id));
+        self.browser.flow.mount_window = None;
+        self.publish_flow_extent();
+        self.flow_viewport();
+    }
+
+    fn publish_flow_extent(&self) {
+        let app = self.ui.global::<App>();
+        app.set_flow_height(self.browser.flow.max_bottom.last().copied().unwrap_or(0.) + app.get_card_gap());
+    }
+
     pub(in crate::ui) fn tick_flow(&mut self, now: Instant) {
         if self.page != 0 || self.browser.entries.is_empty() { return; }
         let flow = &self.browser.flow;
@@ -471,7 +536,10 @@ impl UiState {
         });
         let scroll_idle = flow.last_scroll.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_millis(170));
         if (initial_due || (scroll_idle && flow.pending.is_some_and(|due| now >= due))) && flow.pending.is_some() {
-            self.rebuild_flow();
+            let ratios: Vec<_> = self.browser.entries.iter().map(layout_ratio).collect();
+            self.browser.flow.reflow_tail(&ratios);
+            self.publish_flow_extent();
+            self.flow_viewport();
         } else if initial_due {
             self.flow_viewport();
         }
@@ -499,8 +567,10 @@ impl UiState {
         }
         let bottom = top + app.get_file_grid_height().max(1.);
         let folders = app.get_file_grid_prefix() as usize;
-        let mut visible = Vec::new();
-        let mut nearby = Vec::new();
+        let mut visible = std::mem::take(&mut flow.scratch_visible);
+        let mut nearby = std::mem::take(&mut flow.scratch_nearby);
+        visible.clear();
+        nearby.clear();
         let mut folder_range = folders..folders;
         for p in flow.intersecting(top - flow.size.1, bottom + flow.size.1) {
             let slot = p.slot as usize;
@@ -531,6 +601,7 @@ impl UiState {
             let resident = tiles.iter()
                 .filter_map(|tile| (tile.slot as usize).checked_sub(folders))
                 .collect();
+            if let Some(last) = tiles.last() { flow.commit_through(last.slot as usize + 1); }
             update_placements(&flow.placements, &tiles, folders);
             flow.mount_window = Some((low, high));
             std::mem::replace(&mut flow.resident, resident)
@@ -539,8 +610,8 @@ impl UiState {
         };
 
         let changed = flow.visible != visible || flow.nearby != nearby;
-        flow.visible = visible;
-        flow.nearby = nearby;
+        flow.scratch_visible = std::mem::replace(&mut flow.visible, visible);
+        flow.scratch_nearby = std::mem::replace(&mut flow.nearby, nearby);
         for i in old {
             if self.browser.selected_index != Some(i)
                 && self.browser.flow.resident.binary_search(&i).is_err()
@@ -562,6 +633,52 @@ impl UiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_ratios_and_pagination_preserve_every_mounted_card() {
+        let metrics = FlowMetrics { width: 920., card: 176., columns: 5, folders: 3, gap: 8., label: 27. };
+        for layout in [BrowserLayout::Masonry, BrowserLayout::Justified] {
+            let mut ratios = vec![1.; 300];
+            let mut flow = Flow::build(layout, metrics, &ratios);
+            flow.commit_through(53);
+            let fixed = flow.tiles[..flow.committed].to_vec();
+            for (i, ratio) in ratios.iter_mut().enumerate() { *ratio = [0.4, 2.5, 1.2][i % 3]; }
+            flow.reflow_tail(&ratios);
+            assert_eq!(&flow.tiles[..fixed.len()], fixed.as_slice());
+            assert!(flow.tiles[fixed.len()..].iter().any(|p| (p.w / (p.h - metrics.label) - 1.).abs() > 0.1));
+            let previous = flow.tiles.clone();
+            flow.append(&ratios);
+            assert_eq!(&flow.tiles[..previous.len()], previous.as_slice());
+            assert!(flow.tiles.windows(2).all(|w| w[0].y <= w[1].y));
+            assert!(flow.max_bottom.windows(2).all(|w| w[0] <= w[1]));
+            for i in (0..flow.tiles.len()).step_by(17) {
+                let p = &flow.tiles[i];
+                assert!(flow.intersecting(p.y, p.y + 1.).any(|t| t.slot == p.slot));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "timing benchmark, run explicitly in release mode"]
+    fn benchmark_incremental_pages() {
+        let metrics = FlowMetrics { width: 920., card: 176., columns: 5, folders: 3, gap: 8., label: 27. };
+        let ratios: Vec<_> = (0..30000).map(|i| [0.45, 1., 1.8, 2.2][i % 4]).collect();
+        for layout in [BrowserLayout::Masonry, BrowserLayout::Justified] {
+            let start = Instant::now();
+            for n in (300..=ratios.len()).step_by(300) {
+                std::hint::black_box(Flow::build(layout, metrics, &ratios[..n]));
+            }
+            let old = start.elapsed();
+            let start = Instant::now();
+            let mut flow = Flow::build(layout, metrics, &ratios[..300]);
+            for page in ratios[300..].chunks(300) { flow.append(page); }
+            std::hint::black_box(&flow);
+            let new = start.elapsed();
+            println!("{layout:?}: 100 pages/30k cards, full rebuild {old:?}, incremental {new:?}");
+            assert_eq!(flow.tiles.len(), ratios.len() + metrics.folders);
+            assert!(new < old);
+        }
+    }
 
     #[test]
     fn buffered_scroll_covers_viewport_without_repeated_model_updates() {

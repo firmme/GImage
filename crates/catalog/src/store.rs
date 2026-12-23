@@ -991,6 +991,40 @@ impl Catalog {
         Ok(updated != 0)
     }
 
+    /// Persist pre-publication page metadata in one short transaction.
+    /// Keep the source format and availability unchanged, and never apply a
+    /// result to a different file version or a now-missing catalog row.
+    pub fn update_page_dimensions<'a>(
+        &mut self, rows: impl IntoIterator<Item = &'a ImageMeta>,
+    ) -> Result<Vec<bool>, CatalogError> {
+        let tx = self.conn.transaction()?;
+        let mut updated = Vec::new();
+        {
+            let mut statement = tx.prepare_cached(
+                "UPDATE images SET width = ?1, height = ?2, orientation = ?3
+                 WHERE id = ?4 AND canonical_path = ?5 AND file_size = ?6 AND mtime_ns = ?7
+                 AND missing = 0",
+            )?;
+            for row in rows {
+                let (Some(width), Some(height)) = (row.width, row.height) else {
+                    updated.push(false);
+                    continue;
+                };
+                if width == 0 || height == 0 || !(1..=8).contains(&row.orientation) {
+                    updated.push(false);
+                    continue;
+                }
+                updated.push(statement.execute(params![
+                    i64::from(width), i64::from(height), i64::from(row.orientation),
+                    row.id, path_to_string(&row.path)?,
+                    i64::try_from(row.size_bytes).unwrap_or(i64::MAX), row.modified_ns,
+                ])? != 0);
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
     /// Update file version and probed dimensions immediately after saving edits in-place.
     pub fn update_saved_image(
         &self, id: i64, path: &Path, version: (u64, SystemTime), info: &ImageInfo,
@@ -2694,6 +2728,28 @@ mod tests {
         let reloaded = catalog.image_at_path(&moved_canonical).unwrap().unwrap();
         assert_eq!(reloaded.id, id);
         assert!(reloaded.favorite);
+    }
+
+    #[test]
+    fn wal_reader_can_query_while_writer_holds_an_uncommitted_transaction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("wal-concurrent.sqlite3");
+        let mut writer = Catalog::open(&db).unwrap();
+        let root = tmp.path().join("photos");
+        fs::create_dir_all(&root).unwrap();
+        let shot = root.join("shot.jpg");
+        write_file(&shot, 42);
+        let (folder_id, _) = index_folder(&mut writer, &root);
+        let reader = Catalog::open_reader(&db).unwrap();
+        let tx = writer.conn.transaction().unwrap();
+        tx.execute("UPDATE images SET missing=1 WHERE folder_id=?1", [folder_id]).unwrap();
+        let start = std::time::Instant::now();
+        for _ in 0..1000 {
+            assert_eq!(reader.count_images(folder_id, &ImageFilter::default()).unwrap(), 1);
+        }
+        eprintln!("1000 actual WAL reader queries during an uncommitted writer: {:?}", start.elapsed());
+        tx.commit().unwrap();
+        assert_eq!(reader.count_images(folder_id, &ImageFilter::default()).unwrap(), 0);
     }
 
     #[test]

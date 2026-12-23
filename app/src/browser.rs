@@ -137,6 +137,8 @@ pub(super) struct BrowserState {
     pub(super) loaded: u32,
     pub(super) loading_more: bool,
     pub(super) columns: usize,
+    rows_columns: usize,
+    rows_folders: usize,
     pub(super) flow: flow::Flow,
     pub(super) visible_rows: Range<usize>,
     pub(super) selected: Option<i64>,
@@ -181,6 +183,8 @@ impl BrowserState {
             loaded: 0,
             loading_more: false,
             columns: 4,
+            rows_columns: 4,
+            rows_folders: 0,
             flow: flow::Flow::default(),
             visible_rows: 0..0,
             selected: None,
@@ -404,7 +408,11 @@ impl UiState {
         self.request_visible_thumbnails();
     }
 
-    pub(super) fn rebuild_rows(&mut self) {
+    pub(super) fn rebuild_rows(&mut self) { self.rebuild_rows_inner(false); }
+
+    pub(super) fn rebuild_rows_preserving_flow(&mut self) { self.rebuild_rows_inner(true); }
+
+    fn rebuild_rows_inner(&mut self, preserve_flow: bool) {
         let columns = self.browser.columns.max(1);
         let app = self.ui.global::<App>();
         let folder_count = if self.browser.entries.is_empty() || app.get_show_descendants() || app.get_search_active() {
@@ -447,9 +455,48 @@ impl UiState {
                 cells: ModelRc::new(VecModel::from(cells)),
             });
         }
+        self.browser.rows_columns = columns;
+        self.browser.rows_folders = folder_count;
         self.browser.rows.set_vec(rows);
         app.set_file_grid_prefix(folder_count as i32);
-        self.rebuild_flow();
+        if preserve_flow && is_flow && self.flow_geometry_matches() && !self.browser.flow.resident.is_empty() {
+            // Metadata may improve unmounted cards, but reloading the same
+            // ordered files never changes already displayed rectangles.
+            self.browser.flow.defer_reflow(self.browser.flow.resident.last().copied().unwrap_or(0) + 1);
+            self.request_visible_thumbnails();
+        } else { self.rebuild_flow(); }
+    }
+
+    // Preserve existing row models; only the partial last row and new rows change.
+    pub(super) fn append_rows(&mut self, offset: usize) {
+        let app = self.ui.global::<App>();
+        let columns = self.browser.columns.max(1);
+        let folders = app.get_file_grid_prefix() as usize;
+        let first_row = (offset + folders) / columns;
+        if offset == 0 || first_row > self.browser.rows.row_count()
+            || self.browser.rows_columns != columns || self.browser.rows_folders != folders {
+            self.rebuild_rows();
+            return;
+        }
+        for (index, entry) in self.browser.entries.iter_mut().enumerate().skip(offset) {
+            let slot = index + folders;
+            entry.row = slot / columns;
+            entry.col = slot % columns - folders.saturating_sub(entry.row * columns);
+            self.browser.entry_by_id.insert(entry.meta.id, index);
+            if self.browser.selected == Some(entry.meta.id) { self.browser.selected_index = Some(index); }
+        }
+        let hidden = self.core.settings.read().hidden_assets.clone();
+        for row in first_row..(self.browser.entries.len() + folders).div_ceil(columns) {
+            let start = (row * columns).saturating_sub(folders);
+            let end = ((row + 1) * columns).saturating_sub(folders).min(self.browser.entries.len());
+            let cells = self.browser.entries[start..end].iter()
+                .map(|entry| self.cell_for_with_hidden(entry, &hidden)).collect::<Vec<_>>();
+            let item = GridRow { cells: ModelRc::new(VecModel::from(cells)) };
+            if row < self.browser.rows.row_count() { self.browser.rows.set_row_data(row, item); }
+            else { self.browser.rows.push(item); }
+        }
+        if app.get_browser_layout() != 0 { self.append_flow(offset); }
+        else { self.request_visible_thumbnails(); }
     }
 
     pub(super) fn refresh_row(&mut self, entry_index: usize) {
@@ -725,9 +772,9 @@ impl UiState {
         });
         if let Some((quality, image)) = cached {
             if entry.remember_ratio(image.width(), image.height()) && self.ui.global::<App>().get_browser_layout() != 0 {
-                self.browser.flow.defer_reflow();
+                self.browser.flow.defer_reflow(index);
             }
-            if !prefetch {
+            if !prefetch || (app.get_browser_layout() != 0 && self.browser.flow.resident.binary_search(&index).is_ok()) {
                 let image = to_slint_image(&image);
                 if self.browser.selected == Some(entry.meta.id) {
                     self.ui.global::<App>().set_sel_thumb(image.clone());
@@ -753,7 +800,7 @@ impl UiState {
 
     pub(super) fn thumbnail_visible(&self, index: usize) -> bool {
         if self.ui.global::<App>().get_browser_layout() != 0 {
-            self.browser.flow.visible.binary_search(&index).is_ok()
+            self.browser.flow.resident.binary_search(&index).is_ok() || self.browser.flow.visible.binary_search(&index).is_ok()
         } else {
             self.thumbnail_rows().contains(&self.browser.entries[index].row)
         }

@@ -555,14 +555,7 @@ impl UiState {
         self.tick_task_status(now);
         // Keep pending changes while the user is previewing or editing, or
         // while a scan is already reconciling the folder.
-        if self.page == 0
-            && !self.browser.query_pending
-            && !self.browser.loading_more
-            && self.browser.pending_reload.is_none()
-            && !self.app().get_scanning()
-            && !self.app().get_export_open()
-            && !self.app().get_confirm_open()
-        {
+        if self.folder_refresh_allowed() {
             let changed = self.core.folder_watch.try_lock().and_then(|watch| {
                 watch.as_ref().and_then(|watch| watch.take_due(self.generation, now))
             });
@@ -594,8 +587,18 @@ impl UiState {
             && now >= due
         {
             self.browser.pending_columns = None;
-            self.rebuild_rows();
+            if self.app().get_browser_layout() == 0 || !self.flow_geometry_matches() { self.rebuild_rows(); }
         }
+    }
+
+    fn folder_refresh_allowed(&self) -> bool {
+        self.page == 0
+            && !self.browser.query_pending
+            && !self.browser.loading_more
+            && self.browser.pending_reload.is_none()
+            && !self.app().get_scanning()
+            && !self.app().get_export_open()
+            && !self.app().get_confirm_open()
     }
 
     pub fn next_tick_delay(&self, now: Instant) -> Option<Duration> {
@@ -623,7 +626,14 @@ impl UiState {
                 let watch_due = self.core.folder_watch.try_lock().and_then(|watch| {
                     watch.as_ref().and_then(|watch| watch.next_due(self.generation))
                 });
-                consider(watch_due);
+                // A due watch blocked by scanning or a modal must not
+                // create an endless 4 ms deadline loop. UI-only modal
+                // dismissals may not emit a Rust action, so retry gently.
+                consider(watch_due.map(|due| if self.folder_refresh_allowed() {
+                    due
+                } else {
+                    due.max(now + Duration::from_millis(250))
+                }));
             }
         }
         if self.page == 1 {
@@ -788,7 +798,7 @@ impl UiState {
                                 if self.ui.global::<App>().get_browser_layout() != 0
                                     && (entry.meta.width != Some(info.width) || entry.meta.height != Some(info.height)
                                         || entry.meta.orientation != info.orientation) {
-                                    self.browser.flow.defer_reflow();
+                                    self.browser.flow.defer_reflow(index);
                                 }
                                 entry.meta.size_bytes = new_version.0;
                                 entry.meta.modified_ns = modified_ns;
@@ -982,6 +992,12 @@ impl UiState {
                 };
                 let unchanged = offset == 0 && prefix == app.get_file_grid_prefix()
                     && self.browser.entries.iter().map(|entry| &entry.meta).eq(&items);
+                let geometry_unchanged = offset == 0 && prefix == app.get_file_grid_prefix()
+                    && self.browser.entries.len() == items.len()
+                    && self.browser.entries.iter().zip(&items).all(|(entry, meta)| {
+                        entry.meta.id == meta.id && entry.meta.path == meta.path
+                            && entry.meta.modified_ns == meta.modified_ns && entry.meta.size_bytes == meta.size_bytes
+                    });
                 let refresh_anchor = if offset == 0 {
                     self.browser.refreshed_flow_anchor.take()
                         .filter(|(g, _)| *g == generation).map(|(_, anchor)| anchor)
@@ -1002,7 +1018,9 @@ impl UiState {
                             .map_or((None, 0, None, None, 0), |entry| (entry.thumb, entry.state, entry.error, entry.ratio, entry.thumb_px));
                         self.browser.entries.push(Entry { meta, thumb, thumb_px, ratio, state, error, row: 0, col: 0 });
                     }
-                    self.rebuild_rows();
+                    if offset > 0 && prefix == app.get_file_grid_prefix() { self.append_rows(offset as usize); }
+                    else if geometry_unchanged { self.rebuild_rows_preserving_flow(); }
+                    else { self.rebuild_rows(); }
                     self.restore_flow_anchor(refresh_anchor);
                     if offset == 0 && self.page == 0
                         && let Some(id) = self.browser.selected
@@ -1085,7 +1103,7 @@ impl UiState {
                     if let Ok(image) = &result
                         && self.browser.entries[index].remember_ratio(image.width(), image.height())
                         && self.ui.global::<App>().get_browser_layout() != 0 {
-                        self.browser.flow.defer_reflow();
+                        self.browser.flow.defer_reflow(index);
                     }
                     if self.page != 0 || (!selected && !self.thumbnail_visible(index)) {
                         continue;
@@ -1116,7 +1134,8 @@ impl UiState {
                     (self.edit.base_width, self.edit.base_height) = info.oriented_size();
                     self.sync_edit_size_info();
                 }
-                if let Some(entry) = self.browser.entries.iter_mut().find(|entry| entry.meta.id == id) {
+                if let Some(index) = self.entry_index(id) {
+                    let entry = &mut self.browser.entries[index];
                     if entry.meta.path != path || entry.meta.size_bytes != version.0
                         || entry.meta.modified_ns != gimage_catalog::scan::system_time_ns(Some(version.1)) {
                         return;
@@ -1124,7 +1143,7 @@ impl UiState {
                     if self.ui.global::<App>().get_browser_layout() != 0
                         && (entry.meta.width != Some(info.width) || entry.meta.height != Some(info.height)
                             || entry.meta.orientation != info.orientation) {
-                        self.browser.flow.defer_reflow();
+                        self.browser.flow.defer_reflow(index);
                     }
                     entry.meta.width = Some(info.width);
                     entry.meta.height = Some(info.height);
@@ -2307,6 +2326,28 @@ mod update_dialog_tests {
     }
 
     #[test]
+    fn overdue_folder_watch_does_not_spin_while_modal_or_scan_blocks_refresh() {
+        let (temp, core, ui, mut state, _queue) = browser_fixture();
+        let app = ui.global::<App>();
+        let watch = crate::folder_watch::FolderWatch::new(temp.path(), 1, state.generation).unwrap();
+        let now = Instant::now();
+        watch.mark_pending_at(now - Duration::from_secs(2));
+        *core.folder_watch.lock() = Some(watch);
+        state.page = 0;
+        for blocked in [0, 1, 2] {
+            app.set_scanning(blocked == 0);
+            app.set_export_open(blocked == 1);
+            app.set_confirm_open(blocked == 2);
+            assert!(!state.folder_refresh_allowed());
+            assert!(state.next_tick_delay(now).unwrap() >= Duration::from_millis(200));
+        }
+        app.set_scanning(false);
+        app.set_export_open(false);
+        app.set_confirm_open(false);
+        assert_eq!(state.next_tick_delay(now), Some(Duration::ZERO));
+    }
+
+    #[test]
     fn unindexed_files_have_no_editor_draft_and_active_jobs_guard_exit() {
         let (_temp, core, ui, mut state, _queue) = browser_fixture();
         assert!(state.draft_for(-1).is_none());
@@ -2482,23 +2523,31 @@ mod update_dialog_tests {
                 input.handle(&ui, 1., &NativeEvent::CursorMoved {
                     device_id, position: (position.x as f64, position.y as f64).into(),
                 });
+                let mut samples = Vec::new();
                 for delta in [-1.0_f32, -1., 1.] {
                     let before = app.get_file_grid_scroll();
                     let handled = input.handle(&ui, 1., &NativeEvent::MouseWheel {
-                        device_id,
-                        delta: MouseScrollDelta::LineDelta(0., delta),
+                        device_id, delta: MouseScrollDelta::LineDelta(0., delta),
                         phase: TouchPhase::Moved,
                     });
                     assert_eq!(handled, layout != BrowserLayout::Grid);
                     if handled {
+                        for _ in 0..12 {
+                            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(12));
+                            samples.push(app.get_file_grid_scroll());
+                        }
                         let after = app.get_file_grid_scroll();
-                        assert!((after - before - delta * 60.).abs() < 0.1,
-                            "{layout:?}: wheel moved {} px instead of {} px immediately", after - before, delta * 60.);
+                        assert!((after - before - delta * 60.).abs() < 1.1,
+                            "{layout:?}: wheel moved {} px instead of {}", after - before, delta * 60.);
                     }
+                }
+                if layout != BrowserLayout::Grid {
+                    assert!(samples.windows(2).filter(|w| (w[0]-w[1]).abs() > 0.5).count() > 9,
+                        "wheel should animate across separate ticks: {samples:?}");
                 }
                 let offset = app.get_file_grid_scroll();
                 i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
-                assert!((app.get_file_grid_scroll() - offset).abs() < 0.1,
+                assert!((app.get_file_grid_scroll() - offset).abs() < 1.1,
                     "{layout:?}: motion continued after the last wheel event");
                 #[cfg(windows)]
                 assert!(!input.handle(&ui, 1., &NativeEvent::MouseWheel {
@@ -2509,7 +2558,7 @@ mod update_dialog_tests {
                 #[cfg(target_os = "macos")]
                 {
                     // Phaseless PixelDelta (third-party mouse smooth-scroll drivers)
-                    // should also scroll immediately in flow layouts.
+                    // should also animate in flow layouts.
                     let before = app.get_file_grid_scroll();
                     let handled = input.handle(&ui, 2., &NativeEvent::MouseWheel {
                         device_id,
@@ -2518,8 +2567,9 @@ mod update_dialog_tests {
                     });
                     assert_eq!(handled, layout != BrowserLayout::Grid);
                     if handled {
+                        for _ in 0..12 { i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(12)); }
                         let after = app.get_file_grid_scroll();
-                        assert!((after - before - -20.).abs() < 0.1,
+                        assert!((after - before - -20.).abs() < 1.1,
                             "{layout:?}: phaseless pixel wheel moved {} px instead of -20 px", after - before);
                     }
                     // Phased trackpad gestures (Started -> Moved -> Ended) must keep
@@ -2554,6 +2604,207 @@ mod update_dialog_tests {
                 })
             });
         }
+    }
+
+    #[test]
+    fn flow_late_probe_and_page_append_keep_mounted_geometry() {
+        use gimage_core::BrowserLayout;
+        let (temp, core, ui, mut state, queue) = browser_fixture();
+        let app = ui.global::<App>();
+        for layout in [BrowserLayout::Masonry, BrowserLayout::Justified] {
+            let gallery = temp.path().join(format!("pages-{layout:?}"));
+            std::fs::create_dir(&gallery).unwrap();
+            for i in 0..340 {
+                let (w,h) = [(32,18),(18,32),(24,24)][i % 3];
+                image::RgbaImage::from_pixel(w,h,image::Rgba([40,60,90,255]))
+                    .save(gallery.join(format!("{i:03}.png"))).unwrap();
+            }
+            let mut settings = core.settings_snapshot();
+            settings.browser_layout = layout;
+            core.update_settings(settings);
+            app.set_browser_layout(layout as i32);
+            state.open_folder_visit(gallery.clone(), false, false);
+            browser_wait(&mut state, &queue, Duration::from_secs(8), |s| {
+                s.browser.entries.len() == 300 && app.get_placements().row_count() > 0 && !app.get_scanning()
+                    && s.browser.pending_columns.is_none()
+            });
+            let placements = app.get_placements();
+            let initial = placements.iter().collect::<Vec<_>>();
+            let meta = state.browser.entries[0].meta.clone();
+            let version = crate::util::file_version(&meta.path).unwrap();
+            core.emit(AppEvent::ProbeReady {
+                id: meta.id, path: meta.path, version,
+                info: gimage_core::ImageInfo { width: 10, height: 40, orientation: 1,
+                    has_alpha: true, format: gimage_core::ImageFormat::Png, animated: false, frames: 1 },
+            });
+            browser_wait(&mut state, &queue, Duration::from_secs(3), |s| s.browser.entries[0].meta.height == Some(40));
+            // Allow old debounce to fire; mounted cards must remain fixed.
+            std::thread::sleep(Duration::from_millis(310));
+            browser_wait(&mut state, &queue, Duration::from_secs(3), |_| true);
+            assert_eq!(placements.iter().collect::<Vec<_>>(), initial);
+            let old_rows = state.browser.rows.row_data(0).unwrap().cells;
+            state.load_more();
+            browser_wait(&mut state, &queue, Duration::from_secs(8), |s| s.browser.entries.len() == 340);
+            assert_eq!(placements, app.get_placements());
+            assert_eq!(placements.iter().collect::<Vec<_>>(), initial);
+            assert_eq!(old_rows, state.browser.rows.row_data(0).unwrap().cells);
+        }
+    }
+
+    // Run separately with a real Winit renderer, never with the mock UI backend.
+    // GIMAGE_BENCH_CORPUS points to an existing mixed-media directory. The
+    // optional legacy mode reproduces the old immediate 60px wheel path.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an active Windows desktop and GIMAGE_BENCH_CORPUS"]
+    fn native_scroll_frame_pacing() {
+        use gimage_core::BrowserLayout;
+        use slint::winit_030::winit::event::{DeviceId, MouseScrollDelta, TouchPhase, WindowEvent as NativeEvent};
+        let path = PathBuf::from(std::env::var_os("GIMAGE_BENCH_CORPUS").expect("benchmark corpus"));
+        let layout = match std::env::var("GIMAGE_BENCH_LAYOUT").as_deref() {
+            Ok("masonry") => BrowserLayout::Masonry,
+            Ok("justified") => BrowserLayout::Justified,
+            _ => BrowserLayout::Grid,
+        };
+        let legacy = std::env::var_os("GIMAGE_BENCH_LEGACY").is_some();
+        let spacing = std::env::var("GIMAGE_BENCH_INTERVAL_MS").ok().and_then(|s|s.parse::<u64>().ok()).unwrap_or(32).clamp(16,120);
+        slint::BackendSelector::new().backend_name("winit".into()).renderer_name("femtovg".into()).select().unwrap();
+        let _apart = crate::native::UiApartment::new().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let (events, event_rx) = crossbeam_channel::unbounded();
+        let (thumbs, thumb_rx) = crossbeam_channel::bounded(8);
+        let (renders, _render_rx) = crossbeam_channel::unbounded();
+        let (probes, probe_rx) = crossbeam_channel::unbounded();
+        let mut settings = Settings::default();
+        settings.browser_layout = layout;
+        settings.card_size_level = 4;
+        settings.thumbnail_px = 320;
+        let profile = std::env::var_os("GIMAGE_BENCH_CACHE_DIR").map(PathBuf::from);
+        let catalog = if let Some(root) = &profile {
+            std::fs::create_dir_all(root).unwrap();
+            gimage_catalog::Catalog::open(&root.join("catalog.sqlite3")).unwrap()
+        } else { gimage_catalog::Catalog::open_in_memory().unwrap() };
+        let cache = profile.as_deref().unwrap_or(temp.path()).join("cache");
+        let core = Arc::new(AppCore::new(
+            Arc::new(gimage_engine::RustImageEngine::new(Default::default())),
+            Arc::new(gimage_cache::ThumbnailCache::new(cache, 24 << 20).unwrap()),
+            catalog, settings,
+            events, event_rx, thumbs, renders, probes, temp.path().to_owned(),
+        ));
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(slint::PhysicalSize::new(1800, 1125));
+        let mut state = UiState::new(Arc::clone(&core), &ui);
+        let queue: ActionQueue = Default::default();
+        wire(&ui, Rc::clone(&queue));
+        let _drag_input = crate::ui::drop_files::wire(&ui, Rc::clone(&queue));
+        crate::thumbnails::spawn_thumbnail_workers(Arc::clone(&core), thumb_rx, 2);
+        crate::thumbnails::spawn_probe_worker(Arc::clone(&core), probe_rx);
+        let frames = Rc::new(RefCell::new(Vec::<(Instant, f32)>::new()));
+        let recording = Rc::new(std::cell::Cell::new(false));
+        let captures = Rc::clone(&frames);
+        let active = Rc::clone(&recording);
+        let weak = ui.as_weak();
+        ui.window().set_rendering_notifier(move |render, _| {
+            if active.get() && matches!(render, slint::RenderingState::AfterRendering)
+                && let Some(ui) = weak.upgrade() {
+                captures.borrow_mut().push((Instant::now(), ui.global::<App>().get_file_grid_scroll()));
+            }
+        }).unwrap();
+        let mut input = crate::ui::drop_files::NavigationInput::default();
+        let begin = Instant::now();
+        state.open_folder_visit(path, false, false);
+        ui.show().unwrap();
+        let timer = slint::Timer::default();
+        let weak = ui.as_weak();
+        let mut phase = 0usize;
+        let mut count = 0usize;
+        let mut next = Instant::now();
+        let mut scroll_begin = Instant::now();
+        let mut initial = Duration::ZERO;
+        let timer_frames = Rc::clone(&frames);
+        let timer_active = Rc::clone(&recording);
+        // Timers are Fn, so own the mutable test driver in a RefCell.
+        let drive = RefCell::new(move || {
+            let ui = weak.upgrade().unwrap();
+            let app = ui.global::<App>();
+            loop {
+                let action = queue.borrow_mut().pop_front();
+                if let Some(action) = action { action(&mut state); } else { break; }
+            }
+            state.tick();
+            let now = Instant::now();
+            if phase == 0 {
+                if now.duration_since(begin) > Duration::from_secs(20) { panic!("native benchmark failed to load corpus"); }
+                let ready = !app.get_scanning() && state.browser.entries.len() >= 300
+                    && state.browser.entries.iter().enumerate().any(|(i,e)| i < 10 && e.thumb.is_some())
+                    && (layout == BrowserLayout::Grid || app.get_placements().row_count() > 0)
+                    && state.browser.pending_columns.is_none();
+                if ready {
+                    initial = now.duration_since(begin);
+                    phase = 1;
+                    count = 0;
+                    next = now;
+                    scroll_begin = now;
+                    timer_frames.borrow_mut().clear();
+                    timer_active.set(true);
+                }
+            } else if phase == 1 && now >= next {
+                if count < 60 {
+                    let position = slint::LogicalPosition::new(app.get_file_grid_x() + app.get_file_grid_width() / 2.,
+                        app.get_file_grid_y() + app.get_file_grid_height() / 2.);
+                    // Feed actual Win32 wheel messages to the benchmark's own
+                    // Winit window. Legacy flow is the old immediate dispatch.
+                    if legacy {
+                        ui.window().dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                            position, delta_x:0., delta_y:-60.,
+                        });
+                    } else if layout == BrowserLayout::Grid {
+                        use windows_sys::Win32::{Foundation::POINT, Graphics::Gdi::ClientToScreen,
+                            UI::WindowsAndMessaging::{PostMessageW, WM_MOUSEMOVE, WM_MOUSEWHEEL}};
+                        let hwnd = crate::transfer::window_hwnd(ui.window()).unwrap().0;
+                        let scale = ui.window().scale_factor();
+                        let pack = |x:i32,y:i32| ((x as u16 as u32) | ((y as u16 as u32)<<16)) as isize;
+                        let mut point = POINT { x:(position.x*scale) as i32,y:(position.y*scale) as i32 };
+                        unsafe {
+                            PostMessageW(hwnd, WM_MOUSEMOVE, 0, pack(point.x,point.y));
+                            ClientToScreen(hwnd, &mut point);
+                            PostMessageW(hwnd, WM_MOUSEWHEEL, ((-120i16 as u16 as u32)<<16) as usize, pack(point.x,point.y));
+                        }
+                    } else {
+                        let device_id = DeviceId::dummy();
+                        let scale = ui.window().scale_factor() as f64;
+                        input.handle(&ui, scale, &NativeEvent::CursorMoved {
+                            device_id, position: ((position.x as f64)*scale, (position.y as f64)*scale).into(),
+                        });
+                        assert!(input.handle(&ui, scale, &NativeEvent::MouseWheel {
+                            device_id, delta: MouseScrollDelta::LineDelta(0., -1.), phase: TouchPhase::Moved,
+                        }));
+                    }
+                    count += 1;
+                    next = scroll_begin + Duration::from_millis(count as u64 * spacing);
+                } else {
+                    next = now + Duration::from_millis(240);
+                    phase = 2;
+                }
+            } else if phase == 2 && now >= next {
+                timer_active.set(false);
+                let f = timer_frames.borrow();
+                let mut intervals: Vec<f64> = f.windows(2).map(|w| w[1].0.duration_since(w[0].0).as_secs_f64()*1000.).collect();
+                intervals.sort_by(f64::total_cmp);
+                let mut steps: Vec<f32> = f.windows(2).map(|w| (w[1].1-w[0].1).abs()).filter(|v| *v > 0.1).collect();
+                steps.sort_by(f32::total_cmp);
+                let percentile = |v:&[f64], p:f64| v.get(((v.len().saturating_sub(1)) as f64*p).round() as usize).copied().unwrap_or(0.);
+                println!("NATIVE {layout:?} legacy={legacy} open={initial:?} frames={} motion_frames={} frame_p50={:.2}ms frame_p95={:.2}ms step_p95={:.2}px offset={:.1}px",
+                    f.len(),steps.len(),percentile(&intervals,0.5),percentile(&intervals,0.95),
+                    steps.get((steps.len().saturating_sub(1) as f32*0.95).round() as usize).copied().unwrap_or(0.),app.get_file_grid_scroll());
+                assert!(f.len() >= 20 && app.get_file_grid_scroll() < -2000., "did not render or scroll sufficiently");
+                slint::quit_event_loop().unwrap();
+                phase = 3;
+            }
+        });
+        timer.start(slint::TimerMode::Repeated, Duration::from_millis(8), move || (drive.borrow_mut())());
+        slint::run_event_loop().unwrap();
+        timer.stop();
     }
 
     #[test]

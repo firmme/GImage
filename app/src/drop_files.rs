@@ -394,6 +394,7 @@ impl NavigationInput {
                 match phase {
                     TouchPhase::Started => {
                         self.wheel_gesture = true;
+                        app.set_flow_wheel_cancel_serial(app.get_flow_wheel_cancel_serial().wrapping_add(1));
                         return false;
                     }
                     TouchPhase::Ended | TouchPhase::Cancelled => {
@@ -442,16 +443,14 @@ impl NavigationInput {
                 {
                     return false;
                 }
-                // Winit wheel ticks without a Started phase are animated by Slint
-                // for 180 ms per event. Use the instant PointerScrolled route for
-                // flow layouts, while phased trackpad/touchpad gestures retain
-                // native scrolling and momentum.
-                window.window().dispatch_event(slint::platform::WindowEvent::PointerScrolled {
-                    position: slint::LogicalPosition::new(x, cursor_y),
-                    delta_x: 0.,
-                    delta_y,
-                });
+                // Use a short retargetable flow animation for mouse wheel ticks;
+                // phased touchpad events still follow Slint's native route.
+                app.set_flow_wheel_delta(app.get_flow_wheel_delta() + delta_y);
+                app.set_flow_wheel_serial(app.get_flow_wheel_serial().wrapping_add(1));
                 return true;
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, .. } => {
+                app.set_flow_wheel_cancel_serial(app.get_flow_wheel_cancel_serial().wrapping_add(1));
             }
             WindowEvent::PinchGesture { .. } | WindowEvent::DoubleTapGesture { .. }
                 if app.get_page() == 1 && !app.get_preview_video() && navigation_ready(window) => {
@@ -903,21 +902,20 @@ impl UiState {
                     let (catalog, id) = Catalog::from_file_list(files, id_offset)
                         .map_err(|error| error.to_string())?;
                     let filter = ImageFilter::default();
-                    let first = catalog
+                    let mut first = catalog
                         .images_page(id, &sort, &filter, 0, actions::PAGE_SIZE)
                         .map_err(|error| error.to_string())?;
-                    Ok((
-                        FolderSession {
-                            id,
-                            path: directory,
-                            generation: 0,
-                            sort,
-                            filter,
-                            total: first.total,
-                            temporary_catalog: Some(Arc::new(parking_lot::Mutex::new(catalog))),
-                        },
-                        first.items,
-                    ))
+                    let session = FolderSession {
+                        id,
+                        path: directory,
+                        generation: 0,
+                        sort,
+                        filter,
+                        total: first.total,
+                        temporary_catalog: Some(Arc::new(parking_lot::Mutex::new(catalog))),
+                    };
+                    actions::hydrate_page_dimensions(&core, &session, generation, &mut first.items);
+                    Ok((session, first.items))
                 });
                 core.emit(AppEvent::DroppedBrowser {
                     request,

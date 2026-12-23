@@ -2029,6 +2029,40 @@ fn folder_cards_offer_drag_and_sub_assets_splitter_resizes() {
 }
 
 #[test]
+fn titlebar_stays_fixed_when_thumbnail_tasks_start_and_finish() {
+    let window = window();
+    let app = window.global::<App>();
+    app.set_folder_path("D:/Media".into());
+    let find = |label| ElementHandle::find_by_accessible_label(&window, label).next().unwrap();
+    let title_geometry = || {
+        let title = ElementHandle::find_by_element_id(&window, "TitleBar::scope-title").next().unwrap();
+        (title.absolute_position(), title.size(), find("功能菜单").absolute_position())
+    };
+    for width in [1000, 1360] {
+        window.window().set_size(PhysicalSize::new(width, 860));
+        app.set_active_tasks(0);
+        let baseline = title_geometry();
+        for count in [1, 0, 4, 0, 2, 0] {
+            app.set_active_tasks(count);
+            assert_eq!(title_geometry(), baseline, "task state changed titlebar geometry");
+            if count > 0 {
+                let label = format!("{count} 个任务运行中");
+                assert!(ElementHandle::find_by_accessible_label(&window, &label).next().is_none());
+            }
+        }
+    }
+    let page = Rc::new(RefCell::new(None));
+    let received = Rc::clone(&page);
+    app.on_page_requested(move |value| *received.borrow_mut() = Some(value));
+    for count in [0, 3] {
+        app.set_active_tasks(count);
+        find("功能菜单").mock_single_click(Button::Left);
+        find("任务").mock_single_click(Button::Left);
+        assert_eq!(*page.borrow(), Some(3));
+    }
+}
+
+#[test]
 fn task_status_opens_its_popover_and_links_to_the_tasks_page() {
     let window = window();
     let app = window.global::<App>();
