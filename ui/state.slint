@@ -132,10 +132,6 @@ export struct DirectoryType {
     tint: color,
 }
 
-export struct FormatOption {
-    label: string,
-}
-
 export struct DirectorySlice {
     label: string,
     detail: string,
@@ -148,12 +144,12 @@ export struct DirectorySlice {
 export global App {
     in property <bool> macos: false;
     in property <bool> windows: true;
-    out property <image> native-window-icon: windows
-        ? @image-url("assets/gimage-windows.png")
-        : @image-url("assets/gimage.png");
+    in-out property <image> native-window-icon;
     out property <bool> native-tools: windows || macos;
     in property <bool> updater-available: true;
     out property <string> shortcut-modifier: macos ? "⌘" : "Ctrl+";
+    out property <string> reveal-file-label: macos ? "在访达中显示" : windows ? "在资源管理器中显示" : "显示文件位置";
+    out property <string> reveal-folder-label: macos ? "在访达中打开" : windows ? "在资源管理器中打开" : "打开文件夹";
     // ---- navigation -------------------------------------------------------
     in-out property <int> page: 0;
     callback page-requested(int);
@@ -161,8 +157,6 @@ export global App {
     in-out property <bool> preview-chrome: true;
     in-out property <bool> toolbar-menu-open: false;
     in-out property <bool> toolbox-open: false;
-    in-out property <bool> toolbox-pinned: false;
-    in-out property <bool> toolbox-panel-hovered: false;
     in-out property <length> toolbox-x: 0px;
     in-out property <length> toolbox-y: 0px;
     in-out property <int> preview-activity: 0;
@@ -199,6 +193,7 @@ export global App {
     in-out property <string> search-text: "";
     in-out property <string> search-expression: "";
     in-out property <bool> search-open: false;
+    in-out property <int> search-preset-menu: -1;
     in-out property <length> search-x: 0px;
     in-out property <string> search-edit-key: "";
     in-out property <string> search-edit-value: "";
@@ -227,8 +222,6 @@ export global App {
     changed hide-filenames => { view-changed(); }
     changed compact-layout => { view-changed(); }
     in-out property <bool> card-size-open: false;
-    in-out property <bool> card-size-pinned: false;
-    in-out property <bool> card-size-hovered: false;
     in-out property <length> card-size-x: 0px;
     in-out property <length> card-size-y: 0px;
     in-out property <DirectoryStats> directory-stats;
@@ -360,7 +353,6 @@ export global App {
     in-out property <int> loaded-images: 0;
     in-out property <bool> loading-more: false;
     in-out property <bool> can-load-more: false;
-    in-out property <string> library-stats: "";
 
     // ---- selection / inspector -------------------------------------------
     in-out property <int> selected-id: -1;
@@ -524,7 +516,6 @@ export global App {
     in-out property <string> cache-stats: "";
     in-out property <bool> cache-busy: false;
     in-out property <string> db-stats: "";
-    in-out property <string> engine-info: "";
     in-out property <string> engine-detail: "";
     in-out property <string> version-info: "";
 
@@ -576,6 +567,8 @@ export global App {
     in-out property <bool> rename-sort-descending: false;
     in-out property <int> rename-padding: 3;
     in-out property <int> rename-target-count: 0;
+    in-out property <int> rename-scope: 3;
+    in-out property <int> rename-selected: -1;
 
     // ---- toast ------------------------------------------------------------
     in-out property <string> toast-message: "";
@@ -616,10 +609,12 @@ export global App {
         }
     }
     public function close-search-filters() {
+        self.search-preset-menu = -1;
         self.commit-search-filter();
         self.search-changed(self.search-text, true);
         self.search-open = false;
     }
+    callback clear-all-filters();
     callback sort-changed(int, bool);
     callback favorites-filter-changed(bool);
     callback columns-changed(int);
@@ -663,7 +658,6 @@ export global App {
     callback save-edit();
     callback undo();
     callback redo();
-    callback export-current();
 
     callback open-export();
     callback open-batch-export();
@@ -678,6 +672,9 @@ export global App {
     callback open-rename();
     callback rename-changed();
     callback rename-add-files();
+    callback rename-scope-changed(int);
+    callback rename-remove(int);
+    callback rename-reset-rules();
     callback rename-apply();
 
     in-out property <int> error-task: 0;
@@ -700,6 +697,4 @@ export global App {
     callback confirm-export();
     callback confirm-discarded();
     callback confirm-canceled();
-
-    callback toast-shown(string, bool);
 }

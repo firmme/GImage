@@ -66,19 +66,6 @@ impl ScanOutput {
     }
 }
 
-/// Volume/system bookkeeping directories that never contain user pictures.
-const JUNK_DIRS: &[&str] = &[
-    "$RECYCLE.BIN",
-    "System Volume Information",
-    "$WinREAgent",
-    "$SysReset",
-    "Config.Msi",
-];
-
-fn is_junk_dir(name: &str) -> bool {
-    JUNK_DIRS.iter().any(|junk| name.eq_ignore_ascii_case(junk))
-}
-
 /// `filter_entry` predicate: prunes hidden/junk *directories* early. Files are
 /// handled inside the walk so that hidden/non-image files are still counted as
 /// skipped instead of silently disappearing.
@@ -87,7 +74,7 @@ fn entry_allowed(entry: &DirEntry, options: &ScanOptions) -> bool {
         return true;
     }
     let name = entry.file_name().to_string_lossy();
-    if is_junk_dir(&name) {
+    if gimage_core::paths::is_system_junk_dir(&name) {
         return false;
     }
     if !options.include_hidden
@@ -239,18 +226,16 @@ pub fn scan_folder(
             report(files_seen, files.len() as u64, directory);
         }
 
-        let name = entry.file_name().to_string_lossy();
-        if !options.include_hidden
-            && gimage_core::paths::is_hidden_entry(&name, entry.metadata().ok().as_ref())
-        {
-            skipped = skipped.saturating_add(1);
-            continue;
-        }
-
         let Some(format) = ImageFormat::from_media_path(path) else {
             skipped = skipped.saturating_add(1);
             continue;
         };
+
+        let name = entry.file_name().to_string_lossy();
+        if !options.include_hidden && name.starts_with('.') {
+            skipped = skipped.saturating_add(1);
+            continue;
+        }
 
         // Paths are persisted as UTF-8 TEXT; a lossy conversion would make the
         // stored path unusable for reopening, so such names are skipped.
@@ -269,6 +254,13 @@ pub fn scan_folder(
                 continue;
             }
         };
+
+        if !options.include_hidden
+            && gimage_core::paths::is_hidden_entry(&name, Some(&metadata))
+        {
+            skipped = skipped.saturating_add(1);
+            continue;
+        }
 
         max_image_depth = max_image_depth.max(entry.depth().saturating_sub(1));
         files.push(ScannedFile {

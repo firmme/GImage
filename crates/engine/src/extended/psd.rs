@@ -110,14 +110,18 @@ fn decode_composite(
     let layers_end = layers_start
         .checked_add(layers_length)
         .ok_or_else(|| bad("PSD 图层区无效"))?;
+    let mut white_matted = false;
     let mut has_alpha = header.channels == header.colors + 1;
     if layers_length >= if header.wide { 8 } else { 4 } {
         let info_length = read_length(&mut input, header.wide)?;
         if info_length >= 2 && input.stream_position()? <= layers_end - 2 {
-            has_alpha = i16::from_be_bytes(read_int(&mut input)?) < 0;
+            let layer_count = i16::from_be_bytes(read_int(&mut input)?);
+            has_alpha = layer_count < 0;
+            white_matted = layer_count < 0;
         }
     }
     has_alpha &= header.channels > header.colors;
+    white_matted &= has_alpha;
     input.seek(SeekFrom::Start(layers_end))?;
 
     let compression = u16::from_be_bytes(read_int(&mut input)?);
@@ -125,7 +129,13 @@ fn decode_composite(
     let row_count = header.height as usize;
     let mut rle_lengths = Vec::new();
     if compression == 1 {
-        for _ in 0..used_channels * row_count {
+        let total_rows = used_channels
+            .checked_mul(row_count)
+            .ok_or_else(|| bad("PSD 尺寸溢出"))?;
+        rle_lengths
+            .try_reserve_exact(total_rows)
+            .map_err(|_| bad("PSD RLE 索引内存不足"))?;
+        for _ in 0..total_rows {
             let length = if header.wide {
                 u32::from_be_bytes(read_int(&mut input)?) as usize
             } else {
@@ -138,19 +148,39 @@ fn decode_composite(
     } else if compression > 3 {
         return Err(bad("PSD 合成图的压缩方式不受支持"));
     }
+    let (width, height) = fit_edge(header.width, header.height, edge.unwrap_or(u32::MAX));
+    let source_width = header.width as usize;
+    let row_bytes = source_width
+        .checked_mul(header.sample_bytes)
+        .ok_or_else(|| bad("PSD 行宽溢出"))?;
+    let max_inflated = u64::try_from(used_channels)
+        .ok()
+        .and_then(|c| c.checked_mul(u64::from(header.height)))
+        .and_then(|r| r.checked_mul(row_bytes as u64))
+        .ok_or_else(|| bad("PSD 解压尺寸溢出"))?;
     let mut pixels_input: Box<dyn Read> = if compression >= 2 {
-        Box::new(ZlibDecoder::new(input))
+        Box::new(ZlibDecoder::new(input).take(max_inflated))
     } else {
         Box::new(input)
     };
 
-    let (width, height) = fit_edge(header.width, header.height, edge.unwrap_or(u32::MAX));
-    let source_width = header.width as usize;
-    let row_bytes = source_width * header.sample_bytes;
-    let mut row = vec![0; row_bytes];
+    let mut row = Vec::new();
+    row.try_reserve_exact(row_bytes)
+        .map_err(|_| bad("PSD 行缓冲内存不足"))?;
+    row.resize(row_bytes, 0);
     let mut compressed = Vec::new();
-    let pixel_count = (u64::from(width) * u64::from(height) * 4) as usize;
-    let mut output = vec![255; pixel_count];
+    let pixel_count = usize::try_from(
+        u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| bad("PSD 像素尺寸溢出"))?,
+    )
+    .map_err(|_| bad("PSD 像素尺寸超出平台上限"))?;
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(pixel_count)
+        .map_err(|_| bad("PSD 像素缓冲内存不足"))?;
+    output.resize(pixel_count, 255);
     for channel in 0..used_channels {
         let mut target_y = 0usize;
         for source_y in 0..row_count {
@@ -171,7 +201,9 @@ fn decode_composite(
             if target_y < height as usize && target_y * row_count / height as usize == source_y {
                 let target_start = target_y * width as usize * 4;
                 for (x, pixel) in output[target_start..target_start + width as usize * 4]
-                    .chunks_exact_mut(4)
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
                     .enumerate()
                 {
                     let value = row[(x * source_width / width as usize) * header.sample_bytes];
@@ -190,6 +222,21 @@ fn decode_composite(
             }
         }
     }
+    if white_matted {
+        // Photoshop composites merged RGB channels over opaque white when transparency is present.
+        for pixel in output.as_chunks_mut::<4>().0 {
+            let a = i32::from(pixel[3]);
+            if a == 0 {
+                pixel[..3].fill(0);
+            } else if a < 255 {
+                let matte = 255 - a;
+                for channel in &mut pixel[..3] {
+                    let unmatted = ((i32::from(*channel) - matte) * 255 + a / 2) / a;
+                    *channel = unmatted.clamp(0, 255) as u8;
+                }
+            }
+        }
+    }
     Ok(RgbaImage::new(width, height, output))
 }
 
@@ -200,7 +247,7 @@ fn undo_prediction(row: &mut [u8], sample_bytes: usize) {
         }
     } else {
         let mut previous = 0u16;
-        for pair in row.chunks_exact_mut(2) {
+        for pair in row.as_chunks_mut::<2>().0 {
             previous = previous.wrapping_add(u16::from_be_bytes([pair[0], pair[1]]));
             pair.copy_from_slice(&previous.to_be_bytes());
         }
@@ -226,4 +273,38 @@ fn unpack_bits(mut bytes: &[u8], mut row: &mut [u8]) -> io::Result<()> {
         row = remaining;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_psd_headers_and_oversized_dimensions() {
+        assert!(header(&mut io::Cursor::new(b"NOTAPSD0000000000000000000")).is_err());
+        let mut bad_dims = [0u8; 26];
+        bad_dims[..4].copy_from_slice(b"8BPS");
+        bad_dims[5] = 1;
+        bad_dims[12..14].copy_from_slice(&3u16.to_be_bytes());
+        bad_dims[14..18].copy_from_slice(&400_000u32.to_be_bytes()); // > 300_000
+        bad_dims[18..22].copy_from_slice(&10u32.to_be_bytes());
+        bad_dims[22..24].copy_from_slice(&8u16.to_be_bytes());
+        bad_dims[24..26].copy_from_slice(&3u16.to_be_bytes());
+        assert!(header(&mut io::Cursor::new(&bad_dims)).is_err());
+    }
+
+    #[test]
+    fn unpack_bits_handles_runs_literals_and_rejects_overflow() {
+        let mut row = [0u8; 6];
+        // -2 => repeat 3 times (0xAA), 1 => copy 2 literals (0x11, 0x22), -128 => noop, 0 => 1 literal (0x33)
+        let rle = [(-2i8) as u8, 0xAA, 1, 0x11, 0x22, (-128i8) as u8, 0, 0x33];
+        unpack_bits(&rle, &mut row).unwrap();
+        assert_eq!(row, [0xAA, 0xAA, 0xAA, 0x11, 0x22, 0x33]);
+
+        // Overflowing run exceeds remaining row width.
+        let mut short = [0u8; 2];
+        assert!(unpack_bits(&[(-5i8) as u8, 0xFF], &mut short).is_err());
+        // Truncated literal stream errors cleanly.
+        assert!(unpack_bits(&[2, 0x01], &mut [0u8; 3]).is_err());
+    }
 }

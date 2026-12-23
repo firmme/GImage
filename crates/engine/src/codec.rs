@@ -29,11 +29,10 @@
 //! No metadata (EXIF/IPTC/XMP) is copied on encode. Orientation is normalised
 //! into the pixels by the pipeline, so output files are always upright.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::io::{self, BufReader, BufWriter, Cursor, Read, Seek, Write};
+use std::path::Path;
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use gimage_core::{
     CodecCapabilities, EngineError, ExportFormat, ImageFormat, ImageInfo, RgbaImage,
@@ -194,10 +193,21 @@ fn decode_error(path: &Path, error: impl std::fmt::Display) -> EngineError {
     EngineError::decode(path, error.to_string())
 }
 
-/// Read only the header: format + dimensions. Never allocates the pixel buffer.
-pub(crate) fn read_header(path: &Path) -> Result<Header, EngineError> {
-    let reader = ImageReader::open(path).map_err(|error| EngineError::io(path, error))?;
-    let reader = reader
+fn format_supports_exif(format: &ImageFormat) -> bool {
+    matches!(
+        format,
+        ImageFormat::Jpeg
+            | ImageFormat::Tiff
+            | ImageFormat::Png
+            | ImageFormat::WebP
+            | ImageFormat::Heic
+            | ImageFormat::Avif
+            | ImageFormat::Raw
+    )
+}
+
+fn read_header_from_file(path: &Path, file: &File) -> Result<Header, EngineError> {
+    let reader = ImageReader::new(BufReader::new(file))
         .with_guessed_format()
         .map_err(|error| EngineError::io(path, error))?;
     let detected = reader.format().ok_or_else(|| {
@@ -224,13 +234,26 @@ pub(crate) fn probe(engine: &RustImageEngine, path: &Path) -> Result<ImageInfo, 
     {
         return crate::extended::probe(engine, path, format);
     }
-    let header = read_header(path)?;
+    let mut file = File::open(path).map_err(|error| EngineError::io(path, error))?;
+    let header = read_header_from_file(path, &file)?;
     engine.guard_pixels(path, header.width, header.height)?;
+    let has_alpha = if matches!(header.format, ImageFormat::Jpeg | ImageFormat::Tiff) {
+        false
+    } else {
+        let _ = file.seek(io::SeekFrom::Start(0));
+        guess_has_alpha_from_file(&mut file, &header.format)
+    };
+    let orientation = if format_supports_exif(&header.format) {
+        let _ = file.seek(io::SeekFrom::Start(0));
+        read_orientation_from_file(&file)
+    } else {
+        1
+    };
     Ok(ImageInfo {
         width: header.width,
         height: header.height,
-        orientation: read_orientation(path),
-        has_alpha: guess_has_alpha(path, &header.format),
+        orientation,
+        has_alpha,
         format: header.format,
         // Cheap and honest: this backend never returns more than the first
         // frame, and reliably counting frames would require a full parse.
@@ -255,14 +278,16 @@ pub(crate) fn decode_for_view(
             return crate::extended::decode(engine, path, format, edge, thumbnail);
         }
         #[cfg(windows)]
-        if format == ImageFormat::Jpeg && edge.is_some()
-            && let Ok(decoded) = crate::extended::windows::scaled_jpeg(engine, path, edge)
-        {
-            return Ok(decoded);
+        if format == ImageFormat::Jpeg && edge.is_some() {
+            match crate::extended::windows::scaled_jpeg(engine, path, edge) {
+                Ok(decoded) => return Ok(decoded),
+                Err(error @ EngineError::TooLarge { .. }) => return Err(error),
+                Err(_) => {}
+            }
         }
     }
-    let reader = ImageReader::open(path).map_err(|error| EngineError::io(path, error))?;
-    let mut reader = reader
+    let mut file = File::open(path).map_err(|error| EngineError::io(path, error))?;
+    let mut reader = ImageReader::new(BufReader::new(&file))
         .with_guessed_format()
         .map_err(|error| EngineError::io(path, error))?;
     let detected = reader.format().ok_or_else(|| {
@@ -302,9 +327,15 @@ pub(crate) fn decode_for_view(
         return Err(decode_error(path, "图片尺寸为空"));
     }
     let image = RgbaImage::new(width, height, rgba.into_raw());
+    let orientation = if format_supports_exif(&format) {
+        let _ = file.seek(io::SeekFrom::Start(0));
+        read_orientation_from_file(&file)
+    } else {
+        1
+    };
     Ok(Decoded {
         image,
-        orientation: read_orientation(path),
+        orientation,
     })
 }
 
@@ -314,6 +345,10 @@ pub(crate) fn read_orientation(path: &Path) -> u16 {
     let Ok(file) = File::open(path) else {
         return 1;
     };
+    read_orientation_from_file(&file)
+}
+
+fn read_orientation_from_file(file: &File) -> u16 {
     let mut reader = BufReader::new(file);
     let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) else {
         return 1;
@@ -339,11 +374,9 @@ pub(crate) fn read_orientation(path: &Path) -> u16 {
 ///   require parsing IFD tags we do not otherwise need).
 ///
 /// `false` is always safe: the engine still returns RGBA pixels.
-pub(crate) fn guess_has_alpha(path: &Path, format: &ImageFormat) -> bool {
+fn guess_has_alpha_from_file(file: &mut File, format: &ImageFormat) -> bool {
     let mut buffer = [0u8; 4096];
-    let read = File::open(path)
-        .and_then(|mut file| file.read(&mut buffer))
-        .unwrap_or(0);
+    let read = file.read(&mut buffer).unwrap_or(0);
     let bytes = &buffer[..read];
     match format {
         ImageFormat::Png => match bytes.get(25).copied() {
@@ -408,38 +441,47 @@ pub(crate) fn encode(
 
     let file = File::create(path).map_err(|error| EngineError::io(path, error))?;
     let mut writer = BufWriter::new(file);
-    let result = match format {
-        ExportFormat::Jpeg => encode_jpeg(image, quality, &mut writer),
-        ExportFormat::Png => PngEncoder::new(&mut writer).write_image(
-            &image.pixels,
-            image.width,
-            image.height,
-            ExtendedColorType::Rgba8,
-        ),
-        ExportFormat::WebP => WebPEncoder::new_lossless(&mut writer).write_image(
-            &image.pixels,
-            image.width,
-            image.height,
-            ExtendedColorType::Rgba8,
-        ),
-        ExportFormat::Bmp => BmpEncoder::new(&mut writer).encode(
-            &image.pixels,
-            image.width,
-            image.height,
-            ExtendedColorType::Rgba8,
-        ),
-        ExportFormat::Tiff => TiffEncoder::new(&mut writer).write_image(
-            &image.pixels,
-            image.width,
-            image.height,
-            ExtendedColorType::Rgba8,
-        ),
-    };
-    result.map_err(|error| EngineError::encode(path, error.to_string()))?;
+    encode_to_writer(image, format, quality, &mut writer)
+        .map_err(|error| EngineError::encode(path, error.to_string()))?;
     writer
         .flush()
         .map_err(|error| EngineError::io(path, error))?;
     Ok(())
+}
+
+fn encode_to_writer<W: Write + Seek>(
+    image: &RgbaImage,
+    format: ExportFormat,
+    quality: u8,
+    writer: &mut W,
+) -> image::ImageResult<()> {
+    match format {
+        ExportFormat::Jpeg => encode_jpeg(image, quality, writer),
+        ExportFormat::Png => PngEncoder::new(writer).write_image(
+            &image.pixels,
+            image.width,
+            image.height,
+            ExtendedColorType::Rgba8,
+        ),
+        ExportFormat::WebP => WebPEncoder::new_lossless(writer).write_image(
+            &image.pixels,
+            image.width,
+            image.height,
+            ExtendedColorType::Rgba8,
+        ),
+        ExportFormat::Bmp => BmpEncoder::new(writer).encode(
+            &image.pixels,
+            image.width,
+            image.height,
+            ExtendedColorType::Rgba8,
+        ),
+        ExportFormat::Tiff => TiffEncoder::new(writer).write_image(
+            &image.pixels,
+            image.width,
+            image.height,
+            ExtendedColorType::Rgba8,
+        ),
+    }
 }
 
 fn encode_jpeg(image: &RgbaImage, quality: u8, writer: &mut impl Write) -> image::ImageResult<()> {
@@ -531,30 +573,23 @@ fn build_capabilities() -> CodecCapabilities {
     }
 }
 
-/// Encode a 2x2 image to a real temporary file and decode it again.
+/// Encode a 2x2 image in memory and decode it again without touching disk.
 fn probe_roundtrip(image: &RgbaImage, format: &ImageFormat) -> bool {
     let Some(detected) = image_format_of(format) else {
         return false;
     };
-    let extension = detected.extensions_str().first().copied().unwrap_or("tmp");
-    let Ok(temp) = ProbeTemp::new(extension) else {
-        return false;
-    };
-
+    let mut buffer = Cursor::new(Vec::new());
     let encoded = match export_format_of_core(format) {
-        Some(export) => encode(image, export, 90, temp.path()).is_ok(),
+        Some(export) => encode_to_writer(image, export, 90, &mut buffer).is_ok(),
         // GIF/ICO are readable but not part of the public writable set; use
         // the codec directly so we can still prove the decoder works.
-        None => encode_probe_only(image, format, temp.path()).is_ok(),
+        None => encode_probe_only(image, format, &mut buffer).is_ok(),
     };
     if !encoded {
         return false;
     }
 
-    let Ok(file) = File::open(temp.path()) else {
-        return false;
-    };
-    let Ok(reader) = ImageReader::new(BufReader::new(file)).with_guessed_format() else {
+    let Ok(reader) = ImageReader::new(Cursor::new(buffer.into_inner())).with_guessed_format() else {
         return false;
     };
     if reader.format() != Some(detected) {
@@ -570,79 +605,29 @@ fn probe_roundtrip(image: &RgbaImage, format: &ImageFormat) -> bool {
 fn encode_probe_only(
     image: &RgbaImage,
     format: &ImageFormat,
-    path: &Path,
-) -> Result<(), EngineError> {
-    let file = File::create(path).map_err(|error| EngineError::io(path, error))?;
-    let mut writer = BufWriter::new(file);
-    let result = match format {
-        ImageFormat::Gif => GifEncoder::new(&mut writer)
-            .encode(
-                &image.pixels,
-                image.width,
-                image.height,
-                ExtendedColorType::Rgba8,
-            )
-            .map_err(|error| EngineError::encode(path, error.to_string())),
+    writer: &mut impl Write,
+) -> Result<(), image::ImageError> {
+    match format {
+        ImageFormat::Gif => GifEncoder::new(writer).encode(
+            &image.pixels,
+            image.width,
+            image.height,
+            ExtendedColorType::Rgba8,
+        ),
         ImageFormat::Ico => {
             let frame = IcoFrame::as_png(
                 &image.pixels,
                 image.width,
                 image.height,
                 ExtendedColorType::Rgba8,
-            )
-            .map_err(|error| EngineError::encode(path, error.to_string()))?;
-            IcoEncoder::new(&mut writer)
-                .encode_images(&[frame])
-                .map_err(|error| EngineError::encode(path, error.to_string()))
+            )?;
+            IcoEncoder::new(writer).encode_images(&[frame])
         }
-        other => Err(EngineError::Unsupported(other.label().to_string())),
-    };
-    result?;
-    writer.flush().map_err(|error| EngineError::io(path, error))
-}
-
-/// Temporary file that removes itself on drop, used only for capability probing.
-struct ProbeTemp {
-    path: PathBuf,
-}
-
-impl ProbeTemp {
-    fn new(extension: &str) -> io::Result<Self> {
-        let directory = std::env::temp_dir();
-        for attempt in 0..64u32 {
-            let path = directory.join(probe_file_name(extension, attempt));
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(_) => return Ok(Self { path }),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "无法创建编解码探测临时文件",
-        ))
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-/// Unique-ish probe name without any mutable global counter. Collisions are
-/// resolved by `create_new` in the caller's retry loop.
-fn probe_file_name(extension: &str, attempt: u32) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    format!(
-        "gimage-codec-probe-{}-{nanos}-{attempt}.{extension}",
-        std::process::id()
-    )
-}
-
-impl Drop for ProbeTemp {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        _ => Err(image::ImageError::Unsupported(
+            image::error::UnsupportedError::from_format_and_kind(
+                image::error::ImageFormatHint::Unknown,
+                image::error::UnsupportedErrorKind::Format(image::error::ImageFormatHint::Unknown),
+            ),
+        )),
     }
 }

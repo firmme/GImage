@@ -166,7 +166,7 @@ component CardView inherits Rectangle {
         width: 22px;
         height: 22px;
         border-radius: self.width / 2;
-        background: star-ta.has-hover ? #161616b8 : transparent;
+        background: star-ta.has-hover ? Theme.overlay-bg : transparent;
         visible: root.cell.favorite || card-ta.has-hover || star-ta.has-hover || checkbox.has-hover;
         accessible-role: button;
         accessible-label: root.cell.favorite ? "取消收藏" : "收藏文件";
@@ -199,13 +199,13 @@ component CardView inherits Rectangle {
         height: 21px;
         border-radius: 5px;
         visible: root.cell.marked || card-ta.has-hover || checkbox.has-hover || App.marked-count > 0;
-        background: root.cell.marked ? Theme.accent : #181818bb;
+        background: root.cell.marked ? Theme.accent : Theme.overlay-bg;
         border-width: 1px;
         border-color: root.cell.marked ? Theme.accent : #ffffff9c;
         Icon {
             name: "check";
             size: 14px;
-            tint: Theme.dark ? #101722 : #ffffff;
+            tint: Theme.on-accent;
             visible: root.cell.marked;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
@@ -309,7 +309,7 @@ component DirectoryInspector inherits InspectorScroll {
             spacing: 8px;
             Divider {}
             SectionTitle { text: "文件类型 · 按数量"; }
-            DirectoryPie {}
+            if App.directory-types.length > 1: DirectoryPie {}
             for kind in App.directory-types: HorizontalLayout {
                 spacing: 8px;
                 alignment: start;
@@ -361,7 +361,7 @@ component FileInspector inherits InspectorScroll {
                 width: 22px;
                 height: 22px;
                 border-radius: 11px;
-                background: inspector-star.has-hover ? #00000066 : transparent;
+                background: inspector-star.has-hover ? Theme.overlay-bg : transparent;
                 Icon {
                     name: "star";
                     size: 13px;
@@ -390,6 +390,53 @@ component FileInspector inherits InspectorScroll {
             if !App.sel-video: Badge { text: App.sel-dims; }
             Badge { text: App.sel-size; }
         }
+
+        // Primary actions directly reachable without scrolling past metadata.
+        HorizontalLayout {
+            spacing: 6px;
+            if App.page != 1: AppButton {
+                horizontal-stretch: 1;
+                compact: true;
+                text: "预览";
+                icon: "image";
+                primary: true;
+                enabled: !App.sel-missing;
+                clicked => { App.cell-double-clicked(App.selected-id); }
+            }
+            if !App.sel-video && App.page != 1: AppButton {
+                horizontal-stretch: 1;
+                compact: true;
+                text: "编辑";
+                icon: "edit";
+                enabled: !App.sel-missing;
+                clicked => { App.edit-param-changed("open-editor", 0); }
+            }
+            if !App.sel-video: AppButton {
+                horizontal-stretch: App.page == 1 ? 1 : 0;
+                compact: true;
+                text: App.page == 1 ? "导出副本" : "导出";
+                icon: "export";
+                enabled: !App.sel-missing;
+                clicked => { App.open-export(); }
+            }
+            IconButton {
+                icon: "star";
+                tip: App.sel-favorite ? "取消收藏" : "收藏";
+                active: App.sel-favorite;
+                enabled: !App.sel-missing;
+                clicked => { App.star-clicked(App.selected-id); }
+            }
+        }
+        AppButton {
+            text: App.reveal-file-label;
+            icon: "external";
+            ghost: true;
+            compact: true;
+            enabled: !App.sel-missing;
+            clicked => { App.reveal-in-explorer(App.selected-id); }
+        }
+
+        Divider {}
 
         MetaRow { label: "位置"; value: App.sel-dir; }
         if App.sel-description.length > 0: VerticalLayout {
@@ -422,43 +469,7 @@ component FileInspector inherits InspectorScroll {
         if !App.sel-video: MetaRow { label: "位深度"; value: App.sel-depth; }
         if App.sel-status != "": MetaRow { label: "状态"; value: App.sel-status; }
 
-        Rectangle { height: 4px; }
-
-        AppButton {
-            text: App.sel-favorite ? "已收藏" : "收藏";
-            icon: "star";
-            ghost: true;
-            enabled: !App.sel-missing;
-            clicked => { App.star-clicked(App.selected-id); }
-        }
-        if App.page != 1: AppButton {
-            text: "预览";
-            icon: "image";
-            primary: true;
-            enabled: !App.sel-missing;
-            clicked => { App.cell-double-clicked(App.selected-id); }
-        }
-        if !App.sel-video && App.page != 1: AppButton {
-            text: "编辑";
-            icon: "edit";
-            enabled: !App.sel-missing;
-            clicked => { App.edit-param-changed("open-editor", 0); }
-        }
-        if !App.sel-video: AppButton {
-            text: "导出副本";
-            icon: "export";
-            enabled: !App.sel-missing;
-            clicked => { App.open-export(); }
-        }
-
-        AppButton {
-            text: "在资源管理器中显示";
-            icon: "external";
-            ghost: true;
-            enabled: !App.sel-missing;
-            clicked => { App.reveal-in-explorer(App.selected-id); }
-        }
-        VerticalLayout {
+        if App.exif-text != "" && App.exif-text != "未找到 EXIF 信息" && App.exif-text != "未找到视频元数据": VerticalLayout {
             spacing: 8px;
             Divider {}
             SectionTitle { text: App.sel-video ? "视频元数据" : "EXIF 信息"; }
@@ -554,7 +565,7 @@ component FolderCard inherits Rectangle {
             border-radius: 6px;
             border-width: root.drop-targeted ? 3px : root.highlighted ? 2px : open.has-hover || keys.has-focus ? 1px : 0px;
             border-color: root.highlighted ? Theme.accent : Theme.border-strong;
-            background: root.drop-targeted ? #86b7ff49 : transparent;
+            background: root.drop-targeted ? Theme.accent-tint-strong : transparent;
         }
 
         Rectangle {
@@ -563,8 +574,8 @@ component FolderCard inherits Rectangle {
             width: badge-count.preferred-width + 26px;
             height: 24px;
             border-radius: 5px;
-            background: root.drop-targeted ? Theme.accent : #141414e6;
-            property <color> ink: root.drop-targeted && Theme.dark ? #101722 : #ffffff;
+            background: root.drop-targeted ? Theme.accent : Theme.overlay-hover;
+            property <color> ink: root.drop-targeted ? Theme.on-accent : #ffffff;
             Icon {
                 name: "folder";
                 x: 6px;
@@ -598,7 +609,7 @@ component FolderCard inherits Rectangle {
         border-radius: 5px;
         border-width: 1px;
         border-color: root.folder.marked ? Theme.accent : #ffffff9c;
-        background: root.folder.marked ? Theme.accent : #181818bb;
+        background: root.folder.marked ? Theme.accent : Theme.overlay-bg;
         visible: root.folder.marked || open.has-hover || mark.has-hover || App.marked-count > 0;
         accessible-role: button;
         accessible-label: root.folder.marked ? "取消选择文件夹" : "选择文件夹";
@@ -880,6 +891,45 @@ export component BrowserPage inherits Rectangle {
                     padding-right: App.grid-padding;
                     padding-top: min(12px, App.grid-padding);
 
+                    if App.favorites-only || App.show-hidden-assets || App.active-format-count > 0: HorizontalLayout {
+                        height: 32px;
+                        padding-bottom: 6px;
+                        spacing: 6px;
+                        alignment: start;
+                        if App.favorites-only: Chip {
+                            height: 24px;
+                            text: "★ 仅收藏";
+                            active: true;
+                            closable: true;
+                            clicked => { App.favorites-filter-changed(false); }
+                            close-clicked => { App.favorites-filter-changed(false); }
+                        }
+                        if App.show-hidden-assets: Chip {
+                            height: 24px;
+                            text: "含已隐藏";
+                            active: true;
+                            closable: true;
+                            clicked => { App.toggle-hidden-assets(); }
+                            close-clicked => { App.toggle-hidden-assets(); }
+                        }
+                        if App.active-format-count > 0: Chip {
+                            height: 24px;
+                            text: "格式 (\{App.active-format-count})";
+                            active: true;
+                            closable: true;
+                            clicked => { App.clear-all-filters(); }
+                            close-clicked => { App.clear-all-filters(); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        AppButton {
+                            height: 24px;
+                            compact: true;
+                            ghost: true;
+                            text: "清除筛选";
+                            clicked => { App.clear-all-filters(); }
+                        }
+                    }
+
                     if !App.search-active && App.child-folders.length > 0 && App.file-grid-prefix == 0: FolderPane {
                         folder-context-requested(folder, x, y) => { root.show-folder-menu(folder, x, y); }
                     }
@@ -905,9 +955,9 @@ export component BrowserPage inherits Rectangle {
                             clicked => { App.child-assets-collapsed = !App.child-assets-collapsed; }
                         }
                     }
-                    if !App.search-active && App.show-descendants && !App.child-assets-collapsed && App.grid-rows.length == 0 && (!App.scanning || App.scan-in-place): Text {
+                    if !App.search-active && App.show-descendants && App.child-folders.length > 0 && !App.child-assets-collapsed && App.grid-rows.length == 0 && (!App.scanning || App.scan-in-place): Text {
                         height: 30px;
-                        text: "当前深度和筛选条件下没有子素材";
+                        text: "当前条件下暂无子素材";
                         color: Theme.text-muted;
                         vertical-alignment: center;
                     }
@@ -954,11 +1004,26 @@ export component BrowserPage inherits Rectangle {
                     if App.grid-rows.length == 0 && (App.search-active || App.child-folders.length == 0) && (!App.scanning || App.scan-in-place) && !App.search-loading && App.has-browser-source: VerticalLayout {
                         alignment: center;
                         padding: 32px;
+                        spacing: 12px;
                         EmptyHint {
                             icon: "search";
                             title: App.inbox-path != "" && !App.search-active && App.active-format-count == 0 && !App.favorites-only
                                 ? "此目录暂无待收录素材" : "没有匹配的素材";
-                            body: App.inbox-path != "" ? "" : "尝试更换筛选条件，或重新扫描这个文件夹。";
+                        }
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 8px;
+                            if App.search-active || App.favorites-only || App.active-format-count > 0 || App.child-folder-scope != "": AppButton {
+                                text: "清除筛选";
+                                primary: true;
+                                clicked => { App.clear-all-filters(); }
+                            }
+                            if App.inbox-path == "" && !App.temporary-browser: AppButton {
+                                text: "重新扫描";
+                                icon: "refresh";
+                                ghost: true;
+                                clicked => { App.refresh(); }
+                            }
                         }
                     }
 
@@ -1139,7 +1204,7 @@ export component BrowserPage inherits Rectangle {
                     border-width: 3px;
                     border-radius: 6px;
                     border-color: Theme.accent;
-                    background: #5296eb23;
+                    background: Theme.accent-tint;
                     Text {
                         text: App.drop-moving ? "移动到当前目录" : "复制到当前目录";
                         color: Theme.text;
@@ -1154,7 +1219,7 @@ export component BrowserPage inherits Rectangle {
                     y: App.box-y - grid-host.absolute-position.y;
                     width: App.box-width; height: App.box-height;
                     border-width: 1px; border-color: Theme.accent;
-                    background: #5296eb36;
+                    background: Theme.accent-tint-strong;
                 }
                 if App.page == 1: PreviewPage {
                     fullscreen-requested => { root.fullscreen-requested(); }
@@ -1239,22 +1304,22 @@ export component BrowserStatusBar inherits Rectangle {
             color: Theme.text-muted;
             font-size: 12px;
             vertical-alignment: center;
-            width: min(self.preferred-width, max(0px, root.width / 2 - 160px));
+            width: min(self.preferred-width, max(0px, root.width / 2 - 208px));
             overflow: elide;
         }
         if App.folder-path != "": depth-menu := IconMenu {
-            width: 51px;
-            menu-width: 106px;
-            heading: "子素材显示层级";
+            width: 64px;
+            menu-width: 116px;
+            heading: "子目录深度";
             shown-count: 6;
             active-action: "\{App.scan-depth-limit}";
             commands: [
-                { label: "0层", icon: App.scan-depth-limit == 0 ? "check" : "", action: "0", shown: true },
-                { label: "1层", icon: App.scan-depth-limit == 1 ? "check" : "", action: "1", shown: true },
-                { label: "2层", icon: App.scan-depth-limit == 2 ? "check" : "", action: "2", shown: true },
-                { label: "3层", icon: App.scan-depth-limit == 3 ? "check" : "", action: "3", shown: true },
-                { label: "4层", icon: App.scan-depth-limit == 4 ? "check" : "", action: "4", shown: true },
-                { label: "5层", icon: App.scan-depth-limit == 5 ? "check" : "", action: "5", shown: true },
+                { label: "仅当前", icon: App.scan-depth-limit == 0 ? "check" : "", action: "0", shown: true },
+                { label: "含 1 级", icon: App.scan-depth-limit == 1 ? "check" : "", action: "1", shown: true },
+                { label: "含 2 级", icon: App.scan-depth-limit == 2 ? "check" : "", action: "2", shown: true },
+                { label: "含 3 级", icon: App.scan-depth-limit == 3 ? "check" : "", action: "3", shown: true },
+                { label: "含 4 级", icon: App.scan-depth-limit == 4 ? "check" : "", action: "4", shown: true },
+                { label: "含 5 级", icon: App.scan-depth-limit == 5 ? "check" : "", action: "5", shown: true },
             ];
             chosen(action) => { App.scan-depth-changed(action.to-float()); }
             AppButton {
@@ -1263,9 +1328,9 @@ export component BrowserStatusBar inherits Rectangle {
                 compact: true;
                 ghost: true;
                 icon: "depth";
-                text: "\{App.scan-depth-limit}";
-                tip: "子素材显示层级，0 层仅显示当前目录。目录统计包含全部层级。"
-                    + (App.scan-depth-found >= 0 ? "\n素材最深位于第 \{App.scan-depth-found} 层。" : "");
+                text: App.scan-depth-limit == 0 ? "当前" : "\{App.scan-depth-limit}级";
+                tip: "子目录显示深度"
+                    + (App.scan-depth-found >= 0 ? "（最深 \{App.scan-depth-found} 级）" : "");
                 clicked => { depth-menu.show-at(0px, -214px); }
             }
         }
@@ -1274,7 +1339,7 @@ export component BrowserStatusBar inherits Rectangle {
             file-format: App.sel-format;
             dimensions: App.sel-dims;
             file-size: App.sel-size;
-            width: min(self.text-width, 280px);
+            width: min(self.text-width, max(0px, min(280px, root.width / 2 - 156px)));
         }
         IconButton {
             side: 24px;

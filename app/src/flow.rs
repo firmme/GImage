@@ -3,6 +3,15 @@ use crate::Placement;
 use super::browser::GridItem;
 use gimage_core::BrowserLayout;
 
+struct FlowMetrics {
+    width: f32,
+    card: f32,
+    columns: usize,
+    folders: usize,
+    gap: f32,
+    label: f32,
+}
+
 #[derive(Default)]
 pub(in crate::ui) struct Flow {
     tiles: Vec<Placement>,
@@ -144,16 +153,20 @@ impl Flow {
         self.pending = Some(Instant::now() + Duration::from_millis(260));
     }
 
-    fn build(
-        layout: BrowserLayout,
-        width: f32,
-        card: f32,
-        columns: usize,
-        folders: usize,
-        ratios: &[f32],
-        gap: f32,
-        label: f32,
-    ) -> Self {
+    pub(in crate::ui) fn next_due(&self) -> Option<Instant> {
+        let pending_due = self.pending.map(|due| match self.last_scroll {
+            Some(last) => due.max(last + Duration::from_millis(170)),
+            None => due,
+        });
+        match (self.first_paint, pending_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
+    fn build(layout: BrowserLayout, metrics: FlowMetrics, ratios: &[f32]) -> Self {
+        let FlowMetrics { width, card, columns, folders, gap, label } = metrics;
         let mut flow = Self {
             size: (width, card),
             label,
@@ -255,6 +268,45 @@ impl Flow {
             app.set_reveal_height(p.h);
             app.set_reveal_sequence(app.get_reveal_sequence().wrapping_add(1));
         }
+    }
+
+    /// Find the visually closest tile directly below (`down = true`) or above
+    /// (`down = false`) `slot` in Masonry or Justified flow layouts.
+    pub(in crate::ui) fn vertical_neighbor(&self, slot: usize, down: bool) -> Option<usize> {
+        let current = self.tiles.get(slot)?;
+        let cx = current.x + current.w * 0.5;
+        let current_bottom = current.y + current.h;
+        let mut best: Option<(bool, f32, f32, usize)> = None;
+        for tile in &self.tiles {
+            let idx = tile.slot as usize;
+            if idx == slot {
+                continue;
+            }
+            let dy = if down {
+                if tile.y < current_bottom - 2.0 {
+                    continue;
+                }
+                (tile.y - current_bottom).max(0.0)
+            } else {
+                let tile_bottom = tile.y + tile.h;
+                if tile_bottom > current.y + 2.0 {
+                    continue;
+                }
+                (current.y - tile_bottom).max(0.0)
+            };
+            // Strongly prefer tiles overlapping the same column / horizontal span.
+            let overlaps = tile.x < current.x + current.w && tile.x + tile.w > current.x;
+            let dx = ((tile.x + tile.w * 0.5) - cx).abs();
+            // Score: prioritize immediate adjacent row/column distance while favoring overlap.
+            let score = dy + dx * if overlaps { 0.4 } else { 1.8 };
+            let candidate = (!overlaps, score, dy, idx);
+            if best.is_none_or(|b| {
+                (candidate.0, candidate.1, candidate.2) < (b.0, b.1, b.2)
+            }) {
+                best = Some(candidate);
+            }
+        }
+        best.map(|(_, _, _, idx)| idx)
     }
 }
 
@@ -375,13 +427,15 @@ impl UiState {
         let anchor = anchor.and_then(|(item, inside)| self.grid_index(&item, false).map(|slot| (slot, inside)));
         let mut next = Flow::build(
             layout,
-            width,
-            card,
-            columns,
-            folders,
+            FlowMetrics {
+                width,
+                card,
+                columns,
+                folders,
+                gap: app.get_card_gap(),
+                label: app.get_label_height(),
+            },
             &ratios,
-            app.get_card_gap(),
-            app.get_label_height(),
         );
         next.placements = Rc::clone(&previous.placements);
         next.resident = std::mem::take(&mut self.browser.flow.resident);
@@ -513,7 +567,11 @@ mod tests {
     fn buffered_scroll_covers_viewport_without_repeated_model_updates() {
         let ratios: Vec<_> = (0..2400).map(|i| [0.45, 1., 1.4, 2.2][i % 4]).collect();
         for layout in [BrowserLayout::Masonry, BrowserLayout::Justified] {
-            let mut flow = Flow::build(layout, 1140., 184., 6, 8, &ratios, 8., 27.);
+            let mut flow = Flow::build(
+                layout,
+                FlowMetrics { width: 1140., card: 184., columns: 6, folders: 8, gap: 8., label: 27. },
+                &ratios,
+            );
             let height = 680.;
             let mut old_changes = 0;
             let mut updates = 0;
@@ -560,7 +618,11 @@ mod tests {
     #[test]
     fn large_compact_tiles_fit_with_no_filename_strip() {
         for layout in [BrowserLayout::Masonry, BrowserLayout::Justified] {
-            let flow = Flow::build(layout, 421., 421., 1, 1, &[1.8, 0.6, 1.], 3., 0.);
+            let flow = Flow::build(
+                layout,
+                FlowMetrics { width: 421., card: 421., columns: 1, folders: 1, gap: 3., label: 0. },
+                &[1.8, 0.6, 1.],
+            );
             for (p, ratio) in flow.tiles[1..].iter().zip([1.8, 0.6, 1.]) {
                 assert!(p.x + p.w <= 421.001);
                 assert!((p.w / p.h - ratio).abs() < 0.001);
@@ -573,13 +635,8 @@ mod tests {
     fn masonry_uses_shortest_column_and_keeps_tall_cards_visible() {
         let flow = Flow::build(
             BrowserLayout::Masonry,
-            208.,
-            100.,
-            2,
-            0,
+            FlowMetrics { width: 208., card: 100., columns: 2, folders: 0, gap: 8., label: 27. },
             &[0.25, 2., 1., 1.],
-            8.,
-            27.,
         );
         let tiles = &flow.tiles;
         assert!(tiles.iter().all(|p| p.w == 100.));
@@ -598,13 +655,8 @@ mod tests {
     fn justified_rows_fill_width_except_short_final_row() {
         let flow = Flow::build(
             BrowserLayout::Justified,
-            320.,
-            100.,
-            2,
-            1,
+            FlowMetrics { width: 320., card: 100., columns: 2, folders: 1, gap: 8., label: 27. },
             &[2., 1., 1., 0.5],
-            8.,
-            27.,
         );
         let tiles = &flow.tiles[1..];
         assert_eq!((tiles[0].row, tiles[0].col), (0, 0));
@@ -663,5 +715,30 @@ mod tests {
         let mut all: Vec<_> = model.iter().map(|p| p.slot).collect();
         all.sort_unstable();
         assert_eq!(all, (6..15).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn vertical_neighbor_follows_visual_columns_in_masonry_and_justified() {
+        // Masonry with 2 columns: slot 0 is tall (col 0), slot 1 is short (col 1),
+        // slot 2 lands under slot 1 (col 1), slot 3 lands under slot 2 (col 1).
+        let masonry = Flow::build(
+            BrowserLayout::Masonry,
+            FlowMetrics { width: 208., card: 100., columns: 2, folders: 0, gap: 8., label: 27. },
+            &[0.25, 2., 1., 1.],
+        );
+        assert_eq!(masonry.vertical_neighbor(1, true), Some(2));
+        assert_eq!(masonry.vertical_neighbor(2, false), Some(1));
+        assert_eq!(masonry.vertical_neighbor(2, true), Some(3));
+        assert_eq!(masonry.vertical_neighbor(1, false), None);
+
+        // Justified rows: 2 rows of items; moving down from row 0 lands on row 1.
+        let justified = Flow::build(
+            BrowserLayout::Justified,
+            FlowMetrics { width: 320., card: 100., columns: 2, folders: 0, gap: 8., label: 27. },
+            &[2., 1., 1., 1., 1., 1.],
+        );
+        let below = justified.vertical_neighbor(0, true).unwrap();
+        assert!(justified.tiles[below].y > justified.tiles[0].y);
+        assert!(justified.vertical_neighbor(below, false).is_some());
     }
 }

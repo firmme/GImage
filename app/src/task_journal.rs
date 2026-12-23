@@ -13,7 +13,7 @@ pub struct TaskRecord {
 
 pub struct TaskJournal {
     session: PathBuf,
-    _owner: File,
+    owner: Option<File>,
 }
 
 impl TaskJournal {
@@ -28,7 +28,7 @@ impl TaskJournal {
         owner.lock()?;
         Ok(Self {
             session,
-            _owner: owner,
+            owner: Some(owner),
         })
     }
 
@@ -59,8 +59,33 @@ impl TaskJournal {
 
     pub fn clear(path: &Path) -> io::Result<()> {
         match fs::remove_file(path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            result => result,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(()) => {}
+        }
+        if let Some(session) = path.parent() {
+            Self::try_prune_session(session);
+        }
+        Ok(())
+    }
+
+    fn try_prune_session(session: &Path) {
+        let lock_path = session.join("owner.lock");
+        let Ok(owner) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
+            return;
+        };
+        if owner.try_lock().is_err() {
+            return;
+        }
+        let has_records = fs::read_dir(session).ok().is_some_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        });
+        drop(owner);
+        if !has_records {
+            let _ = fs::remove_file(&lock_path);
+            let _ = fs::remove_dir(session);
         }
     }
 
@@ -99,9 +124,11 @@ impl TaskJournal {
             Err(TryLockError::WouldBlock) => return Ok(()),
             Err(TryLockError::Error(error)) => return Err(error),
         }
+        let mut found = 0usize;
         for entry in fs::read_dir(session)? {
             let path = entry?.path();
             if path.extension().is_some_and(|ext| ext == "json") {
+                found += 1;
                 match File::open(&path).and_then(|file| Ok(serde_json::from_reader(file)?)) {
                     Ok(record) => interrupted.push((path, record)),
                     Err(error) => {
@@ -110,7 +137,27 @@ impl TaskJournal {
                 }
             }
         }
+        drop(owner);
+        if found == 0 {
+            let _ = fs::remove_file(session.join("owner.lock"));
+            let _ = fs::remove_dir(session);
+        }
         Ok(())
+    }
+}
+
+impl Drop for TaskJournal {
+    fn drop(&mut self) {
+        let has_records = fs::read_dir(&self.session).ok().is_some_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        });
+        drop(self.owner.take());
+        if !has_records {
+            let _ = fs::remove_file(self.session.join("owner.lock"));
+            let _ = fs::remove_dir(&self.session);
+        }
     }
 }
 

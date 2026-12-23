@@ -235,7 +235,7 @@ impl UiState {
         if let Some(session) = self.core.current_session()
             && let Ok(text) = self
                 .core
-                .catalog_for(&session)
+                .read_catalog_for(&session)
                 .search_hits(i64::from(id), &session.filter)
         {
             app.set_search_hit_text(text.into());

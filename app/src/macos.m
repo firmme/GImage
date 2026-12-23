@@ -197,11 +197,13 @@ void gi_properties(const char *path) {
         NSURLFileSizeKey, NSURLCreationDateKey, NSURLContentModificationDateKey] error:&error];
     NSString *detail = info ? [NSString stringWithFormat:
         @"名称：%@\n类型：%@\n位置：%@\n大小：%@\n创建时间：%@\n修改时间：%@",
-        info[NSURLLocalizedNameKey], info[NSURLLocalizedTypeDescriptionKey], file.path,
-        [NSByteCountFormatter stringFromByteCount:[info[NSURLFileSizeKey] longLongValue] countStyle:NSByteCountFormatterCountStyleFile],
-        [info[NSURLCreationDateKey] descriptionWithLocale:NSLocale.currentLocale],
-        [info[NSURLContentModificationDateKey] descriptionWithLocale:NSLocale.currentLocale]]
-        : error.localizedDescription;
+        info[NSURLLocalizedNameKey] ?: file.lastPathComponent ?: @"—",
+        info[NSURLLocalizedTypeDescriptionKey] ?: @"—",
+        file.path ?: @"—",
+        info[NSURLFileSizeKey] ? [NSByteCountFormatter stringFromByteCount:[info[NSURLFileSizeKey] longLongValue] countStyle:NSByteCountFormatterCountStyleFile] : @"—",
+        [info[NSURLCreationDateKey] descriptionWithLocale:NSLocale.currentLocale] ?: @"—",
+        [info[NSURLContentModificationDateKey] descriptionWithLocale:NSLocale.currentLocale] ?: @"—"]
+        : (error.localizedDescription ?: @"无法读取属性");
     [alert(@"文件属性", detail) runModal];
 }
 
@@ -230,7 +232,11 @@ bool gi_associate(void) {
     if (@available(macOS 12.0, *)) {
         NSURL *bundle = NSBundle.mainBundle.bundleURL;
         if (![bundle.pathExtension isEqualToString:@"app"]) return false;
-        NSArray<NSString *> *extensions = @[@"jpg", @"png", @"webp", @"gif", @"bmp", @"tiff", @"ico", @"mp4", @"mov"];
+        NSArray<NSString *> *extensions = @[
+            @"jpg", @"jpeg", @"png", @"webp", @"gif", @"bmp", @"tiff", @"tif", @"ico",
+            @"heic", @"heif", @"avif", @"svg", @"psd", @"ai", @"dng", @"cr2", @"cr3",
+            @"nef", @"arw", @"raf", @"orf", @"rw2", @"mp4", @"m4v", @"mov", @"webm", @"mkv"
+        ];
         NSAlert *dialog = alert(@"文件关联", @"将 GImage 设为所选格式的默认打开应用。macOS 可能要求确认。");
         NSPopUpButton *chooser = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 220, 28) pullsDown:NO];
         [chooser addItemsWithTitles:extensions];
@@ -256,7 +262,7 @@ bool gi_associate(void) {
 - (void)service:(NSPasteboard *)pasteboard userData:(NSString *)action error:(NSString **)error {
     NSArray<NSURL *> *files = [pasteboard readObjectsForClasses:@[NSURL.class]
         options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
-    if (files.count) [self.services addObject:@[action, files]];
+    if (files.count) [self.services addObject:@[action ?: @"0", files]];
     else if (error) *error = @"没有可用的文件或文件夹。";
 }
 @end
@@ -394,6 +400,8 @@ static void attach_file_open(NSApplication *app) {
 }
 
 void gi_register_file_open(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
     opener = [GIFileOpen new];
     opener.pending = [NSMutableArray new];
     opener.services = [NSMutableArray new];
@@ -453,6 +461,7 @@ void gi_register_file_open(void) {
         object:nil queue:nil usingBlock:^(NSNotification *notification) {
             install_main_menu(notification.object);
         }];
+    });
 }
 void gi_take_menu_actions(void (*append)(void *, int), void *context) {
     @autoreleasepool {
@@ -477,12 +486,27 @@ void gi_take_open_files(void (*append)(void *, int, const char *), void *context
 }
 
 static NSBitmapImageRep *bitmap(const unsigned char *pixels, int width, int height) {
+    if (!pixels || width <= 0 || height <= 0) return nil;
+    size_t rowBytes = (size_t)width * 4;
     NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
         pixelsWide:width pixelsHigh:height bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES
         isPlanar:NO colorSpaceName:NSCalibratedRGBColorSpace bitmapFormat:NSBitmapFormatAlphaNonpremultiplied
-        bytesPerRow:(NSInteger)width * 4 bitsPerPixel:32];
-    if (rep.bitmapData) memcpy(rep.bitmapData, pixels, (size_t)width * height * 4);
-    return rep.bitmapData ? rep : nil;
+        bytesPerRow:(NSInteger)rowBytes bitsPerPixel:32];
+    if (!rep || !rep.bitmapData || rep.bytesPerRow < (NSInteger)rowBytes) return nil;
+    if ((size_t)rep.bytesPerRow == rowBytes) {
+        memcpy(rep.bitmapData, pixels, rowBytes * (size_t)height);
+    } else {
+        for (int row = 0; row < height; ++row) {
+            memcpy(rep.bitmapData + (size_t)row * (size_t)rep.bytesPerRow,
+                   pixels + (size_t)row * rowBytes, rowBytes);
+        }
+    }
+    return rep;
+}
+
+static void run_on_main_sync(dispatch_block_t block) {
+    if ([NSThread isMainThread]) block();
+    else dispatch_sync(dispatch_get_main_queue(), block);
 }
 
 int gi_print(const unsigned char *pixels, int width, int height, const char *title) {
@@ -490,7 +514,7 @@ int gi_print(const unsigned char *pixels, int width, int height, const char *tit
         NSBitmapImageRep *rep = bitmap(pixels, width, height);
         if (!rep) return -1;
         __block BOOL printed = NO;
-        dispatch_sync(dispatch_get_main_queue(), ^{
+        run_on_main_sync(^{
             NSPrintInfo *info = [NSPrintInfo.sharedPrintInfo copy];
             NSSize page = NSMakeSize(info.paperSize.width - info.leftMargin - info.rightMargin,
                                    info.paperSize.height - info.topMargin - info.bottomMargin);
@@ -500,7 +524,7 @@ int gi_print(const unsigned char *pixels, int width, int height, const char *tit
             view.image = image;
             view.imageScaling = NSImageScaleProportionallyUpOrDown;
             NSPrintOperation *operation = [NSPrintOperation printOperationWithView:view printInfo:info];
-            operation.jobTitle = [NSString stringWithUTF8String:title] ?: @"GImage";
+            operation.jobTitle = (title ? [NSString stringWithUTF8String:title] : nil) ?: @"GImage";
             printed = [operation runOperation];
         });
         return printed ? 1 : 0;
@@ -509,11 +533,12 @@ int gi_print(const unsigned char *pixels, int width, int height, const char *tit
 
 bool gi_wallpaper(const unsigned char *pixels, int width, int height, const char *path) {
     @autoreleasepool {
+        if (!path) return false;
         NSData *png = [bitmap(pixels, width, height) representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
         NSURL *file = url(path);
-        if (![png writeToURL:file atomically:YES]) return false;
+        if (!png || !file || ![png writeToURL:file atomically:YES]) return false;
         __block BOOL success = NO;
-        dispatch_sync(dispatch_get_main_queue(), ^{
+        run_on_main_sync(^{
             NSScreen *screen = NSScreen.mainScreen;
             success = screen && [NSWorkspace.sharedWorkspace setDesktopImageURL:file forScreen:screen options:@{} error:NULL];
         });
@@ -529,25 +554,34 @@ bool gi_wallpaper(const unsigned char *pixels, int width, int height, const char
 }
 @end
 bool gi_drag(void *native, const char *const *paths, size_t count) {
-    NSView *view = (__bridge NSView *)native;
-    if (!(NSEvent.pressedMouseButtons & 1)) return false;
-    NSWindow *window = view.window;
-    NSPoint location = [window mouseLocationOutsideOfEventStream];
-    NSEvent *event = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged location:location
-        modifierFlags:NSEvent.modifierFlags timestamp:NSProcessInfo.processInfo.systemUptime
-        windowNumber:window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1];
-    NSMutableArray<NSDraggingItem *> *items = [NSMutableArray new];
-    for (size_t i = 0; i < count; ++i) {
-        NSURL *file = url(paths[i]);
-        NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:file];
+    @autoreleasepool {
+        if (!native || !paths || count == 0) return false;
+        NSView *view = (__bridge NSView *)native;
+        if (!(NSEvent.pressedMouseButtons & 1)) return false;
+        NSWindow *window = view.window;
+        if (!window) return false;
+        NSPoint location = [window mouseLocationOutsideOfEventStream];
+        NSEvent *event = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged location:location
+            modifierFlags:NSEvent.modifierFlags timestamp:NSProcessInfo.processInfo.systemUptime
+            windowNumber:window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1];
+        if (!event) return false;
+        NSMutableArray<NSDraggingItem *> *items = [NSMutableArray new];
         NSPoint point = [view convertPoint:location fromView:nil];
-        [item setDraggingFrame:NSMakeRect(point.x - 20, point.y - 20, 40, 40)
-            contents:[NSWorkspace.sharedWorkspace iconForFile:file.path]];
-        [items addObject:item];
+        for (size_t i = 0; i < count; ++i) {
+            if (!paths[i]) continue;
+            NSURL *file = url(paths[i]);
+            if (!file) continue;
+            NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:file];
+            if (!item) continue;
+            [item setDraggingFrame:NSMakeRect(point.x - 20, point.y - 20, 40, 40)
+                contents:[NSWorkspace.sharedWorkspace iconForFile:file.path]];
+            [items addObject:item];
+        }
+        if (items.count == 0) return false;
+        static GIDragSource *source;
+        if (!source) source = [GIDragSource new];
+        return [view beginDraggingSessionWithItems:items event:event source:source] != nil;
     }
-    static GIDragSource *source;
-    if (!source) source = [GIDragSource new];
-    return [view beginDraggingSessionWithItems:items event:event source:source] != nil;
 }
 
 @interface GIVideoView : NSView
@@ -647,16 +681,28 @@ void gi_video_seek(void *handle, float time) {
 // These synchronous AVFoundation calls run on the existing probe/thumbnail workers.
 void gi_video_metadata(const char *path, void (*receive)(void *, const char *, const char *, unsigned int, unsigned int, double), void *ctx) {
     @autoreleasepool {
-        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url(path) options:nil];
+        if (!path || !receive) return;
+        NSURL *file = url(path);
+        if (!file) return;
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:file options:nil];
         AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
         if (!track) return;
         CGSize size = CGSizeApplyAffineTransform(track.naturalSize, track.preferredTransform);
+        double w = fabs(size.width), h = fabs(size.height);
+        unsigned int outW = (isfinite(w) && w > 0.0 && w <= (double)UINT_MAX) ? (unsigned int)round(w) : 0;
+        unsigned int outH = (isfinite(h) && h > 0.0 && h <= (double)UINT_MAX) ? (unsigned int)round(h) : 0;
         CMFormatDescriptionRef format = (__bridge CMFormatDescriptionRef)track.formatDescriptions.firstObject;
         FourCharCode code = format ? CMFormatDescriptionGetMediaSubType(format) : 0;
+        unsigned char bytes[4] = {
+            (unsigned char)(code >> 24), (unsigned char)((code >> 16) & 255),
+            (unsigned char)((code >> 8) & 255), (unsigned char)(code & 255)
+        };
+        bool printable = code != 0 &&
+            bytes[0] >= 0x20 && bytes[0] <= 0x7E && bytes[1] >= 0x20 && bytes[1] <= 0x7E &&
+            bytes[2] >= 0x20 && bytes[2] <= 0x7E && bytes[3] >= 0x20 && bytes[3] <= 0x7E;
         NSString *encoding = code == kCMVideoCodecType_H264 ? @"H.264 / AVC" :
             code == kCMVideoCodecType_HEVC ? @"H.265 / HEVC" :
-            code ? [NSString stringWithFormat:@"%c%c%c%c", (int)(code >> 24), (int)((code >> 16) & 255),
-                (int)((code >> 8) & 255), (int)(code & 255)] : @"视频";
+            printable ? [[NSString alloc] initWithBytes:bytes length:4 encoding:NSASCIIStringEncoding] : @"视频";
         AVAssetTrack *audio = [asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
         CMFormatDescriptionRef audioFormat = (__bridge CMFormatDescriptionRef)audio.formatDescriptions.firstObject;
         const AudioStreamBasicDescription *audioInfo = audioFormat ? CMAudioFormatDescriptionGetStreamBasicDescription(audioFormat) : NULL;
@@ -664,20 +710,21 @@ void gi_video_metadata(const char *path, void (*receive)(void *, const char *, c
             audioInfo->mFormatID == kAudioFormatMPEG4AAC ? @"AAC" : @"音频",
             audioInfo->mSampleRate, (unsigned)audioInfo->mChannelsPerFrame] : @"";
         double duration = CMTimeGetSeconds(asset.duration);
-        NSString *summary = [NSString stringWithFormat:@"%@ · %.0f × %.0f · %.2f fps%@",
-            @(strrchr(path, '.') ? strrchr(path, '.') + 1 : "video").uppercaseString,
-            fabs(size.width), fabs(size.height), track.nominalFrameRate, audioDetail];
+        NSString *ext = file.pathExtension.length > 0 ? file.pathExtension.uppercaseString : @"VIDEO";
+        NSString *summary = [NSString stringWithFormat:@"%@ · %u × %u · %.2f fps%@",
+            ext, outW, outH, track.nominalFrameRate, audioDetail];
         if (isfinite(duration)) summary = [summary stringByAppendingFormat:@" · %.2f s", duration];
-        receive(ctx, encoding.UTF8String, summary.UTF8String,
-            (unsigned int)round(fabs(size.width)), (unsigned int)round(fabs(size.height)), duration);
+        receive(ctx, encoding.UTF8String, summary.UTF8String, outW, outH, duration);
     }
 }
 
 void gi_video_thumbnail(const char *path, unsigned int edge,
     void (*receive)(void *, unsigned int, unsigned int, const unsigned char *), void *ctx) {
     @autoreleasepool {
-        if (!edge) return;
-        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url(path) options:nil];
+        if (!path || !edge || !receive) return;
+        NSURL *file = url(path);
+        if (!file) return;
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:file options:nil];
         AVAssetImageGenerator *generator = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
         generator.appliesPreferredTrackTransform = YES;
         generator.maximumSize = CGSizeMake(edge, edge);
@@ -689,14 +736,22 @@ void gi_video_thumbnail(const char *path, unsigned int edge,
         }
         size_t width = CGImageGetWidth(image), height = CGImageGetHeight(image);
         CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
-        CGContextRef context = CGBitmapContextCreate(NULL, width, height, 8, width * 4, rgb,
-            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-        if (context) {
-            CGContextDrawImage(context, CGRectMake(0, 0, width, height), image);
-            receive(ctx, (unsigned int)width, (unsigned int)height, CGBitmapContextGetData(context));
-            CGContextRelease(context);
+        if (rgb && width > 0 && height > 0 && width <= UINT_MAX && height <= UINT_MAX) {
+            CGContextRef context = CGBitmapContextCreate(NULL, width, height, 8, width * 4, rgb,
+                kCGImageAlphaNoneSkipLast | kCGBitmapByteOrder32Big);
+            if (context) {
+                CGContextDrawImage(context, CGRectMake(0, 0, width, height), image);
+                unsigned char *data = CGBitmapContextGetData(context);
+                if (data) {
+                    // Force alpha byte to 255 for straight RGBA consumers.
+                    size_t pixels = width * height;
+                    for (size_t i = 0; i < pixels; ++i) data[i * 4 + 3] = 255;
+                    receive(ctx, (unsigned int)width, (unsigned int)height, data);
+                }
+                CGContextRelease(context);
+            }
         }
-        CGColorSpaceRelease(rgb);
+        if (rgb) CGColorSpaceRelease(rgb);
         CGImageRelease(image);
     }
 }

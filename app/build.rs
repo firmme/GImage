@@ -28,6 +28,7 @@ fn embed_icon(icon: &Path) {
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let rc = out.join("gimage.rc");
     let icon = icon.canonicalize().expect("missing application icon");
+    println!("cargo:rerun-if-changed={}", icon.display());
     std::fs::copy(icon, out.join("gimage.ico")).expect("failed to stage icon");
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("gimage.manifest");
     println!("cargo:rerun-if-changed={}", manifest.display());

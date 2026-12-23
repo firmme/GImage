@@ -109,6 +109,7 @@ pub fn spawn_prefetch_worker(core: Arc<AppCore>) {
                     if buffer.state.lock().plan != plan {
                         break;
                     }
+                    let _reading = core.image_writes.read();
                     let Ok(version) = file_version(&path) else {
                         continue;
                     };

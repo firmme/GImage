@@ -57,14 +57,14 @@ mod win {
     use super::{FileOperationResult, RecycleItem};
     use windows::core::{BOOL, HRESULT, PCWSTR, Ref, Result, implement, w};
 
-    pub struct OleApartment;
+    pub struct OleApartment(std::marker::PhantomData<*const ()>);
 
     impl OleApartment {
         pub fn new() -> Result<Self> {
             unsafe {
                 OleInitialize(None)?;
             }
-            Ok(Self)
+            Ok(Self(std::marker::PhantomData))
         }
     }
 
@@ -118,19 +118,27 @@ mod win {
     }
 
     fn data_object(paths: &[PathBuf]) -> Result<IDataObject> {
-        let pidls: Vec<_> = paths
-            .iter()
-            .map(|path| unsafe { ILCreateFromPathW(PCWSTR(wide_path(path).as_ptr())).cast_const() })
-            .collect();
-        let array = if pidls.iter().any(|pidl| pidl.is_null()) {
-            Err(windows::core::Error::from_thread())
-        } else {
-            unsafe { SHCreateShellItemArrayFromIDLists(&pidls) }
+        if paths.is_empty() {
+            return Err(windows::core::Error::from(
+                windows::Win32::Foundation::E_INVALIDARG,
+            ));
+        }
+        let mut pidls = Vec::with_capacity(paths.len());
+        let mut error = None;
+        for path in paths {
+            let pidl = unsafe { ILCreateFromPathW(PCWSTR(wide_path(path).as_ptr())).cast_const() };
+            if pidl.is_null() {
+                error = Some(windows::core::Error::from_thread());
+                break;
+            }
+            pidls.push(pidl);
+        }
+        let array = match error {
+            Some(err) => Err(err),
+            None => unsafe { SHCreateShellItemArrayFromIDLists(&pidls) },
         };
         for pidl in pidls {
-            if !pidl.is_null() {
-                unsafe { ILFree(Some(pidl.cast_mut())) };
-            }
+            unsafe { ILFree(Some(pidl.cast_mut())) };
         }
         unsafe { array?.BindToHandler(None, &BHID_DataObject) }
     }
@@ -204,7 +212,7 @@ mod win {
     fn format(id: u16) -> FORMATETC {
         FORMATETC {
             cfFormat: id,
-            dwAspect: DVASPECT_CONTENT.0 as u32,
+            dwAspect: DVASPECT_CONTENT.0,
             lindex: -1,
             tymed: TYMED_HGLOBAL.0 as u32,
             ..Default::default()
@@ -216,19 +224,25 @@ mod win {
             let _ole = OleApartment::new()?;
             let data = data_object(paths)?;
             unsafe {
-                let drop_effect =
-                    format(RegisterClipboardFormatW(w!("Preferred DropEffect")) as u16);
+                let cf = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+                if cf == 0 {
+                    return Err(windows::core::Error::from_thread());
+                }
+                let drop_effect = format(cf as u16);
                 let memory = GlobalAlloc(GMEM_MOVEABLE, size_of::<u32>())?;
                 let value = GlobalLock(memory).cast::<u32>();
                 if value.is_null() {
                     let _ = GlobalFree(Some(memory));
                     return Err(windows::core::Error::from_thread());
                 }
-                *value = if cut {
-                    DROPEFFECT_MOVE.0
-                } else {
-                    DROPEFFECT_COPY.0
-                };
+                std::ptr::write_unaligned(
+                    value,
+                    if cut {
+                        DROPEFFECT_MOVE.0
+                    } else {
+                        DROPEFFECT_COPY.0
+                    },
+                );
                 let _ = GlobalUnlock(memory);
                 let mut medium = STGMEDIUM {
                     tymed: TYMED_HGLOBAL.0 as u32,
@@ -247,7 +261,7 @@ mod win {
     }
 
     pub fn has_clipboard_files() -> bool {
-        unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() }
+        unsafe { IsClipboardFormatAvailable(u32::from(CF_HDROP.0)).is_ok() }
     }
 
     pub fn get_clipboard() -> std::result::Result<(Vec<PathBuf>, bool), String> {
@@ -256,6 +270,12 @@ mod win {
             unsafe {
                 let data = OleGetClipboard()?;
                 let mut files = data.GetData(&format(CF_HDROP.0))?;
+                if files.tymed != TYMED_HGLOBAL.0 as u32 || files.u.hGlobal.0.is_null() {
+                    ReleaseStgMedium(&mut files);
+                    return Err(windows::core::Error::from(
+                        windows::Win32::Foundation::E_INVALIDARG,
+                    ));
+                }
                 let drop = HDROP(files.u.hGlobal.0);
                 let count = DragQueryFileW(drop, u32::MAX, None);
                 let paths = (0..count)
@@ -269,14 +289,18 @@ mod win {
                     .collect();
                 ReleaseStgMedium(&mut files);
                 let mut cutting = false;
-                let effect = format(RegisterClipboardFormatW(w!("Preferred DropEffect")) as u16);
-                if let Ok(mut medium) = data.GetData(&effect) {
-                    let memory = medium.u.hGlobal;
-                    if windows::Win32::System::Memory::GlobalSize(memory) >= size_of::<u32>() {
-                        let value = GlobalLock(memory).cast::<u32>();
-                        if !value.is_null() {
-                            cutting = *value & DROPEFFECT_MOVE.0 != 0;
-                            let _ = GlobalUnlock(memory);
+                let cf = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+                if cf != 0
+                    && let Ok(mut medium) = data.GetData(&format(cf as u16))
+                {
+                    if medium.tymed == TYMED_HGLOBAL.0 as u32 && !medium.u.hGlobal.0.is_null() {
+                        let memory = medium.u.hGlobal;
+                        if windows::Win32::System::Memory::GlobalSize(memory) >= size_of::<u32>() {
+                            let value = GlobalLock(memory).cast::<u32>();
+                            if !value.is_null() {
+                                cutting = std::ptr::read_unaligned(value) & DROPEFFECT_MOVE.0 != 0;
+                                let _ = GlobalUnlock(memory);
+                            }
                         }
                     }
                     ReleaseStgMedium(&mut medium);
@@ -341,7 +365,7 @@ mod win {
 
         fn PostDeleteItem(&self, _: u32, _: Ref<IShellItem>, status: HRESULT, created: Ref<IShellItem>) -> Result<()> {
             let mut log = self.log.borrow_mut();
-            if status.is_ok() && !self.source.exists() {
+            if status.is_ok() && self.source.symlink_metadata().is_err() {
                 log.deleted += 1;
                 if let Some(mut token) = created.as_ref().and_then(|item| item_name(item, SIGDN_DESKTOPABSOLUTEPARSING).ok()) {
                     token.push(0);
@@ -401,14 +425,22 @@ mod win {
     fn move_shell_item(source: &IShellItem, path: &Path) -> anyhow::Result<()> {
         anyhow::ensure!(path.symlink_metadata().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound), "目标路径已被占用");
         let parent = path.parent().ok_or_else(|| anyhow::anyhow!("目标目录不可用"))?;
-        let name: Vec<_> = path.file_name().unwrap().encode_wide().chain(Some(0)).collect();
+        let name: Vec<_> = path
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("目标文件名不可用"))?
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
         let folder = shell_item(parent)?;
         let operation: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)? };
         unsafe {
             operation.SetOperationFlags(FOFX_EARLYFAILURE | FOF_NOERRORUI)?;
             operation.MoveItem(source, &folder, PCWSTR(name.as_ptr()), None)?;
             operation.PerformOperations()?;
-            anyhow::ensure!(!operation.GetAnyOperationsAborted()?.as_bool() && path.exists(), "Windows 未能恢复项目");
+            anyhow::ensure!(
+                !operation.GetAnyOperationsAborted()?.as_bool() && path.symlink_metadata().is_ok(),
+                "Windows 未能恢复项目"
+            );
         }
         Ok(())
     }

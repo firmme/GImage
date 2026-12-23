@@ -2,16 +2,33 @@ import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { App } from "state.slint";
 import {
-    AppButton, AppSlider, AppToggle, Divider, HelpMark, SectionTitle, Segmented, Stepper, TextField,
+    AppButton, AppSlider, AppToggle, Divider, HelpMark, PixelInput, SectionTitle, Segmented, TextField,
 } from "widgets.slint";
 
 /// Centered modal panel over a dimmed scrim. Content children are inserted into
 /// the padded vertical layout of the panel.
 component DialogShell inherits Rectangle {
     in property <length> panel-width: 520px;
+    in property <bool> auto-focus-shell: true;
     callback dismissed();
 
-    background: #00000099;
+    background: Theme.scrim;
+    forward-focus: dialog-keys;
+    init => {
+        if (root.auto-focus-shell) {
+            dialog-keys.focus();
+        }
+    }
+
+    dialog-keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.dismissed();
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     scrim-ta := TouchArea {
         clicked => { root.dismissed(); }
@@ -128,10 +145,12 @@ export component ExportDialog inherits DialogShell {
             font-size: 11px;
             vertical-alignment: center;
         }
-        Stepper {
+        PixelInput {
+            width: 96px;
             min-value: 64;
             max-value: 20000;
-            step: 64;
+            label: "最大宽度";
+            suffix: "px";
             value <=> App.export-max-w;
             enabled: App.export-resize;
         }
@@ -141,10 +160,12 @@ export component ExportDialog inherits DialogShell {
             font-size: 11px;
             vertical-alignment: center;
         }
-        Stepper {
+        PixelInput {
+            width: 96px;
             min-value: 64;
             max-value: 20000;
-            step: 64;
+            label: "最大高度";
+            suffix: "px";
             value <=> App.export-max-h;
             enabled: App.export-resize;
         }
@@ -155,7 +176,7 @@ export component ExportDialog inherits DialogShell {
 
     SectionTitle { text: "同名文件处理"; height: 16px; }
     Segmented {
-        options: ["自动重命名", "跳过已存在", "覆盖（需确认）"];
+        options: ["自动重命名", "跳过", "覆盖"];
         current: App.export-policy;
         changed(i) => { App.export-policy = i; }
     }
@@ -310,5 +331,75 @@ export component TransferDialog inherits DialogShell {
         AppButton { text: "取消"; clicked => { App.transfer-choice(0, false); } }
         AppButton { text: "移动"; clicked => { App.transfer-choice(2, root.remember); } }
         AppButton { text: "复制"; primary: true; clicked => { App.transfer-choice(1, root.remember); } }
+    }
+}
+
+export component SmbDialog inherits DialogShell {
+    panel-width: 460px;
+    auto-focus-shell: false;
+    dismissed => { if (!App.smb-pending) { App.smb-open = false; } }
+    init => { address.focus(); }
+
+    DialogHeader { title: "添加 SMB 资源库"; }
+    address := TextField {
+        placeholder: App.macos ? "smb://服务器/共享名/子目录" : "smb://服务器/共享名";
+        field-label: "SMB 地址";
+        show-placeholder-on-focus: true;
+        accepted => { if (!App.smb-pending && self.text != "") { App.add-smb-library(self.text); } }
+    }
+    if App.smb-error != "": Text { text: App.smb-error; color: Theme.danger; font-size: 12px; wrap: word-wrap; }
+    HorizontalLayout {
+        alignment: end;
+        spacing: 8px;
+        AppButton { text: "取消"; ghost: true; enabled: !App.smb-pending; clicked => { App.smb-open = false; } }
+        AppButton {
+            text: App.smb-pending ? "正在连接…" : "添加";
+            primary: true;
+            enabled: !App.smb-pending && address.text != "";
+            clicked => { App.add-smb-library(address.text); }
+        }
+    }
+}
+
+export component FileRenameDialog inherits DialogShell {
+    panel-width: 380px;
+    auto-focus-shell: false;
+    dismissed => { App.file-rename = ""; }
+    property <string> name-error: App.file-name-error(field.text, App.file-name-is-asset);
+    init => {
+        field.focus();
+        field.select-range(0, App.file-name-selection-end);
+    }
+
+    DialogHeader { title: App.file-name-title; }
+    field := TextField {
+        field-label: App.file-name-title;
+        text: App.file-rename;
+        accepted => {
+            if (root.name-error == "") {
+                App.file-rename-accepted(self.text);
+                App.file-rename = "";
+            }
+        }
+    }
+    if root.name-error != "": name-warning := Text {
+        text: root.name-error;
+        color: Theme.danger;
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+    HorizontalLayout {
+        alignment: end;
+        spacing: 8px;
+        AppButton { text: "取消"; ghost: true; clicked => { App.file-rename = ""; } }
+        AppButton {
+            text: "保存";
+            primary: true;
+            enabled: root.name-error == "";
+            clicked => {
+                App.file-rename-accepted(field.text);
+                App.file-rename = "";
+            }
+        }
     }
 }

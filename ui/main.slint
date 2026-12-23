@@ -8,11 +8,11 @@ import { TasksPage, TaskNotice } from "tasks.slint";
 export { SettingsWindow } from "settings.slint";
 import { ConvertPage } from "convert.slint";
 import { RenamePage } from "rename.slint";
-import { ConfirmDialog, ExportDialog, InboxFolderMoveDialog, TransferDialog } from "dialogs.slint";
+import { ConfirmDialog, ExportDialog, FileRenameDialog, InboxFolderMoveDialog, SmbDialog, TransferDialog } from "dialogs.slint";
 
 import { TitleBar, ToolboxPanel, CardSizePanel } from "titlebar.slint";
 import { SearchFilterPanel } from "search.slint";
-import { AppButton, IconButton, TextField, WindowOutline } from "widgets.slint";
+import { IconButton, WindowOutline } from "widgets.slint";
 
 component Toast inherits Rectangle {
     in property <string> message;
@@ -23,7 +23,7 @@ component Toast inherits Rectangle {
 
     height: max(40px, toast-text.preferred-height + 18px);
     border-radius: 8px;
-    background: root.error ? #3a1d1f : Theme.elevated;
+    background: root.error ? Theme.danger-bg : Theme.elevated;
     border-width: 1px;
     border-color: root.error ? Theme.danger : Theme.border-strong;
 
@@ -32,7 +32,7 @@ component Toast inherits Rectangle {
         width: parent.width - 46px;
         height: parent.height;
         text: root.message;
-        color: root.error ? #ffb4b4 : Theme.text;
+        color: root.error ? Theme.danger-text : Theme.text;
         font-size: 12px;
         vertical-alignment: center;
         wrap: word-wrap;
@@ -88,8 +88,8 @@ export component MainWindow inherits Window {
         changed active-page => {
             App.toolbox-open = false;
             App.search-open = false;
+            App.search-preset-menu = -1;
             App.card-size-open = false;
-            App.card-size-hovered = false;
             if (self.active-page <= 1) { self.focus(); }
         }
         key-pressed(event) => {
@@ -101,8 +101,18 @@ export component MainWindow inherits Window {
                 if (event.text == Key.Escape) { App.transfer-choice(0, false); return accept; }
                 return reject;
             }
-            if (App.inbox-move-open && event.text == Key.Escape) { App.inbox-folder-move-choice(0); return accept; }
-            if (App.confirm-open || App.export-open || App.inbox-move-open) { return reject; }
+            if (App.inbox-move-open) {
+                if (event.text == Key.Escape) { App.inbox-folder-move-choice(0); return accept; }
+                return reject;
+            }
+            if (App.confirm-open) {
+                if (event.text == Key.Escape) { App.confirm-canceled(); return accept; }
+                return reject;
+            }
+            if (App.export-open) {
+                if (event.text == Key.Escape) { App.export-open = false; return accept; }
+                return reject;
+            }
             if (App.smb-open) {
                 if (event.text != Key.Escape) { return reject; }
                 if (!App.smb-pending) { App.smb-open = false; }
@@ -110,6 +120,10 @@ export component MainWindow inherits Window {
             }
             if (event.text == Key.Escape && App.toolbox-open) {
                 App.toolbox-open = false;
+                return accept;
+            }
+            if (event.text == Key.Escape && App.search-preset-menu >= 0) {
+                App.search-preset-menu = -1;
                 return accept;
             }
             if (event.text == Key.Escape && App.search-open) {
@@ -129,7 +143,7 @@ export component MainWindow inherits Window {
                 root.toggle-fullscreen();
                 return accept;
             }
-            if (App.page == 1 && (event.text == Key.Escape || event.text == " ")) {
+            if (App.page == 1 && (event.text == Key.Escape || (event.text == " " && !App.preview-video))) {
                 if (App.fullscreen) { root.toggle-fullscreen(); }
                 App.page-requested(0);
                 return accept;
@@ -150,7 +164,11 @@ export component MainWindow inherits Window {
                 }
             }
             if (App.page == 1 && !event.modifiers.alt) {
-                if (App.preview-video && (event.text == "k" || event.text == "K")) { App.video-command("toggle", 0); return accept; }
+                if (App.preview-video && (event.text == " " || event.text == "k" || event.text == "K")) {
+                    App.preview-activity += 1;
+                    App.video-command("toggle", 0);
+                    return accept;
+                }
                 if (event.text == Key.LeftArrow) { App.preview-activity += 1; App.prev-image(); return accept; }
                 if (event.text == Key.RightArrow) { App.preview-activity += 1; App.next-image(); return accept; }
             }
@@ -231,7 +249,7 @@ export component MainWindow inherits Window {
             width: app-root.width;
             fullscreen-requested => { root.toggle-fullscreen(); }
         }
-        if !App.fullscreen && ((App.toolbox-open && App.toolbox-pinned) || (App.card-size-open && App.card-size-pinned)): TouchArea {
+        if !App.fullscreen && (App.toolbox-open || App.card-size-open): TouchArea {
             x: 0px;
             y: 40px;
             width: parent.width;
@@ -243,7 +261,7 @@ export component MainWindow inherits Window {
             y: App.toolbox-y;
         }
         if App.page == 0 && !App.fullscreen && App.card-size-open: CardSizePanel {
-            x: clamp(App.card-size-x - self.width + (app-root.width < 1020px ? 32px : 73px), 4px, max(4px, app-root.width - self.width - 4px));
+            x: clamp(App.card-size-x - self.width + (app-root.width < 1020px ? 32px : 68px), 4px, max(4px, app-root.width - self.width - 4px));
             y: App.card-size-y;
         }
         if App.page == 0 && !App.fullscreen && App.search-open && App.has-browser-source: TouchArea {
@@ -266,92 +284,8 @@ export component MainWindow inherits Window {
         }
         if App.transfer-open: TransferDialog { width: app-root.width; height: app-root.height; }
         if App.inbox-move-open: InboxFolderMoveDialog { width: app-root.width; height: app-root.height; }
-        if App.smb-open: Rectangle {
-            background: #00000065;
-            TouchArea {}
-            Rectangle {
-                width: 460px;
-                height: body.preferred-height;
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                border-radius: Theme.radius;
-                border-width: 1px;
-                border-color: Theme.border-strong;
-                background: Theme.elevated;
-                VerticalLayout {
-                    body := VerticalLayout {
-                        padding: 16px;
-                        spacing: 10px;
-                        Text { text: "添加 SMB 资源库"; color: Theme.text; font-weight: 600; }
-                        address := TextField {
-                            placeholder: App.macos ? "smb://服务器/共享名/子目录" : "smb://服务器/共享名";
-                            field-label: "SMB 地址";
-                            show-placeholder-on-focus: true;
-                            init => { self.focus(); }
-                            accepted => { if (!App.smb-pending && self.text != "") { App.add-smb-library(self.text); } }
-                        }
-                        if App.smb-error != "": Text { text: App.smb-error; color: Theme.danger; wrap: word-wrap; }
-                        HorizontalLayout {
-                            alignment: end;
-                            spacing: 6px;
-                            AppButton { text: "取消"; enabled: !App.smb-pending; clicked => { App.smb-open = false; } }
-                            AppButton {
-                                text: App.smb-pending ? "正在连接…" : "添加";
-                                primary: true;
-                                enabled: !App.smb-pending && address.text != "";
-                                clicked => { App.add-smb-library(address.text); }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if App.file-rename != "": Rectangle {
-            width: parent.width;
-            height: parent.height;
-            background: #00000065;
-            TouchArea { clicked => { App.file-rename = ""; } }
-            name-dialog := Rectangle {
-                width: 360px;
-                height: max(140px, name-layout.preferred-height);
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                border-radius: 8px;
-                border-width: 1px;
-                border-color: Theme.border-strong;
-                background: Theme.elevated;
-                TouchArea {}
-                name-layout := VerticalLayout {
-                    padding: 14px;
-                    spacing: 8px;
-                    Text { text: App.file-name-title; color: Theme.text; font-weight: 600; }
-                    field := TextInput {
-                        height: 34px;
-                        single-line: true;
-                        color: Theme.text;
-                        vertical-alignment: center;
-                        text: App.file-rename;
-                        init => { self.focus(); self.set-selection-offsets(0, App.file-name-selection-end); }
-                        accepted => {
-                            if (name-error == "") { App.file-rename-accepted(self.text); App.file-rename = ""; }
-                        }
-                    }
-                    if name-error != "": name-warning := Text { text: name-error; color: Theme.danger; wrap: word-wrap; }
-                    HorizontalLayout {
-                        alignment: end;
-                        spacing: 6px;
-                        AppButton { text: "取消"; clicked => { App.file-rename = ""; } }
-                        AppButton {
-                            text: "保存";
-                            primary: true;
-                            enabled: name-error == "";
-                            clicked => { App.file-rename-accepted(field.text); App.file-rename = ""; }
-                        }
-                    }
-                }
-                property <string> name-error: App.file-name-error(field.text, App.file-name-is-asset);
-            }
-        }
+        if App.smb-open: SmbDialog { width: app-root.width; height: app-root.height; }
+        if App.file-rename != "": FileRenameDialog { width: app-root.width; height: app-root.height; }
         if App.drop-active: Rectangle {
             width: max(124px, drag-row.preferred-width + 16px);
             height: 52px;
@@ -362,7 +296,7 @@ export component MainWindow inherits Window {
             border-width: 1px;
             border-color: App.drop-valid ? Theme.accent : Theme.danger;
             background: Theme.elevated;
-            drop-shadow-color: #00000066;
+            drop-shadow-color: Theme.shadow;
             drop-shadow-blur: 10px;
             drop-shadow-offset-y: 3px;
             drag-row := HorizontalLayout {

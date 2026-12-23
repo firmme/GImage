@@ -1,6 +1,6 @@
 //! Two-level thumbnail cache.
 //!
-//! Level 1: a byte-budgeted in-memory LRU of decoded RGBA thumbnails.
+//! Level 1: a byte-budgeted O(1) in-memory LRU of decoded RGBA thumbnails.
 //! Level 2: one file per thumbnail on disk, written via temp-file + rename so a
 //! crash can never leave a half-written entry visible.
 //!
@@ -9,11 +9,10 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gimage_core::RgbaImage;
@@ -21,18 +20,39 @@ use image::codecs::{jpeg::JpegEncoder, png::PngEncoder};
 use image::{
     DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageFormat, ImageReader,
 };
+use parking_lot::Mutex;
 
-/// Bump when the thumbnail pipeline changes, to invalidate all cached images.
-pub const CACHE_VERSION: u32 = 2;
+/// Bump when the thumbnail pipeline or hash format changes, to invalidate all cached images.
+pub const CACHE_VERSION: u32 = 3;
 
 const CACHE_EXT: &str = "gthc";
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
-fn file_limit(edge: u32) -> usize {
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn jpeg_limit(edge: u32) -> usize {
     match edge {
         0..=160 => 24 * 1024,
         161..=320 => 64 * 1024,
         _ => 160 * 1024,
     }
+}
+
+fn png_limit(edge: u32) -> usize {
+    match edge {
+        0..=160 => 96 * 1024,
+        161..=320 => 256 * 1024,
+        _ => 512 * 1024,
+    }
+}
+
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -56,16 +76,36 @@ impl ThumbKey {
     }
 
     fn file_stem(&self) -> String {
-        let mut hasher = DefaultHasher::new();
-        self.hash(&mut hasher);
-        format!("{:016x}", hasher.finish())
+        let mut h = FNV_OFFSET_BASIS;
+        h = fnv1a_update(h, &self.path_hash.to_le_bytes());
+        h = fnv1a_update(h, &self.file_size.to_le_bytes());
+        h = fnv1a_update(h, &self.mtime_ns.to_le_bytes());
+        h = fnv1a_update(h, &self.max_edge.to_le_bytes());
+        h = fnv1a_update(h, &self.version.to_le_bytes());
+        format!("{h:016x}")
     }
 }
 
+/// Stable deterministic 64-bit hash of a path across runs and Rust compiler upgrades.
 pub fn hash_path(path: &Path) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    path.hash(&mut hasher);
-    hasher.finish()
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        fnv1a_update(FNV_OFFSET_BASIS, path.as_os_str().as_bytes())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let mut h = FNV_OFFSET_BASIS;
+        for unit in path.as_os_str().encode_wide() {
+            h = fnv1a_update(h, &unit.to_le_bytes());
+        }
+        h
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        fnv1a_update(FNV_OFFSET_BASIS, path.to_string_lossy().as_bytes())
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -79,35 +119,102 @@ pub struct CacheStats {
     pub misses: u64,
 }
 
-struct MemEntry {
+struct LruNode {
+    key: ThumbKey,
     image: Arc<RgbaImage>,
     bytes: usize,
-    tick: u64,
+    prev: Option<usize>,
+    next: Option<usize>,
 }
 
+/// O(1) doubly-linked intrusive LRU cache backed by a slot vector and free list.
 struct MemCache {
-    entries: HashMap<ThumbKey, MemEntry>,
+    index: HashMap<ThumbKey, usize>,
+    nodes: Vec<Option<LruNode>>,
+    free: Vec<usize>,
+    head: Option<usize>, // most recently used
+    tail: Option<usize>, // least recently used
     budget: usize,
     used: usize,
-    tick: u64,
 }
 
 impl MemCache {
     fn new(budget: usize) -> Self {
         Self {
-            entries: HashMap::new(),
+            index: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
             budget,
             used: 0,
-            tick: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    fn detach(&mut self, idx: usize) {
+        let (prev, next) = {
+            let node = self.nodes[idx].as_ref().expect("valid LRU node");
+            (node.prev, node.next)
+        };
+        if let Some(p) = prev {
+            self.nodes[p].as_mut().expect("valid prev node").next = next;
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            self.nodes[n].as_mut().expect("valid next node").prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        let node = self.nodes[idx].as_mut().expect("valid LRU node");
+        node.prev = None;
+        node.next = None;
+    }
+
+    fn attach_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        {
+            let node = self.nodes[idx].as_mut().expect("valid LRU node");
+            node.prev = None;
+            node.next = old_head;
+        }
+        if let Some(h) = old_head {
+            self.nodes[h].as_mut().expect("valid head node").prev = Some(idx);
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
+    }
+
+    fn remove_idx(&mut self, idx: usize) {
+        self.detach(idx);
+        if let Some(node) = self.nodes[idx].take() {
+            self.used = self.used.saturating_sub(node.bytes);
+            self.index.remove(&node.key);
+            self.free.push(idx);
+        }
+    }
+
+    fn evict_to_budget(&mut self, extra_bytes: usize) {
+        while self.used.saturating_add(extra_bytes) > self.budget {
+            let Some(victim) = self.tail else {
+                break;
+            };
+            self.remove_idx(victim);
         }
     }
 
     fn get(&mut self, key: &ThumbKey) -> Option<Arc<RgbaImage>> {
-        self.tick += 1;
-        let tick = self.tick;
-        let entry = self.entries.get_mut(key)?;
-        entry.tick = tick;
-        Some(entry.image.clone())
+        let idx = *self.index.get(key)?;
+        if self.head != Some(idx) {
+            self.detach(idx);
+            self.attach_front(idx);
+        }
+        self.nodes[idx].as_ref().map(|node| node.image.clone())
     }
 
     fn put(&mut self, key: ThumbKey, image: Arc<RgbaImage>) {
@@ -115,36 +222,41 @@ impl MemCache {
         if bytes > self.budget {
             return;
         }
-        self.tick += 1;
-        if let Some(old) = self.entries.remove(&key) {
-            self.used = self.used.saturating_sub(old.bytes);
+        if let Some(&idx) = self.index.get(&key) {
+            self.remove_idx(idx);
         }
-        while self.used + bytes > self.budget {
-            let Some(victim) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.tick)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            if let Some(removed) = self.entries.remove(&victim) {
-                self.used = self.used.saturating_sub(removed.bytes);
-            }
-        }
-        self.entries.insert(
-            key,
-            MemEntry {
-                image,
-                bytes,
-                tick: self.tick,
-            },
-        );
-        self.used += bytes;
+        self.evict_to_budget(bytes);
+        let node = LruNode {
+            key: key.clone(),
+            image,
+            bytes,
+            prev: None,
+            next: None,
+        };
+        let idx = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = Some(node);
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            slot
+        };
+        self.index.insert(key, idx);
+        self.attach_front(idx);
+        self.used = self.used.saturating_add(bytes);
+    }
+
+    fn set_budget(&mut self, budget: usize) {
+        self.budget = budget;
+        self.evict_to_budget(0);
     }
 
     fn clear(&mut self) {
-        self.entries.clear();
+        self.index.clear();
+        self.nodes.clear();
+        self.free.clear();
+        self.head = None;
+        self.tail = None;
         self.used = 0;
     }
 }
@@ -152,13 +264,16 @@ impl MemCache {
 pub struct ThumbnailCache {
     root: PathBuf,
     mem: Mutex<MemCache>,
-    counters: Mutex<(u64, u64, u64)>, // memory hits, disk hits, misses
+    memory_hits: AtomicU64,
+    disk_hits: AtomicU64,
+    misses: AtomicU64,
     disk: Mutex<DiskState>,
     epoch: AtomicU64,
 }
 
 struct DiskState {
     bytes: u64,
+    files: usize,
     budget: u64,
 }
 
@@ -167,13 +282,16 @@ impl ThumbnailCache {
     pub fn new(root: PathBuf, memory_budget_bytes: usize) -> io::Result<Self> {
         fs::create_dir_all(&root)?;
         remove_stale_temp_files(&root);
-        let bytes = disk_usage(&root)?.0;
+        let (bytes, files) = disk_usage(&root)?;
         Ok(Self {
             root,
             mem: Mutex::new(MemCache::new(memory_budget_bytes)),
-            counters: Mutex::new((0, 0, 0)),
+            memory_hits: AtomicU64::new(0),
+            disk_hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
             disk: Mutex::new(DiskState {
                 bytes,
+                files,
                 budget: u64::MAX,
             }),
             epoch: AtomicU64::new(0),
@@ -190,9 +308,9 @@ impl ThumbnailCache {
 
     /// Fast in-memory LRU lookup only (no disk I/O). Safe to call on the UI thread.
     pub fn get_memory(&self, key: &ThumbKey) -> Option<Arc<RgbaImage>> {
-        let hit = self.mem.lock().unwrap().get(key);
+        let hit = self.mem.lock().get(key);
         if hit.is_some() {
-            self.counters.lock().unwrap().0 += 1;
+            self.memory_hits.fetch_add(1, Ordering::Relaxed);
         }
         hit
     }
@@ -200,19 +318,19 @@ impl ThumbnailCache {
     /// Memory hit -> disk hit -> miss. Disk hits are promoted into memory.
     pub fn get(&self, key: &ThumbKey) -> Option<Arc<RgbaImage>> {
         let epoch = self.epoch();
-        if let Some(hit) = self.mem.lock().unwrap().get(key) {
-            self.counters.lock().unwrap().0 += 1;
+        if let Some(hit) = self.mem.lock().get(key) {
+            self.memory_hits.fetch_add(1, Ordering::Relaxed);
             return Some(hit);
         }
         match self.read_disk(key) {
             Some(image) => {
                 let image = Arc::new(image);
                 self.put_memory(key, image.clone(), epoch);
-                self.counters.lock().unwrap().1 += 1;
+                self.disk_hits.fetch_add(1, Ordering::Relaxed);
                 Some(image)
             }
             None => {
-                self.counters.lock().unwrap().2 += 1;
+                self.misses.fetch_add(1, Ordering::Relaxed);
                 None
             }
         }
@@ -230,25 +348,21 @@ impl ThumbnailCache {
     }
 
     pub fn put_memory(&self, key: &ThumbKey, image: Arc<RgbaImage>, epoch: u64) {
-        let mut mem = self.mem.lock().unwrap();
+        let mut mem = self.mem.lock();
         if epoch == self.epoch() {
             mem.put(key.clone(), image);
         }
     }
 
     pub fn set_memory_budget(&self, budget: usize) {
-        let mut mem = self.mem.lock().unwrap();
-        if budget < mem.used {
-            mem.clear();
-        }
-        mem.budget = budget;
+        self.mem.lock().set_budget(budget);
     }
 
     pub fn persist(&self, key: &ThumbKey, image: &RgbaImage, epoch: u64) {
         if epoch != self.epoch() {
             return;
         }
-        let encoded = match encode_thumbnail(image, file_limit(key.max_edge)) {
+        let encoded = match encode_thumbnail(image, key.max_edge) {
             Ok(Some(encoded)) => encoded,
             Ok(None) => return,
             Err(err) => {
@@ -256,15 +370,21 @@ impl ThumbnailCache {
                 return;
             }
         };
-        let mut disk = self.disk.lock().unwrap();
+        let mut disk = self.disk.lock();
         if epoch != self.epoch() || encoded.len() as u64 > disk.budget {
             return;
         }
         let path = self.file_path(key);
-        let previous = path.metadata().map_or(0, |meta| meta.len());
+        let previous = path.metadata().ok().map(|meta| meta.len());
         match write_disk(&path, &encoded) {
             Ok(()) => {
-                disk.bytes = disk.bytes.saturating_sub(previous) + encoded.len() as u64;
+                match previous {
+                    Some(old) => disk.bytes = disk.bytes.saturating_sub(old) + encoded.len() as u64,
+                    None => {
+                        disk.bytes = disk.bytes.saturating_add(encoded.len() as u64);
+                        disk.files = disk.files.saturating_add(1);
+                    }
+                }
                 if disk.bytes > disk.budget {
                     let target = disk.budget - disk.budget / 10;
                     if let Err(err) = self.prune_locked(&mut disk, target) {
@@ -277,58 +397,61 @@ impl ThumbnailCache {
     }
 
     fn read_disk(&self, key: &ThumbKey) -> Option<RgbaImage> {
-        let max_bytes = file_limit(key.max_edge);
+        let path = self.file_path(key);
+        let max_bytes = png_limit(key.max_edge);
+        let mut file = fs::File::open(&path).ok()?;
         let mut bytes = Vec::new();
-        fs::File::open(self.file_path(key))
-            .ok()?
+        let read_ok = (&mut file)
             .take((max_bytes + 1) as u64)
             .read_to_end(&mut bytes)
-            .ok()?;
-        if bytes.len() > max_bytes {
+            .is_ok();
+        drop(file);
+        if !read_ok || bytes.len() > max_bytes {
+            self.remove_corrupt_file(&path);
             return None;
         }
-        let mut reader = ImageReader::new(Cursor::new(bytes))
-            .with_guessed_format()
-            .ok()?;
-        if !matches!(reader.format(), Some(ImageFormat::Jpeg | ImageFormat::Png)) {
+        let Some(image) = decode_cached_bytes(bytes, key.max_edge) else {
+            self.remove_corrupt_file(&path);
             return None;
+        };
+        Some(image)
+    }
+
+    fn remove_corrupt_file(&self, path: &Path) {
+        let mut disk = self.disk.lock();
+        let len = path.metadata().ok().map(|m| m.len());
+        if fs::remove_file(path).is_ok()
+            && let Some(len) = len
+        {
+            disk.bytes = disk.bytes.saturating_sub(len);
+            disk.files = disk.files.saturating_sub(1);
         }
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(key.max_edge);
-        limits.max_image_height = Some(key.max_edge);
-        limits.max_alloc = Some(8 * u64::from(key.max_edge).pow(2) + 1024 * 1024);
-        reader.limits(limits);
-        let decoder = reader.into_decoder().ok()?;
-        let (width, height) = decoder.dimensions();
-        if width == 0 || height == 0 || width.max(height) > key.max_edge {
-            return None;
-        }
-        let image = DynamicImage::from_decoder(decoder).ok()?.into_rgba8();
-        Some(RgbaImage::new(width, height, image.into_raw()))
     }
 
     pub fn stats(&self) -> CacheStats {
         let (memory_bytes, memory_items) = {
-            let mem = self.mem.lock().unwrap();
-            (mem.used, mem.entries.len())
+            let mem = self.mem.lock();
+            (mem.used, mem.len())
         };
-        let (disk_bytes, disk_files) = disk_usage(&self.root).unwrap_or((0, 0));
-        let (mh, dh, misses) = *self.counters.lock().unwrap();
+        let (disk_bytes, disk_files) = {
+            let disk = self.disk.lock();
+            (disk.bytes, disk.files)
+        };
         CacheStats {
             memory_bytes,
             memory_items,
             disk_bytes,
             disk_files,
-            memory_hits: mh,
-            disk_hits: dh,
-            misses,
+            memory_hits: self.memory_hits.load(Ordering::Relaxed),
+            disk_hits: self.disk_hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
         }
     }
 
     /// Deletes oldest entries until the cache fits `max_bytes`.
     /// Returns the number of bytes freed.
     pub fn set_disk_budget(&self, max_bytes: u64) -> io::Result<u64> {
-        let mut disk = self.disk.lock().unwrap();
+        let mut disk = self.disk.lock();
         disk.budget = max_bytes;
         self.prune_locked(&mut disk, max_bytes)
     }
@@ -336,15 +459,25 @@ impl ThumbnailCache {
     fn prune_locked(&self, disk: &mut DiskState, max_bytes: u64) -> io::Result<u64> {
         let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
         for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
-            let meta = entry.metadata()?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
             if meta.is_file() && entry.path().extension().is_some_and(|ext| ext == CACHE_EXT) {
                 let modified = meta.modified().unwrap_or(UNIX_EPOCH);
                 files.push((modified, meta.len(), entry.path()));
             }
         }
         let total: u64 = files.iter().map(|(_, len, _)| *len).sum();
+        let mut count = files.len();
         disk.bytes = total;
+        disk.files = count;
         if total <= max_bytes {
             return Ok(0);
         }
@@ -357,47 +490,91 @@ impl ThumbnailCache {
             }
             if fs::remove_file(&path).is_ok() {
                 freed += len;
-                remaining -= len;
+                remaining = remaining.saturating_sub(len);
+                count = count.saturating_sub(1);
             }
         }
         disk.bytes = remaining;
+        disk.files = count;
         Ok(freed)
     }
 
     pub fn clear(&self) -> io::Result<()> {
-        let mut disk = self.disk.lock().unwrap();
+        let mut disk = self.disk.lock();
         self.epoch.fetch_add(1, Ordering::AcqRel);
-        self.mem.lock().unwrap().clear();
+        self.mem.lock().clear();
         for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
             let path = entry.path();
-            if path.extension().is_some_and(|ext| ext == CACHE_EXT) && entry.file_type()?.is_file() {
-                match fs::remove_file(path) {
-                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-                    _ => {}
+            if path.extension().is_some_and(|ext| ext == CACHE_EXT) {
+                let is_file = match entry.file_type() {
+                    Ok(ft) => ft.is_file(),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                    Err(err) => return Err(err),
+                };
+                if is_file {
+                    match fs::remove_file(path) {
+                        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                        _ => {}
+                    }
                 }
             }
         }
-        disk.bytes = disk_usage(&self.root)?.0;
+        let (bytes, files) = disk_usage(&self.root)?;
+        disk.bytes = bytes;
+        disk.files = files;
         Ok(())
     }
 }
 
-fn encode_thumbnail(image: &RgbaImage, limit: usize) -> image::ImageResult<Option<Vec<u8>>> {
+fn decode_cached_bytes(bytes: Vec<u8>, max_edge: u32) -> Option<RgbaImage> {
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    if !matches!(reader.format(), Some(ImageFormat::Jpeg | ImageFormat::Png)) {
+        return None;
+    }
+    let edge = u64::from(max_edge);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(max_edge);
+    limits.max_image_height = Some(max_edge);
+    limits.max_alloc = Some(
+        edge.saturating_mul(edge)
+            .saturating_mul(8)
+            .saturating_add(1024 * 1024),
+    );
+    reader.limits(limits);
+    let decoder = reader.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 || width.max(height) > max_edge {
+        return None;
+    }
+    let image = DynamicImage::from_decoder(decoder).ok()?.into_rgba8();
+    Some(RgbaImage::new(width, height, image.into_raw()))
+}
+
+fn encode_thumbnail(image: &RgbaImage, max_edge: u32) -> image::ImageResult<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
-    if image.pixels.chunks_exact(4).any(|pixel| pixel[3] < 255) {
+    let (pixels, _) = image.pixels.as_chunks::<4>();
+    if pixels.iter().any(|pixel| pixel[3] < 255) {
+        let limit = png_limit(max_edge);
         PngEncoder::new(&mut bytes).write_image(
             &image.pixels,
             image.width,
             image.height,
             ExtendedColorType::Rgba8,
         )?;
+        Ok((bytes.len() <= limit).then_some(bytes))
     } else {
-        let rgb: Vec<u8> = image
-            .pixels
-            .chunks_exact(4)
-            .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
-            .collect();
+        let limit = jpeg_limit(max_edge);
+        let mut rgb = Vec::with_capacity(pixels.len() * 3);
+        for pixel in pixels {
+            rgb.extend_from_slice(&pixel[..3]);
+        }
         for quality in [83, 65, 45] {
             bytes.clear();
             JpegEncoder::new_with_quality(&mut bytes, quality).encode(
@@ -410,12 +587,13 @@ fn encode_thumbnail(image: &RgbaImage, limit: usize) -> image::ImageResult<Optio
                 break;
             }
         }
+        Ok((bytes.len() <= limit).then_some(bytes))
     }
-    Ok((bytes.len() <= limit).then_some(bytes))
 }
 
 fn write_disk(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension(format!("{}.{CACHE_EXT}.tmp", std::process::id()));
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}.{seq}.{CACHE_EXT}.tmp", std::process::id()));
     let result = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, path));
     if result.is_err() {
         let _ = fs::remove_file(tmp);
@@ -455,8 +633,16 @@ fn disk_usage(root: &Path) -> io::Result<(u64, usize)> {
     let mut bytes = 0u64;
     let mut files = 0usize;
     for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        let meta = entry.metadata()?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
         if meta.is_file() && entry.path().extension().is_some_and(|ext| ext == CACHE_EXT) {
             bytes += meta.len();
             files += 1;
@@ -520,13 +706,41 @@ mod tests {
     }
 
     #[test]
-    fn memory_budget_evicts_oldest() {
+    fn memory_budget_evicts_lru_and_shrinks_incrementally() {
         let mut mem = MemCache::new(64 * 4 * 2); // room for two 64x1 images
         mem.put(key(160), Arc::new(sample(64, 1)));
         mem.put(key(320), Arc::new(sample(64, 1)));
+        // Touch 160 so 320 becomes LRU.
+        assert!(mem.get(&key(160)).is_some());
         mem.put(key(640), Arc::new(sample(64, 1)));
-        assert_eq!(mem.entries.len(), 2);
-        assert!(!mem.entries.contains_key(&key(160)));
+        assert_eq!(mem.len(), 2);
+        assert!(mem.index.contains_key(&key(160)));
+        assert!(!mem.index.contains_key(&key(320)));
+        assert!(mem.index.contains_key(&key(640)));
+
+        // Shrinking budget evicts only oldest (160), keeping MRU (640).
+        mem.set_budget(64 * 4);
+        assert_eq!(mem.len(), 1);
+        assert!(mem.index.contains_key(&key(640)));
+    }
+
+    #[test]
+    fn hash_path_is_deterministic() {
+        let p = Path::new("sample/photo.jpg");
+        assert_eq!(hash_path(p), hash_path(p));
+        assert_ne!(hash_path(p), hash_path(Path::new("sample/other.jpg")));
+    }
+
+    #[test]
+    fn corrupt_disk_entry_is_removed() {
+        let dir = temp_dir("corrupt");
+        let cache = ThumbnailCache::new(dir.clone(), 1024 * 1024).unwrap();
+        let k = key(160);
+        let path = cache.file_path(&k);
+        fs::write(&path, b"not an image").unwrap();
+        assert!(cache.get(&k).is_none());
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

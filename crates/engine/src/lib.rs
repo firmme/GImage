@@ -34,11 +34,13 @@
 //! `quality` as well. Animated GIF/animated WebP/APNG and multi-size ICO files
 //! are decoded as their first frame only. See the `codec` module for details.
 
-mod codec;
-mod export;
-mod pipeline;
+mod animated;
 mod annotations;
+mod codec;
+mod exif_info;
+mod export;
 mod extended;
+mod pipeline;
 
 use std::path::{Path, PathBuf};
 
@@ -47,11 +49,20 @@ use gimage_core::{
     ImageEngine, ImageInfo, RgbaImage,
 };
 
+pub use animated::{AnimatedClip, AnimatedFrame, AnimationLoop, decode_animation};
+pub use annotations::draw_from as draw_annotations_from;
+pub use annotations::text_available as annotation_text_available;
+pub use codec::replacement_format;
+pub use exif_info::{ExifDetails, read_exif};
 pub use export::{export_image, export_image_checked, resolve_destination, transform_export, unique_destination, write_atomic, write_atomic_checked};
 pub use pipeline::{apply_orientation, rotate_image};
-pub use annotations::text_available as annotation_text_available;
-pub use annotations::draw_from as draw_annotations_from;
-pub use codec::replacement_format;
+
+/// Decode an in-memory encoded image (e.g. bundled application icon) into RGBA8 pixels.
+pub fn decode_rgba_bytes(bytes: &[u8]) -> Option<RgbaImage> {
+    let image = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let (width, height) = image.dimensions();
+    Some(RgbaImage::new(width, height, image.into_raw()))
+}
 
 /// Identify the encoded image format from its signature when supported.
 pub fn image_encoding(path: &Path) -> Option<String> {

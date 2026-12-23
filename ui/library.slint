@@ -3,12 +3,13 @@ import { Theme } from "theme.slint";
 import { App, InboxFolderRow, LibraryRow } from "state.slint";
 import { Icon } from "icons.slint";
 import { DirectoryMenu, IconMenu } from "context.slint";
-import { AppButton, Chip, FullName, IconButton, FolderDragArea } from "widgets.slint";
+import { AppButton, Chip, FullName, IconButton, FolderDragArea, SlimScrollbar } from "widgets.slint";
 
 component TreeEntry inherits Rectangle {
     in property <LibraryRow> item;
     callback activate();
     callback focus-node();
+    callback context-requested(length, length);
     in property <bool> keyboard-selected: false;
     in property <bool> starts-tree: false;
     in property <int> row-index: -1;
@@ -28,7 +29,7 @@ component TreeEntry inherits Rectangle {
     function open-menu(x: length, y: length) {
         root.focus-node();
         App.refresh-clipboard();
-        folder-menu.show-at-pointer(x, y);
+        root.context-requested(x, y);
     }
 
     if root.starts-tree: Rectangle {
@@ -36,15 +37,6 @@ component TreeEntry inherits Rectangle {
         width: parent.width;
         y: 0px;
         background: Theme.border;
-    }
-    folder-menu := DirectoryMenu {
-        directory: root.item.path;
-        tree: true;
-        shortcut: root.item.shortcut;
-        sort-library-roots: root.item.depth == 0 && !root.item.shortcut;
-        pinned: root.item.pinned;
-        available: root.item.available;
-        color-index: root.item.color-index;
     }
     row-hover := FolderDragArea {
         directory: root.item.path;
@@ -147,6 +139,7 @@ component SectionHeader inherits HorizontalLayout {
     spacing: 2px;
     Rectangle {
         horizontal-stretch: 1;
+        min-width: 0px;
         border-radius: 5px;
         background: hit.has-hover || keys.has-focus ? Theme.hover : transparent;
         Text {
@@ -219,50 +212,9 @@ export component SectionResize inherits Rectangle {
     }
 }
 
-component SidebarScrollbar inherits Rectangle {
-    in property <length> content-height;
-    in-out property <length> content-y;
-    property <length> range: max(0px, root.content-height - root.height);
-    property <bool> scrolling: false;
-    width: 8px;
-    visible: root.range > 0px;
-    changed content-y => {
-        root.scrolling = true;
-        fade.restart();
-    }
-    fade := Timer { interval: 750ms; triggered => { self.stop(); root.scrolling = false; } }
-    thumb := Rectangle {
-        x: root.width - self.width;
-        width: hit.has-hover || hit.pressed ? 5px : 3px;
-        height: min(root.height, max(20px, root.height * root.height / max(1px, root.content-height)));
-        y: (root.height - self.height) * clamp(-root.content-y / max(1px, root.range), 0, 1);
-        border-radius: 3px;
-        background: Theme.text-dim;
-        opacity: root.scrolling || hit.has-hover || hit.pressed ? 1 : 0;
-        animate opacity { duration: 140ms; }
-    }
-    hit := TouchArea {
-        property <length> anchor;
-        property <length> scroll-start;
-        pointer-event(event) => {
-            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
-                if (self.mouse-y < thumb.y || self.mouse-y > thumb.y + thumb.height) {
-                    root.content-y = -root.range * clamp((self.mouse-y - thumb.height / 2) / max(1px, root.height - thumb.height), 0, 1);
-                }
-                self.anchor = self.mouse-y;
-                self.scroll-start = root.content-y;
-            }
-        }
-        moved => {
-            if (self.pressed) {
-                root.content-y = clamp(self.scroll-start - (self.mouse-y - self.anchor) * root.range / max(1px, root.height - thumb.height), -root.range, 0px);
-            }
-        }
-    }
-}
-
 component InboxEntry inherits Rectangle {
     in property <InboxFolderRow> folder;
+    callback context-requested(length, length);
     height: 30px;
     border-radius: 5px;
     background: App.inbox-path == folder.path ? Theme.accent-soft : hit.has-hover || keys.has-focus ? Theme.hover : transparent;
@@ -303,19 +255,11 @@ component InboxEntry inherits Rectangle {
             return reject;
         }
     }
-    inbox-menu := IconMenu {
-        shown-count: root.folder.available ? 2 : 1;
-        commands: [
-            { label: "复制完整路径", icon: "link", action: "copy-path", shown: true },
-            { label: App.macos ? "在访达中打开" : App.windows ? "在资源管理器中打开" : "打开文件夹", icon: "external", action: "open", shown: root.folder.available },
-        ];
-        chosen(action) => { App.folder-action(root.folder.path, action); }
-    }
     hit := FolderDragArea {
         directory: root.folder.path;
         inbox: true;
         drag-enabled: root.folder.available;
-        context-requested(x, y) => { inbox-menu.show-at-pointer(x, y); }
+        context-requested(x, y) => { root.context-requested(x, y); }
         clicked => { if (root.folder.available && !self.drag-started) { keys.focus(); App.browse-inbox(root.folder.path); } }
     }
     if folder.has-children && folder.available: TouchArea {
@@ -324,7 +268,7 @@ component InboxEntry inherits Rectangle {
         clicked => { keys.focus(); App.toggle-inbox-folder(root.folder.path); }
         pointer-event(event) => {
             if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
-                inbox-menu.show-at-pointer(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                root.context-requested(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
             }
         }
     }
@@ -333,6 +277,35 @@ component InboxEntry inherits Rectangle {
 
 export component LibrarySidebar inherits Rectangle {
     background: Theme.surface;
+    property <string> menu-tree-path: "";
+    property <bool> menu-tree-shortcut: false;
+    property <bool> menu-tree-root: false;
+    property <bool> menu-tree-pinned: false;
+    property <bool> menu-tree-available: true;
+    property <int> menu-tree-color: 0;
+    property <string> menu-inbox-path: "";
+    property <bool> menu-inbox-available: true;
+    property <string> menu-recent-path: "";
+
+    function show-tree-menu(item: LibraryRow, x: length, y: length) {
+        root.menu-tree-path = item.path;
+        root.menu-tree-shortcut = item.shortcut;
+        root.menu-tree-root = item.depth == 0 && !item.shortcut;
+        root.menu-tree-pinned = item.pinned;
+        root.menu-tree-available = item.available;
+        root.menu-tree-color = item.color-index;
+        shared-tree-menu.show-at-pointer(x, y);
+    }
+    function show-inbox-menu(folder: InboxFolderRow, x: length, y: length) {
+        root.menu-inbox-path = folder.path;
+        root.menu-inbox-available = folder.available;
+        shared-inbox-menu.show-at-pointer(x, y);
+    }
+    function show-recent-menu(path: string, x: length, y: length) {
+        root.menu-recent-path = path;
+        shared-recent-menu.show-at-pointer(x, y);
+    }
+
     property <length> tree-top: tree.absolute-position.y;
     property <length> tree-bottom: tree-top + (App.library-collapsed ? 0px : tree.visible-height);
     property <length> tree-scroll: tree.content-y;
@@ -349,7 +322,7 @@ export component LibrarySidebar inherits Rectangle {
     property <bool> show-all-formats: false;
     property <bool> resize-recent: !App.recent-collapsed && App.recent-folders.length > 1;
     property <bool> resize-inbox: !App.inbox-collapsed && App.inbox-folders.length > 1;
-    property <int> format-columns: max(1, floor((root.width - 32px) / 56px));
+    property <int> format-columns: max(1, floor((root.width - 28px) / 70px));
     property <int> shown-formats: root.show-all-formats ? App.format-chips.length : min(6, App.format-chips.length);
     property <length> format-content: ceil(root.shown-formats / root.format-columns) * 29px;
     property <bool> resize-formats: !App.formats-collapsed && root.format-content > 29px;
@@ -408,21 +381,12 @@ export component LibrarySidebar inherits Rectangle {
                     background: App.folder-path == folder.path ? Theme.accent-soft : recent.has-hover ? Theme.hover : transparent;
                     Icon { name: "folder"; size: 16px; x: 8px; y: 7px; tint: Theme.text-muted; }
                     recent-focus := FocusScope {}
-                    menu := IconMenu {
-                        shown-count: 3;
-                        commands: [
-                            { label: "复制完整路径", icon: "link", action: "copy-path", shown: true },
-                            { label: App.macos ? "在访达中打开" : App.windows ? "在资源管理器中打开" : "打开文件夹", icon: "external", action: "open", shown: true },
-                            { label: "从最近打开移除", icon: "close", action: "remove", shown: true, divider: true },
-                        ];
-                        chosen(action) => { App.folder-action(folder.path, action); }
-                        recent := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { recent-focus.focus(); App.folder-action(folder.path, "browse"); }
-                            pointer-event(event) => {
-                                if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
-                                    menu.show-at-pointer(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
-                                }
+                    recent := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { recent-focus.focus(); App.folder-action(folder.path, "browse"); }
+                        pointer-event(event) => {
+                            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
+                                root.show-recent-menu(folder.path, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                             }
                         }
                     }
@@ -441,11 +405,14 @@ export component LibrarySidebar inherits Rectangle {
                 vertical-alignment: center;
                 height: parent.height;
             }
-            SidebarScrollbar {
+            SlimScrollbar {
+                auto-hide: true;
                 x: parent.width - self.width;
                 height: parent.height;
-                content-height: App.recent-folders.length * 30px;
-                content-y <=> recent-list.content-y;
+                content: App.recent-folders.length * 30px;
+                viewport: recent-list.visible-height;
+                offset: -recent-list.content-y;
+                moved(value) => { recent-list.content-y = -value; }
             }
         }
         if !App.recent-collapsed && !root.resize-recent: Rectangle { height: 7px; }
@@ -466,7 +433,10 @@ export component LibrarySidebar inherits Rectangle {
             inbox-list := ListView {
                 horizontal-scrollbar-policy: always-off;
                 vertical-scrollbar-policy: always-off;
-                for folder in App.inbox-folders: InboxEntry { folder: folder; }
+                for folder in App.inbox-folders: InboxEntry {
+                    folder: folder;
+                    context-requested(x, y) => { root.show-inbox-menu(folder, x, y); }
+                }
             }
             if App.inbox-folders.length == 0: Text {
                 x: 8px;
@@ -476,11 +446,14 @@ export component LibrarySidebar inherits Rectangle {
                 vertical-alignment: center;
                 height: parent.height;
             }
-            SidebarScrollbar {
+            SlimScrollbar {
+                auto-hide: true;
                 x: parent.width - self.width;
                 height: parent.height;
-                content-height: App.inbox-folders.length * 30px;
-                content-y <=> inbox-list.content-y;
+                content: App.inbox-folders.length * 30px;
+                viewport: inbox-list.visible-height;
+                offset: -inbox-list.content-y;
+                moved(value) => { inbox-list.content-y = -value; }
             }
         }
         if root.resize-inbox: SectionResize {
@@ -493,10 +466,34 @@ export component LibrarySidebar inherits Rectangle {
             collapsed: App.library-collapsed;
             toggle => { App.library-collapsed = !App.library-collapsed; }
             IconButton { icon: "plus"; side: 24px; tip: "添加资源库"; clicked => { App.library-collapsed = false; App.add-library(); } }
-            if App.windows || App.macos: IconButton { icon: "network-drive"; side: 24px; tip: "输入 SMB 地址"; clicked => { App.library-collapsed = false; App.smb-error = ""; App.smb-open = true; } }
-            IconButton { icon: "locate"; side: 24px; tip: "定位当前目录"; enabled: App.folder-path != ""; clicked => { App.library-collapsed = false; App.library-header-action("locate"); } }
-            IconButton { icon: "expand-tree"; side: 24px; tip: "展开全部目录"; enabled: App.library-tree.length > 0; clicked => { App.library-collapsed = false; App.library-header-action("expand"); } }
-            IconButton { icon: "collapse-tree"; side: 24px; tip: "折叠全部目录"; enabled: App.library-tree.length > 0; clicked => { App.library-header-action("collapse"); } }
+            library-more := IconMenu {
+                width: 24px;
+                height: 24px;
+                menu-width: 176px;
+                property <bool> s-smb: App.windows || App.macos;
+                property <bool> s-locate: App.folder-path != "";
+                property <bool> s-tree: App.library-tree.length > 0;
+                shown-count: (self.s-smb ? 1 : 0) + (self.s-locate ? 1 : 0) + (self.s-tree ? 2 : 0);
+                commands: [
+                    { label: "输入 SMB 地址", icon: "network-drive", action: "smb", shown: self.s-smb },
+                    { label: "定位当前目录", icon: "locate", action: "locate", shown: self.s-locate, divider: self.s-smb },
+                    { label: "展开全部目录", icon: "expand-tree", action: "expand", shown: self.s-tree, divider: self.s-smb || self.s-locate },
+                    { label: "折叠全部目录", icon: "collapse-tree", action: "collapse", shown: self.s-tree },
+                ];
+                chosen(action) => {
+                    if (action == "smb") { App.library-collapsed = false; App.smb-error = ""; App.smb-open = true; }
+                    else if (action == "locate") { App.library-collapsed = false; App.library-header-action("locate"); }
+                    else if (action == "expand") { App.library-collapsed = false; App.library-header-action("expand"); }
+                    else if (action == "collapse") { App.library-header-action("collapse"); }
+                }
+                IconButton {
+                    icon: "menu";
+                    side: 24px;
+                    tip: "更多资源库操作";
+                    enabled: library-more.shown-count > 0;
+                    clicked => { library-more.show-at(0px, 26px); }
+                }
+            }
         }
         tree-keys := FocusScope {
             height: root.tree-body;
@@ -568,6 +565,7 @@ export component LibrarySidebar inherits Rectangle {
                     keyboard-selected: tree-keys.has-focus && App.tree-index == index;
                     focus-node => { App.tree-focus = folder.path; App.tree-index = index; tree-keys.focus(); }
                     activate => { App.tree-focus = folder.path; App.tree-index = index; tree-keys.focus(); App.tree-action(folder.path, "open"); }
+                    context-requested(x, y) => { root.show-tree-menu(folder, x, y); }
                 }
             }
             if App.library-tree.length == 0: Text {
@@ -578,11 +576,14 @@ export component LibrarySidebar inherits Rectangle {
                 font-size: 12px;
                 vertical-alignment: center;
             }
-            SidebarScrollbar {
+            SlimScrollbar {
+                auto-hide: true;
                 x: parent.width - self.width;
                 height: parent.height;
-                content-height: App.library-tree.length * 30px;
-                content-y <=> tree.content-y;
+                content: App.library-tree.length * 30px;
+                viewport: tree.visible-height;
+                offset: -tree.content-y;
+                moved(value) => { tree.content-y = -value; }
             }
         }
         Rectangle { vertical-stretch: 1; }
@@ -622,21 +623,54 @@ export component LibrarySidebar inherits Rectangle {
                 for f[index] in App.format-chips: Chip {
                     visible: index < formats.count;
                     emphasized-selection: true;
-                    x: mod(index, root.format-columns) * 56px;
+                    x: mod(index, root.format-columns) * 70px;
                     y: floor(index / root.format-columns) * 29px;
-                    width: 52px;
+                    width: 66px;
                     height: 26px;
                     text: f.label;
                     active: f.active;
                     clicked => { App.format-chip-clicked(f.label); }
                 }
             }
-            SidebarScrollbar {
+            SlimScrollbar {
+                auto-hide: true;
                 x: parent.width - self.width;
                 height: parent.height;
-                content-height: formats.content-height;
-                content-y <=> formats.content-y;
+                content: formats.content-height;
+                viewport: formats.visible-height;
+                offset: -formats.content-y;
+                moved(value) => { formats.content-y = -value; }
             }
         }
+    }
+
+    shared-tree-menu := DirectoryMenu {
+        x: 0px; y: 0px; width: 0px; height: 0px;
+        directory: root.menu-tree-path;
+        tree: true;
+        shortcut: root.menu-tree-shortcut;
+        sort-library-roots: root.menu-tree-root;
+        pinned: root.menu-tree-pinned;
+        available: root.menu-tree-available;
+        color-index: root.menu-tree-color;
+    }
+    shared-inbox-menu := IconMenu {
+        x: 0px; y: 0px; width: 0px; height: 0px;
+        shown-count: root.menu-inbox-available ? 2 : 1;
+        commands: [
+            { label: "复制完整路径", icon: "link", action: "copy-path", shown: true },
+            { label: App.reveal-folder-label, icon: "external", action: "open", shown: root.menu-inbox-available },
+        ];
+        chosen(action) => { App.folder-action(root.menu-inbox-path, action); }
+    }
+    shared-recent-menu := IconMenu {
+        x: 0px; y: 0px; width: 0px; height: 0px;
+        shown-count: 3;
+        commands: [
+            { label: "复制完整路径", icon: "link", action: "copy-path", shown: true },
+            { label: App.reveal-folder-label, icon: "external", action: "open", shown: true },
+            { label: "从最近打开移除", icon: "close", action: "remove", shown: true, divider: true },
+        ];
+        chosen(action) => { App.folder-action(root.menu-recent-path, action); }
     }
 }

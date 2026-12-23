@@ -10,7 +10,19 @@ pub fn draw(image: &mut RgbaImage, params: &EditParams) {
 }
 
 pub fn draw_from(image: &mut RgbaImage, params: &EditParams, start: usize) {
+    let Some(expected) = (image.width as usize)
+        .checked_mul(image.height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+    else {
+        return;
+    };
+    if image.width == 0 || image.height == 0 || image.pixels.len() != expected {
+        return;
+    }
     for mark in params.annotations.iter().skip(start) {
+        if !mark.is_valid() {
+            continue;
+        }
         let points: Vec<_> = mark
             .points
             .iter()
@@ -21,50 +33,68 @@ pub fn draw_from(image: &mut RgbaImage, params: &EditParams, start: usize) {
             .collect();
         let width = (mark.width * image.width.min(image.height) as f32).max(1.0);
         match mark.kind {
-            AnnotationKind::Mosaic => mosaic(image, points[0], points[1], width),
-            AnnotationKind::Text => text(image, mark, points[0], width),
+            AnnotationKind::Mosaic => {
+                if let [a, b, ..] = points.as_slice() {
+                    mosaic(image, *a, *b, width);
+                }
+            }
+            AnnotationKind::Text => {
+                if let [at, ..] = points.as_slice() {
+                    text(image, mark, *at, width);
+                }
+            }
             _ => stroke(image, mark, &points, width),
         }
     }
 }
 
 fn stroke(image: &mut RgbaImage, mark: &Annotation, points: &[(f32, f32)], width: f32) {
+    let Some(&(x, y)) = points.first() else {
+        return;
+    };
     let kind = mark.kind;
     let mut builder = PathBuilder::new();
-    let (x, y) = points[0];
-    let path = if points.iter().all(|p| *p == points[0]) {
+    let path = if points.iter().all(|p| *p == (x, y)) {
         builder.push_circle(x, y, width * 0.5);
         builder.finish()
     } else {
         if matches!(kind, AnnotationKind::Line | AnnotationKind::Arrow) {
-            for segment in mark.style.line_segments(points[0], points[1], width) {
-                builder.move_to(segment[0].0, segment[0].1);
-                for &(x, y) in &segment[1..] {
-                    builder.line_to(x, y);
+            let Some(&end) = points.get(1) else {
+                return;
+            };
+            for segment in mark.style.line_segments((x, y), end, width) {
+                if let Some(&(sx, sy)) = segment.first() {
+                    builder.move_to(sx, sy);
+                    for &(px, py) in &segment[1..] {
+                        builder.line_to(px, py);
+                    }
                 }
             }
         } else {
             builder.move_to(x, y);
-            for &(x, y) in &points[1..] {
-                builder.line_to(x, y);
+            for &(px, py) in &points[1..] {
+                builder.line_to(px, py);
             }
         }
         if kind == AnnotationKind::Polygon {
             builder.close();
-        } else if kind == AnnotationKind::Arrow {
-            let (bx, by) = points[1];
+        } else if kind == AnnotationKind::Arrow
+            && let Some(&(bx, by)) = points.get(1)
+        {
             let length = (bx - x).hypot(by - y);
-            let head = (width * 4.0).max(6.0).min(length * 0.65);
-            let (dx, dy) = ((bx - x) / length, (by - y) / length);
-            builder.move_to(
-                bx - dx * head - dy * head * 0.5,
-                by - dy * head + dx * head * 0.5,
-            );
-            builder.line_to(bx, by);
-            builder.line_to(
-                bx - dx * head + dy * head * 0.5,
-                by - dy * head - dx * head * 0.5,
-            );
+            if length > f32::EPSILON {
+                let head = (width * 4.0).max(6.0).min(length * 0.65);
+                let (dx, dy) = ((bx - x) / length, (by - y) / length);
+                builder.move_to(
+                    bx - dx * head - dy * head * 0.5,
+                    by - dy * head + dx * head * 0.5,
+                );
+                builder.line_to(bx, by);
+                builder.line_to(
+                    bx - dx * head + dy * head * 0.5,
+                    by - dy * head - dx * head * 0.5,
+                );
+            }
         }
         builder.finish().and_then(|path| {
             path.stroke(
@@ -102,11 +132,21 @@ fn paint(image: &mut RgbaImage, path: &Path, rgb: [u8; 3], alpha: u8) {
         return;
     }
     let width = x1 - x0;
-    // Bound scratch space independently of the full image height.
+    // Bound scratch space independently of the full image height and reuse across stripes.
+    let stripe_h = (y1 - y0).min(128);
+    let Some(mut mask) = Mask::new(width, stripe_h) else {
+        return;
+    };
     for y in (y0..y1).step_by(128) {
-        let Some(mut mask) = Mask::new(width, (y1 - y).min(128)) else {
-            return;
-        };
+        let rows = (y1 - y).min(128);
+        if rows != mask.height() {
+            let Some(tail) = Mask::new(width, rows) else {
+                return;
+            };
+            mask = tail;
+        } else {
+            mask.clear();
+        }
         mask.fill_path(
             path,
             FillRule::Winding,
@@ -114,15 +154,12 @@ fn paint(image: &mut RgbaImage, path: &Path, rgb: [u8; 3], alpha: u8) {
             Transform::from_translate(-(x0 as f32), -(y as f32)),
         );
         for (row, coverage) in mask.data().chunks_exact(width as usize).enumerate() {
-            for (column, mask) in coverage.iter().copied().enumerate() {
-                if mask != 0 {
-                    blend(
-                        image,
-                        x0 + column as u32,
-                        y + row as u32,
-                        rgb,
-                        (u16::from(mask) * u16::from(alpha) / 255) as u8,
-                    );
+            for (column, coverage_byte) in coverage.iter().copied().enumerate() {
+                if coverage_byte != 0 {
+                    let eff_alpha = (u16::from(coverage_byte) * u16::from(alpha) / 255) as u8;
+                    if eff_alpha != 0 {
+                        blend(image, x0 + column as u32, y + row as u32, rgb, eff_alpha);
+                    }
                 }
             }
         }
@@ -149,7 +186,9 @@ fn mosaic(image: &mut RgbaImage, a: (f32, f32), b: (f32, f32), width: f32) {
             let mut sums = [0u64; 4];
             for row in y..end_y {
                 let offset = (row as usize * image.width as usize + x as usize) * 4;
-                for pixel in image.pixels[offset..offset + (end_x - x) as usize * 4].chunks_exact(4)
+                for pixel in image.pixels[offset..offset + (end_x - x) as usize * 4]
+                    .as_chunks::<4>()
+                    .0
                 {
                     for (sum, value) in sums.iter_mut().zip(pixel) {
                         *sum += u64::from(*value);
@@ -160,8 +199,9 @@ fn mosaic(image: &mut RgbaImage, a: (f32, f32), b: (f32, f32), width: f32) {
             let rgba = sums.map(|sum| (sum / count) as u8);
             for row in y..end_y {
                 let offset = (row as usize * image.width as usize + x as usize) * 4;
-                for pixel in
-                    image.pixels[offset..offset + (end_x - x) as usize * 4].chunks_exact_mut(4)
+                for pixel in image.pixels[offset..offset + (end_x - x) as usize * 4]
+                    .as_chunks_mut::<4>()
+                    .0
                 {
                     pixel.copy_from_slice(&rgba);
                 }
@@ -179,8 +219,13 @@ fn fonts() -> &'static [FontArc] {
         [
             windows.join("Fonts/msyh.ttc"),
             windows.join("Fonts/segoeui.ttf"),
-            PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+            PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
+            PathBuf::from("/System/Library/Fonts/Hiragino Sans GB.ttc"),
+            PathBuf::from("/System/Library/Fonts/STHeiti Light.ttc"),
             PathBuf::from("/System/Library/Fonts/Supplemental/Arial.ttf"),
+            PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+            PathBuf::from("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"),
+            PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
         ]
         .iter()
         .filter_map(|path| std::fs::read(path).ok())
@@ -219,13 +264,10 @@ fn text(image: &mut RgbaImage, mark: &Annotation, at: (f32, f32), size: f32) {
                 outline.draw(|dx, dy, coverage| {
                     let (px, py) = (origin.x as i64 + dx as i64, origin.y as i64 + dy as i64);
                     if px >= 0 && py >= 0 && px < image.width as i64 && py < image.height as i64 {
-                        blend(
-                            image,
-                            px as u32,
-                            py as u32,
-                            mark.color,
-                            (coverage * 255.0).round() as u8,
-                        );
+                        let alpha = (coverage * 255.0).round() as u8;
+                        if alpha != 0 {
+                            blend(image, px as u32, py as u32, mark.color, alpha);
+                        }
                     }
                 });
             }

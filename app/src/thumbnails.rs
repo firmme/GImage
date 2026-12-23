@@ -76,23 +76,26 @@ fn thumb_worker(core: Weak<AppCore>, rx: Receiver<()>, disk: Sender<CacheWrite>)
         }
         let (image, generated) = match cached {
             Some(image) => (image, false),
-            None => match if gimage_core::ImageFormat::from_media_path(&request.path).is_some_and(|format| format.is_video()) {
-                crate::video::thumbnail(&request.path, request.px)
-                    .ok_or_else(|| gimage_core::EngineError::decode(&request.path, "没有可用的视频缩略图"))
-            } else {
-                core.engine.thumbnail(&request.path, request.px)
-            } {
-                Ok(image) => {
-                    let image = Arc::new(image);
-                    core.cache
-                        .put_memory(&key, Arc::clone(&image), request.cache_epoch);
-                    (image, true)
+            None => {
+                let _reading = core.image_writes.read();
+                match if gimage_core::ImageFormat::from_media_path(&request.path).is_some_and(|format| format.is_video()) {
+                    crate::video::thumbnail(&request.path, request.px)
+                        .ok_or_else(|| gimage_core::EngineError::decode(&request.path, "没有可用的视频缩略图"))
+                } else {
+                    core.engine.thumbnail(&request.path, request.px)
+                } {
+                    Ok(image) => {
+                        let image = Arc::new(image);
+                        core.cache
+                            .put_memory(&key, Arc::clone(&image), request.cache_epoch);
+                        (image, true)
+                    }
+                    Err(error) => {
+                        core.emit(AppEvent::Thumbnail { request, result: Err(error.user_message()) });
+                        continue;
+                    }
                 }
-                Err(error) => {
-                    core.emit(AppEvent::Thumbnail { request, result: Err(error.user_message()) });
-                    continue;
-                }
-            },
+            }
         };
         let epoch = request.cache_epoch;
         core.emit(AppEvent::Thumbnail { request, result: Ok(Arc::clone(&image)) });
@@ -121,24 +124,27 @@ pub fn spawn_render_worker(core: Arc<AppCore>, rx: Receiver<Option<RenderRequest
                 if request.seq < core.render_seq.load(std::sync::atomic::Ordering::SeqCst) {
                     continue;
                 }
-                let result = if request.kind == RenderKind::Editor {
-                    render_editor(&request, &mut editor, |adjustments| {
-                        core.engine
-                            .render(&request.path, adjustments, request.max_edge)
-                    })
-                    .map(pixel_buffer)
-                } else if let Some(options) = request.conversion.as_ref() {
-                    core.engine
-                        .render(&request.path, &request.params, request.max_edge)
-                        .and_then(|image| {
-                            gimage_engine::transform_export(image, options, request.max_edge)
-                                .map(|image| pixel_buffer(&image))
-                                .map_err(|message| {
-                                    gimage_core::EngineError::decode(&request.path, message)
-                                })
+                let result = {
+                    let _reading = core.image_writes.read();
+                    if request.kind == RenderKind::Editor {
+                        render_editor(&request, &mut editor, |adjustments| {
+                            core.engine
+                                .render(&request.path, adjustments, request.max_edge)
                         })
-                } else {
-                    render_preview(&core, &request)
+                        .map(pixel_buffer)
+                    } else if let Some(options) = request.conversion.as_ref() {
+                        core.engine
+                            .render(&request.path, &request.params, request.max_edge)
+                            .and_then(|image| {
+                                gimage_engine::transform_export(image, options, request.max_edge)
+                                    .map(|image| pixel_buffer(&image))
+                                    .map_err(|message| {
+                                        gimage_core::EngineError::decode(&request.path, message)
+                                    })
+                            })
+                    } else {
+                        render_preview(&core, &request)
+                    }
                 };
                 if request.seq != core.render_seq.load(std::sync::atomic::Ordering::SeqCst) {
                     continue;
@@ -200,6 +206,7 @@ fn render_preview(
 struct EditorCache {
     source: std::path::PathBuf,
     version: Option<FileVersion>,
+    max_edge: Option<u32>,
     adjustments: EditParams,
     base: RgbaImage,
     composed: RgbaImage,
@@ -218,6 +225,7 @@ fn render_editor<'a>(
     if !cache.as_ref().is_some_and(|cached| {
         cached.source == request.path
             && cached.version == version
+            && cached.max_edge == request.max_edge
             && cached.adjustments == adjustments
             && version.is_some()
     }) {
@@ -225,6 +233,7 @@ fn render_editor<'a>(
         *cache = Some(EditorCache {
             source: request.path.clone(),
             version,
+            max_edge: request.max_edge,
             adjustments,
             composed: base.clone(),
             base,
@@ -245,6 +254,29 @@ fn render_editor<'a>(
     gimage_engine::draw_annotations_from(&mut cache.composed, &params, cache.annotations.len());
     cache.annotations = params.annotations;
     Ok(&cache.composed)
+}
+
+pub fn spawn_probe_worker(
+    core: Arc<AppCore>,
+    rx: crossbeam_channel::Receiver<(i64, std::path::PathBuf)>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("gimage-probe".into())
+        .spawn(move || {
+            while let Ok((id, path)) = rx.recv() {
+                let _reading = core.image_writes.read();
+                let Ok(version) = file_version(&path) else { continue };
+                let Ok(info) = core.engine.probe(&path) else { continue };
+                if file_version(&path).ok() != Some(version) { continue; }
+                drop(_reading);
+                if let Some(Err(error)) = core.with_image_catalog_write(id, |catalog| {
+                    catalog.update_probe(id, &path, version, &info)
+                }) {
+                    tracing::warn!(%error, id, "failed to update image dimensions");
+                }
+                core.emit(AppEvent::ProbeReady { id, path, version, info });
+            }
+        });
 }
 
 #[cfg(test)]
@@ -294,26 +326,8 @@ mod editor_tests {
         request.params.flip_vertical = true;
         render_editor(&request, &mut cache, base).unwrap();
         assert_eq!(decodes.get(), 2);
+        request.max_edge = Some(256);
+        render_editor(&request, &mut cache, base).unwrap();
+        assert_eq!(decodes.get(), 3);
     }
-}
-
-pub fn spawn_probe_worker(
-    core: Arc<AppCore>,
-    rx: crossbeam_channel::Receiver<(i64, std::path::PathBuf)>,
-) {
-    let _ = std::thread::Builder::new()
-        .name("gimage-probe".into())
-        .spawn(move || {
-            while let Ok((id, path)) = rx.recv() {
-                let Ok(version) = file_version(&path) else { continue };
-                let Ok(info) = core.engine.probe(&path) else { continue };
-                if file_version(&path).ok() != Some(version) { continue; }
-                if let Some(Err(error)) = core.with_image_catalog(id, |catalog| {
-                    catalog.update_probe(id, &path, version, &info)
-                }) {
-                    tracing::warn!(%error, id, "failed to update image dimensions");
-                }
-                core.emit(AppEvent::ProbeReady { id, path, version, info });
-            }
-        });
 }

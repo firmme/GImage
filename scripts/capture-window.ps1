@@ -1,7 +1,7 @@
 param(
-    [string]$Exe = "E:\RustBuild\gimage\debug\gimage.exe",
+    [string]$Exe = (Join-Path (Split-Path -Parent $PSScriptRoot) "target\debug\gimage.exe"),
     [string[]]$AppArgs = @(),
-    [string]$Out = "E:\code\GImage\docs\images\shot.png",
+    [string]$Out = (Join-Path (Split-Path -Parent $PSScriptRoot) "docs\images\shot.png"),
     [int]$WaitSeconds = 8,
     [string]$Renderer = "winit-software"
 )

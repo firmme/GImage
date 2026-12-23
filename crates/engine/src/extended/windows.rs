@@ -57,8 +57,10 @@ fn open_wic(path: &Path) -> windows::core::Result<(IWICImagingFactory, IWICBitma
     Ok((factory, decoder))
 }
 
+pub(crate) type FrameProperties = (Option<(f64, f64)>, Option<u32>);
+
 /// Read the first frame's resolution and pixel format before pixel conversion.
-pub(crate) fn frame_properties(path: &Path) -> windows::core::Result<(Option<(f64, f64)>, Option<u32>)> {
+pub(crate) fn frame_properties(path: &Path) -> windows::core::Result<FrameProperties> {
     let _apartment = Apartment::new()?;
     let (factory, decoder) = open_wic(path)?;
     let frame = unsafe { decoder.GetFrame(0)? };
@@ -85,10 +87,35 @@ pub fn has_decoder(class: &GUID) -> bool {
     result.is_ok()
 }
 
+fn heif_supports_avif() -> bool {
+    let Ok(_apartment) = Apartment::new() else {
+        return false;
+    };
+    let result: windows::core::Result<bool> = (|| unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let info: IWICBitmapDecoderInfo =
+            factory.CreateComponentInfo(&CLSID_WICHeifDecoder)?.cast()?;
+        let mut len = 0u32;
+        info.GetFileExtensions(&mut [], &mut len)?;
+        if len == 0 {
+            return Ok(false);
+        }
+        let mut buf = vec![0u16; len as usize];
+        info.GetFileExtensions(&mut buf, &mut len)?;
+        let text = String::from_utf16_lossy(&buf[..len as usize]);
+        Ok(text.to_ascii_lowercase().contains(".avif"))
+    })();
+    result.unwrap_or(false)
+}
+
 pub fn available_formats() -> Vec<ImageFormat> {
     let mut formats = Vec::new();
     if has_decoder(&CLSID_WICHeifDecoder) {
         formats.push(ImageFormat::Heic);
+        if heif_supports_avif() {
+            formats.push(ImageFormat::Avif);
+        }
     }
     if has_decoder(&CLSID_WICRAWDecoder) || has_decoder(&CLSID_WICAdngDecoder) {
         formats.push(ImageFormat::Raw);
@@ -177,6 +204,7 @@ pub fn wic_decode(
         let preview = unsafe { decoder.GetPreview() }.or_else(|_| unsafe { frame.GetThumbnail() });
         if let Ok(preview) = preview
             && let Ok((w, h)) = dimensions(&preview)
+            && engine.guard_pixels(path, w, h).is_ok()
             && w.max(h)
                 >= if thumbnail {
                     edge.min(width.max(height)) / 2
@@ -246,7 +274,14 @@ fn decode_native_scale(
         .checked_mul(pixel_size)
         .filter(|stride| u64::from(*stride) * u64::from(height) <= u64::from(u32::MAX))
         .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))?;
-    let mut buffer = vec![0; stride as usize * height as usize];
+    let total_bytes = (stride as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))?;
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(total_bytes)
+        .map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))?;
+    buffer.resize(total_bytes, 0);
     unsafe {
         transform.CopyPixels(
             ptr::null(),
@@ -257,6 +292,17 @@ fn decode_native_scale(
             stride,
             &mut buffer,
         )?;
+        if width.max(height) <= edge {
+            if pixel_format == GUID_WICPixelFormat32bppRGBA {
+                return Ok(RgbaImage::new(width, height, buffer));
+            }
+            if pixel_format == GUID_WICPixelFormat32bppBGRA {
+                for pixel in buffer.as_chunks_mut::<4>().0 {
+                    pixel.swap(0, 2);
+                }
+                return Ok(RgbaImage::new(width, height, buffer));
+            }
+        }
         let bitmap =
             factory.CreateBitmapFromMemory(width, height, &pixel_format, stride, &buffer)?;
         read_pixels(factory, &bitmap, Some(edge))
@@ -297,7 +343,14 @@ fn read_pixels(
                 WICBitmapPaletteTypeCustom,
             )?;
         }
-        let mut pixels = vec![0; stride as usize * out_h as usize];
+        let total_bytes = (stride as usize)
+            .checked_mul(out_h as usize)
+            .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))?;
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(total_bytes)
+            .map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))?;
+        pixels.resize(total_bytes, 0);
         converter.CopyPixels(ptr::null(), stride, &mut pixels)?;
         Ok(RgbaImage::new(out_w, out_h, pixels))
     }
@@ -329,6 +382,17 @@ fn ai_page(path: &Path) -> Result<AiPage, EngineError> {
         let doc = PdfDocument::LoadFromStreamAsync(&stream)?.join()?;
         let page = doc.GetPage(0)?;
         let size = page.Size()?;
+        if !size.Width.is_finite()
+            || !size.Height.is_finite()
+            || size.Width <= 0.0
+            || size.Height <= 0.0
+            || size.Width > u32::MAX as f32
+            || size.Height > u32::MAX as f32
+        {
+            return Err(windows::core::Error::from(
+                windows::Win32::Foundation::E_INVALIDARG,
+            ));
+        }
         Ok::<_, windows::core::Error>(AiPage {
             page,
             width: size.Width.ceil() as u32,
@@ -381,7 +445,7 @@ pub fn ai_decode(
     if u64::from(loaded) != size {
         return Err(EngineError::decode(path, "AI 画板渲染不完整"));
     }
-    let mut bytes = vec![0; size as usize];
+    let mut bytes = super::allocate_pixels(size as usize, path)?;
     reader.ReadBytes(&mut bytes).map_err(err)?;
     let image = image::load_from_memory(&bytes)
         .map_err(|e| EngineError::decode(path, e.to_string()))?

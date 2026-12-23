@@ -37,9 +37,9 @@
 ## 验证结果
 
 - Windows / Rust GNU；本机 MinGW：`E:\tools\mingw64\bin`。
-- `cargo test --workspace --offline`：76 项单元测试全部通过（cache 3、catalog 28、core 12、engine 29、task_queue 4；app 暂无单测）。原始日志：[test-results-2026-11-18.log](test-results-2026-11-18.log)。
+- `cargo test --workspace --offline`：76 项单元测试全部通过（cache 3、catalog 28、core 12、engine 29、task_queue 4；app 暂无单测）。
 - 新增 4 项回归测试：截断扫描保留旧索引；取消 / 截断 / IO 错误时保留收藏和编辑且完整扫描仍能识别删除；恰好达到数量上限时不误判截断；最终进度回调的取消被保留。
-- `cargo build -p gimage-app --offline` 成功；仍有 19 条已有未使用代码等编译警告。原始日志：[build-results-2026-11-18.log](build-results-2026-11-18.log)。
+- `cargo build -p gimage-app --offline` 成功；仍有 19 条已有未使用代码等编译警告。
 - 启动冒烟：使用独立 APPDATA / LOCALAPPDATA 与软件渲染器，打开 `samples/demo`；窗口句柄非零，数据库写入 15 条图片索引、0 条 missing，正常关闭且退出码 0。未覆盖完整 UI 点击流程或性能验收。
 - 冒烟测试目录：`C:\Users\firmm\AppData\Local\Temp\GImage-smoke-c0148c7801e4416dbcf5ae02c5cd67e8`，未修改用户正常使用的数据目录。
 

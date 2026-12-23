@@ -215,24 +215,43 @@ impl Settings {
         }
     }
 
-    /// Atomic save: write `settings.json.tmp`, then rename over the target.
+    /// Atomic save: write a unique temp file in the same directory, sync, then rename over target.
     pub fn save(&self, path: &Path) -> Result<(), SettingsError> {
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let parent = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)
             .map_err(|source| SettingsError::Write { path: path.to_path_buf(), source })?;
         let json = serde_json::to_string_pretty(&self.normalized())
             .map_err(|err| SettingsError::Invalid(err.to_string()))?;
-        let tmp = path.with_extension("json.tmp");
-        {
-            let mut file = fs::File::create(&tmp)
-                .map_err(|source| SettingsError::Write { path: tmp.clone(), source })?;
-            file.write_all(json.as_bytes())
-                .map_err(|source| SettingsError::Write { path: tmp.clone(), source })?;
-            file.sync_all()
-                .map_err(|source| SettingsError::Write { path: tmp.clone(), source })?;
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("settings.json");
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(source) = write_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(SettingsError::Write { path: tmp, source });
         }
-        fs::rename(&tmp, path)
-            .map_err(|source| SettingsError::Write { path: path.to_path_buf(), source })
+        if let Err(source) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(SettingsError::Write { path: path.to_path_buf(), source });
+        }
+        Ok(())
     }
 
     pub fn thumbnail_memory_bytes(&self) -> usize {

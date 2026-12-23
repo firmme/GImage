@@ -4,9 +4,7 @@ impl UiState {
     pub(super) fn park_editor(&mut self) {
         if self.edit.id >= 0 {
             let _ = self.core.renders.send(None);
-            if let Some(app) = self.app() {
-                app.set_edit_image(slint::Image::default());
-            }
+            self.app().set_edit_image(slint::Image::default());
         }
         if self.edit.id >= 0 && (self.edit.history.len() > 1 || !self.edit.params.is_identity()) {
             self.drafts.insert(
@@ -86,7 +84,7 @@ impl UiState {
         self.update_thumbnail_viewport(0..0);
         self.cancel_mark();
         self.select(id);
-        let Some(app) = self.app() else { return };
+        let app = self.app();
         app.set_edit_id(id as i32);
         app.set_edit_w(0);
         app.set_edit_h(0);
@@ -109,21 +107,20 @@ impl UiState {
     }
 
     pub(super) fn sync_edit_size_info(&self) {
-        if let Some(app) = self.app() {
-            let (width, height) = (self.edit.base_width, self.edit.base_height);
-            app.set_edit_original_size(if width > 0 && height > 0 {
-                format!("{width} × {height}").into()
-            } else {
-                "".into()
-            });
-            app.set_edit_info(
-                self.edit
-                    .params
-                    .edited_dimensions(width, height)
-                    .map(|(w, h)| format!("{w} × {h}").into())
-                    .unwrap_or_default(),
-            );
-        }
+        let app = self.app();
+        let (width, height) = (self.edit.base_width, self.edit.base_height);
+        app.set_edit_original_size(if width > 0 && height > 0 {
+            format!("{width} × {height}").into()
+        } else {
+            "".into()
+        });
+        app.set_edit_info(
+            self.edit
+                .params
+                .edited_dimensions(width, height)
+                .map(|(w, h)| format!("{w} × {h}").into())
+                .unwrap_or_default(),
+        );
     }
 
     pub(super) fn edit_render_now(&mut self) {
@@ -140,10 +137,8 @@ impl UiState {
             Some(1800),
         );
         self.edit.seq = seq;
-        if let Some(app) = self.app()
-            && app.get_edit_w() == 0
-        {
-            app.set_edit_loading(true);
+        if self.app().get_edit_w() == 0 {
+            self.app().set_edit_loading(true);
         }
     }
 
@@ -162,32 +157,43 @@ impl UiState {
     }
 
     pub(super) fn update_history_ui(&self) {
-        if let Some(app) = self.app() {
-            app.set_can_undo(self.edit.cursor > 0);
-            app.set_can_redo(self.edit.cursor + 1 < self.edit.history.len());
-        }
+        let app = self.app();
+        app.set_can_undo(self.edit.cursor > 0);
+        app.set_can_redo(self.edit.cursor + 1 < self.edit.history.len());
     }
 
     pub(super) fn apply_params(&mut self, mutate: impl FnOnce(&mut EditParams)) {
+        self.apply_params_inner(mutate, false);
+    }
+
+    fn apply_slider_param(&mut self, mutate: impl FnOnce(&mut EditParams)) {
+        self.apply_params_inner(mutate, true);
+    }
+
+    fn apply_params_inner(&mut self, mutate: impl FnOnce(&mut EditParams), coalesce: bool) {
         if self.edit.id < 0 || self.saving.is_some() {
             return;
         }
+        let previous = self.edit.params.clone();
         mutate(&mut self.edit.params);
         self.edit.params = self.edit.params.normalized();
-        if self.edit.last_push.elapsed() > Duration::from_millis(500) {
-            self.push_history();
+        if self.edit.params == previous {
+            return;
+        }
+        let has_redo = self.edit.cursor + 1 < self.edit.history.len();
+        if coalesce && !has_redo && self.edit.cursor > 0 && self.edit.last_push.elapsed() <= Duration::from_millis(500) {
+            self.edit.history[self.edit.cursor] = self.edit.params.clone();
             self.edit.last_push = Instant::now();
+            self.update_history_ui();
+        } else {
+            self.push_history();
+            self.edit.last_push = if coalesce {
+                Instant::now()
+            } else {
+                Instant::now() - Duration::from_secs(5)
+            };
         }
-        if let Some(app) = self.app() {
-            app.set_rotation(self.edit.params.rotation.degrees());
-            app.set_has_crop(self.edit.params.crop.is_some());
-            app.set_exposure(self.edit.params.exposure);
-            app.set_contrast(self.edit.params.contrast);
-            app.set_saturation(self.edit.params.saturation);
-            app.set_temperature(self.edit.params.temperature);
-            app.set_edit_dirty(!self.edit.params.is_identity());
-        }
-        self.sync_edit_size_info();
+        self.sync_params_ui();
         self.schedule_edit_render();
     }
 
@@ -225,17 +231,16 @@ impl UiState {
     }
 
     pub(super) fn sync_params_ui(&mut self) {
-        if let Some(app) = self.app() {
-            app.set_rotation(self.edit.params.rotation.degrees());
-            app.set_flip_h(self.edit.params.flip_horizontal);
-            app.set_flip_v(self.edit.params.flip_vertical);
-            app.set_exposure(self.edit.params.exposure);
-            app.set_contrast(self.edit.params.contrast);
-            app.set_saturation(self.edit.params.saturation);
-            app.set_temperature(self.edit.params.temperature);
-            app.set_has_crop(self.edit.params.crop.is_some());
-            app.set_edit_dirty(!self.edit.params.is_identity());
-        }
+        let app = self.app();
+        app.set_rotation(self.edit.params.rotation.degrees());
+        app.set_flip_h(self.edit.params.flip_horizontal);
+        app.set_flip_v(self.edit.params.flip_vertical);
+        app.set_exposure(self.edit.params.exposure);
+        app.set_contrast(self.edit.params.contrast);
+        app.set_saturation(self.edit.params.saturation);
+        app.set_temperature(self.edit.params.temperature);
+        app.set_has_crop(self.edit.params.crop.is_some());
+        app.set_edit_dirty(!self.edit.params.is_identity());
         self.sync_edit_size_info();
     }
 
@@ -252,15 +257,14 @@ impl UiState {
 
     pub(super) fn cancel_mark(&mut self) {
         self.mark_draft = Draft::default();
-        if let Some(app) = self.app() {
-            app.set_mark_draft("".into());
-            app.set_mark_can_finish(false);
-        }
+        let app = self.app();
+        app.set_mark_draft("".into());
+        app.set_mark_can_finish(false);
     }
 
     pub(super) fn select_mark_tool(&mut self, tool: i32) {
         self.cancel_mark();
-        let Some(app) = self.app() else { return };
+        let app = self.app();
         let tool = if app.get_mark_tool() == tool { 0 } else { tool };
         app.set_mark_tool(tool);
         app.set_mark_width(match tool {
@@ -296,9 +300,7 @@ impl UiState {
             },
         };
         self.mark_draft = Draft::default();
-        if let Some(app) = self.app() {
-            app.set_mark_can_finish(false);
-        }
+        self.app().set_mark_can_finish(false);
         if !mark.is_valid() {
             self.cancel_mark();
             return;
@@ -479,35 +481,16 @@ impl UiState {
     }
 
     pub(super) fn crop_preset(&mut self, preset: i32) {
-        let (mut width, mut height) = (self.edit.base_width, self.edit.base_height);
-        if self.edit.params.rotation.swaps_axes() {
-            std::mem::swap(&mut width, &mut height);
-        }
-        if width == 0 || height == 0 {
+        let Some(crop) = compute_crop_preset(
+            self.edit.base_width,
+            self.edit.base_height,
+            self.edit.params.rotation,
+            preset,
+        ) else {
             return;
-        }
-        let target = match preset {
-            0 => 1.0f32,
-            1 => 16.0 / 9.0,
-            2 => 4.0 / 3.0,
-            _ => return,
-        };
-        let image_aspect = width as f32 / height as f32;
-        let (cw, ch) = if image_aspect > target {
-            (target / image_aspect, 1.0)
-        } else {
-            (1.0, image_aspect / target)
-        };
-        let crop = CropRect {
-            x: (1.0 - cw) / 2.0,
-            y: (1.0 - ch) / 2.0,
-            width: cw,
-            height: ch,
         };
         self.apply_params(|params| params.crop = Some(crop));
-        if let Some(app) = self.app() {
-            app.set_crop_mode(false);
-        }
+        self.app().set_crop_mode(false);
     }
 
     pub(super) fn confirm_editor_leave(&mut self, destination: EditorDestination) -> bool {
@@ -515,14 +498,14 @@ impl UiState {
             return false;
         }
         if self.pending_confirm.is_none() {
-            self.pending_confirm = Some(PendingConfirm::LeaveEditor(destination));
-            let app = self.ui.global::<App>();
-            app.set_confirm_title("如何保存本次编辑？".into());
-            app.set_confirm_body("保存会覆盖原图，重新编码可能移除原有元数据。".into());
-            app.set_confirm_label("覆盖原图".into());
-            app.set_confirm_danger(true);
-            app.set_confirm_discard(true);
-            app.set_confirm_open(true);
+            self.open_confirm(
+                PendingConfirm::LeaveEditor(destination),
+                "如何保存本次编辑？",
+                "保存会覆盖原图，重新编码可能移除原有元数据。",
+                "覆盖原图",
+                true,
+            );
+            self.app().set_confirm_discard(true);
         }
         true
     }
@@ -547,7 +530,7 @@ impl UiState {
         self.cancel_confirm();
         let cleared = self
             .core
-            .with_image_catalog(self.edit.id, |catalog| catalog.clear_edit_session(self.edit.id));
+            .with_image_catalog_write(self.edit.id, |catalog| catalog.clear_edit_session(self.edit.id));
         if let Some(Err(error)) = cleared {
             self.toast(format!("无法丢弃编辑：{error}"), true);
             return;
@@ -572,13 +555,13 @@ impl UiState {
         {
             return;
         }
-        self.pending_confirm = Some(PendingConfirm::SaveEdit);
-        let Some(app) = self.app() else { return };
-        app.set_confirm_title("保存到原文件？".into());
-        app.set_confirm_body("保存会覆盖原文件并清空撤销历史。重新编码可能移除原有元数据。".into());
-        app.set_confirm_label("保存并覆盖".into());
-        app.set_confirm_danger(true);
-        app.set_confirm_open(true);
+        self.open_confirm(
+            PendingConfirm::SaveEdit,
+            "保存到原文件？",
+            "保存会覆盖原文件并清空撤销历史。重新编码可能移除原有元数据。",
+            "保存并覆盖",
+            true,
+        );
     }
 
     pub(super) fn save_edit(&mut self) {
@@ -588,45 +571,61 @@ impl UiState {
         let version = self.edit.version;
         let core = Arc::clone(&self.core);
         self.saving = Some(id);
-        if let Some(app) = self.app() {
-            app.set_edit_saving(true);
-        }
-        std::thread::spawn(move || {
-            let result = (|| -> Result<(), gimage_core::EngineError> {
-                let _editing = core.image_writes.write();
-                let check_version = || {
-                    let current =
-                        file_version(&path).map_err(|error| gimage_core::EngineError::io(&path, error))?;
-                    if Some(current) == version {
-                        Ok(())
-                    } else {
-                        Err(gimage_core::EngineError::encode(
-                            &path,
-                            "文件已被其它程序修改，请导出副本",
-                        ))
+        self.app().set_edit_saving(true);
+        let started = std::thread::Builder::new()
+            .name("gimage-save-edit".into())
+            .spawn(move || {
+                let result = (|| -> Result<Option<(FileVersion, gimage_core::ImageInfo)>, gimage_core::EngineError> {
+                    let _editing = core.image_writes.write();
+                    let check_version = || {
+                        let current = file_version(&path)
+                            .map_err(|error| gimage_core::EngineError::io(&path, error))?;
+                        if Some(current) == version {
+                            Ok(())
+                        } else {
+                            Err(gimage_core::EngineError::encode(
+                                &path,
+                                "文件已被其它程序修改，请导出副本",
+                            ))
+                        }
+                    };
+                    check_version()?;
+                    let format = gimage_engine::replacement_format(&path)?;
+                    let image = core.engine.render(&path, &params, None)?;
+                    gimage_engine::write_atomic_checked(
+                        core.engine.as_ref(),
+                        &image,
+                        format,
+                        95,
+                        &path,
+                        check_version,
+                    )?;
+                    let saved = file_version(&path)
+                        .ok()
+                        .zip(core.engine.probe(&path).ok());
+                    if let Some((new_version, ref info)) = saved
+                        && let Some(Err(error)) = core.with_image_catalog_write(id, |catalog| {
+                            catalog.update_saved_image(id, &path, new_version, info)
+                        })
+                    {
+                        tracing::warn!(%error, id, "failed to update saved image metadata");
                     }
-                };
-                check_version()?;
-                let format = gimage_engine::replacement_format(&path)?;
-                let image = core.engine.render(&path, &params, None)?;
-                gimage_engine::write_atomic_checked(
-                    core.engine.as_ref(),
-                    &image,
-                    format,
-                    95,
-                    &path,
-                    check_version,
-                )?;
-                if let Some(Err(error)) =
-                    core.with_image_catalog(id, |catalog| catalog.clear_edit_session(id))
-                {
-                    tracing::warn!(%error, id, "failed to clear legacy edit session");
-                }
-                Ok(())
-            })()
-            .map_err(|error| error.user_message());
-            core.emit(AppEvent::EditSaved { id, result });
-        });
+                    if let Some(Err(error)) =
+                        core.with_image_catalog_write(id, |catalog| catalog.clear_edit_session(id))
+                    {
+                        tracing::warn!(%error, id, "failed to clear legacy edit session");
+                    }
+                    Ok(saved)
+                })()
+                .map_err(|error| error.user_message());
+                core.emit(AppEvent::EditSaved { id, path, result });
+            });
+        if let Err(error) = started {
+            self.saving = None;
+            self.save_destination = None;
+            self.app().set_edit_saving(false);
+            self.toast(format!("无法启动保存任务：{error}"), true);
+        }
     }
 
     pub(super) fn edit_param(&mut self, field: &str, value: f32) {
@@ -636,15 +635,11 @@ impl UiState {
                     self.open_editor(id);
                 }
             }
-            "exposure" => self.apply_params(|params| params.exposure = value),
-            "contrast" => self.apply_params(|params| params.contrast = value),
-            "saturation" => self.apply_params(|params| params.saturation = value),
-            "temperature" => self.apply_params(|params| params.temperature = value),
-            "crop-mode" => {
-                if let Some(app) = self.app() {
-                    app.set_crop_mode(value > 0.5);
-                }
-            }
+            "exposure" => self.apply_slider_param(|params| params.exposure = value),
+            "contrast" => self.apply_slider_param(|params| params.contrast = value),
+            "saturation" => self.apply_slider_param(|params| params.saturation = value),
+            "temperature" => self.apply_slider_param(|params| params.temperature = value),
+            "crop-mode" => self.app().set_crop_mode(value > 0.5),
             _ => {}
         }
     }
@@ -660,17 +655,14 @@ impl UiState {
                 height: (a.y - b.y).abs(),
             });
         });
-        if let Some(app) = self.app() {
-            app.set_crop_mode(false);
-        }
+        self.app().set_crop_mode(false);
     }
 
     pub(super) fn toggle_crop_mode(&mut self) {
         self.cancel_mark();
-        if let Some(app) = self.app() {
-            app.set_mark_tool(0);
-        }
-        let next = !self.app().map(|app| app.get_crop_mode()).unwrap_or(false);
+        let app = self.app();
+        app.set_mark_tool(0);
+        let next = !app.get_crop_mode();
         if next {
             let had_crop = self.edit.params.crop.is_some();
             self.apply_params(|params| params.crop = None);
@@ -678,8 +670,71 @@ impl UiState {
                 self.edit_render_now();
             }
         }
-        if let Some(app) = self.app() {
-            app.set_crop_mode(next);
+        self.app().set_crop_mode(next);
+    }
+}
+
+fn compute_crop_preset(
+    base_width: u32,
+    base_height: u32,
+    rotation: gimage_core::Rotation,
+    preset: i32,
+) -> Option<CropRect> {
+    let swapped = rotation.swaps_axes();
+    let (mut width, mut height) = (base_width, base_height);
+    if swapped {
+        std::mem::swap(&mut width, &mut height);
+    }
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let target = match preset {
+        0 => 1.0f32,
+        1 => 16.0 / 9.0,
+        2 => 4.0 / 3.0,
+        _ => return None,
+    };
+    let image_aspect = width as f32 / height as f32;
+    let (mut cw, mut ch) = if image_aspect > target {
+        (target / image_aspect, 1.0)
+    } else {
+        (1.0, image_aspect / target)
+    };
+    if swapped {
+        std::mem::swap(&mut cw, &mut ch);
+    }
+    Some(CropRect {
+        x: (1.0 - cw) / 2.0,
+        y: (1.0 - ch) / 2.0,
+        width: cw,
+        height: ch,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gimage_core::Rotation;
+
+    #[test]
+    fn crop_preset_preserves_target_aspect_after_90_and_270_rotation() {
+        for rotation in [Rotation::None, Rotation::Cw90, Rotation::Cw180, Rotation::Cw270] {
+            for (preset, expected_aspect) in [(0, 1.0f32), (1, 16.0 / 9.0), (2, 4.0 / 3.0)] {
+                let crop = compute_crop_preset(1600, 1200, rotation, preset).unwrap();
+                let params = EditParams {
+                    crop: Some(crop),
+                    rotation,
+                    ..EditParams::default()
+                };
+                let (out_w, out_h) = params.edited_dimensions(1600, 1200).unwrap();
+                let actual_aspect = out_w as f32 / out_h as f32;
+                assert!(
+                    (actual_aspect - expected_aspect).abs() < 0.01,
+                    "rotation={rotation:?} preset={preset}: got {out_w}x{out_h} ({actual_aspect:.4} != {expected_aspect:.4})"
+                );
+            }
         }
+        assert!(compute_crop_preset(0, 1200, Rotation::None, 0).is_none());
+        assert!(compute_crop_preset(1600, 1200, Rotation::None, 99).is_none());
     }
 }

@@ -14,6 +14,8 @@ pub(super) struct InboxState {
     revision: u64,
     assets: Vec<Asset>,
     folders: std::collections::BTreeSet<PathBuf>,
+    unavailable_roots: HashSet<PathBuf>,
+    pub(super) current_path: Option<PathBuf>,
     removed: HashMap<PathBuf, FileVersion>,
     in_flight: HashMap<PathBuf, FileVersion>,
     contents_revision: u64,
@@ -34,7 +36,9 @@ impl InboxState {
 
 impl UiState {
     pub(super) fn configure_inbox(&mut self) {
-        let directories = self.core.settings_snapshot().watch_directories;
+        let settings = self.core.settings_snapshot();
+        let directories = settings.watch_directories;
+        let include_hidden = settings.include_hidden;
         self.publish_inbox_folders();
         if self.inbox.watch.is_none() && directories.is_empty() {
             return;
@@ -69,6 +73,7 @@ impl UiState {
                 .send(Configure {
                     revision,
                     directories,
+                    include_hidden,
                 })
                 .is_err()
         }) {
@@ -103,15 +108,31 @@ impl UiState {
 
     fn add_watch_directory(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .set_title("添加监控目录")
+            .set_title("添加待收录目录")
             .pick_folder()
         else {
             return;
         };
-        let path = match path.canonicalize() {
-            Ok(path) if path.is_dir() => path,
-            _ => {
-                self.toast("无法访问所选目录。".into(), true);
+        let core = Arc::clone(&self.core);
+        if let Err(error) = std::thread::Builder::new()
+            .name("gimage-watch-validate".into())
+            .spawn(move || {
+                let result = match path.canonicalize() {
+                    Ok(path) if path.is_dir() => Ok(path),
+                    _ => Err("无法访问所选目录。".into()),
+                };
+                core.emit(AppEvent::WatchDirectoryValidated(result));
+            })
+        {
+            self.toast(format!("无法验证所选目录：{error}"), true);
+        }
+    }
+
+    pub(super) fn finish_add_watch_directory(&mut self, result: Result<PathBuf, String>) {
+        let path = match result {
+            Ok(path) => path,
+            Err(message) => {
+                self.toast(message, true);
                 return;
             }
         };
@@ -121,7 +142,7 @@ impl UiState {
             .iter()
             .any(|config| config.path == path)
         {
-            self.toast("此目录已在监控列表中。".into(), false);
+            self.toast("此目录已在待收录列表中。".into(), false);
             return;
         }
         settings.watch_directories.push(WatchDirectory {
@@ -150,7 +171,7 @@ impl UiState {
 
     fn save_watch_directories(&mut self, settings: Settings) {
         if let Err(error) = settings.save(&gimage_core::paths::settings_path()) {
-            self.toast(format!("无法保存监控目录：{error}"), true);
+            self.toast(format!("无法保存待收录目录：{error}"), true);
             return;
         }
         self.core.update_settings(settings);
@@ -160,6 +181,16 @@ impl UiState {
     pub(super) fn inbox_changed(&mut self, revision: u64, snapshot: WatchSnapshot) {
         if revision != self.inbox.revision {
             return;
+        }
+        let unavailable: HashSet<PathBuf> = snapshot
+            .directories
+            .iter()
+            .filter(|(_, status)| *status == WatchStatus::Unavailable)
+            .map(|(config, _)| config.path.clone())
+            .collect();
+        if self.inbox.unavailable_roots != unavailable {
+            self.inbox.unavailable_roots = unavailable;
+            self.inbox.contents_revision = self.inbox.contents_revision.wrapping_add(1);
         }
         self.publish_watch_directories(
             snapshot
@@ -200,66 +231,75 @@ impl UiState {
     fn publish_inbox_folders(&mut self) {
         self.inbox.tree_serial = self.inbox.tree_serial.wrapping_add(1);
         let serial = self.inbox.tree_serial;
-        let configs = self.core.settings.read().watch_directories.clone();
-        let include_hidden = self.core.settings.read().include_hidden;
+        let settings = self.core.settings_snapshot();
+        let configs = settings.watch_directories;
+        let include_hidden = settings.include_hidden;
+        let show_hidden_assets = self.ui.global::<App>().get_show_hidden_assets();
+        let hidden_assets = settings.hidden_assets;
         let expanded = self.inbox.expanded.clone();
         let assets = self
             .inbox
             .assets
             .iter()
+            .filter(|asset| show_hidden_assets || !hidden_assets.contains(&asset.path))
             .map(|asset| asset.path.clone())
             .collect::<Vec<_>>();
         let core = Arc::clone(&self.core);
-        std::thread::spawn(move || {
-            let mut counts = HashMap::<PathBuf, i32>::new();
-            for asset in &assets {
-                for directory in asset.ancestors().skip(1) {
-                    let count = counts.entry(directory.to_owned()).or_default();
-                    *count = count.saturating_add(1);
+        if let Err(error) = std::thread::Builder::new()
+            .name("gimage-inbox-tree".into())
+            .spawn(move || {
+                let mut counts = HashMap::<PathBuf, i32>::new();
+                for asset in &assets {
+                    for directory in asset.ancestors().skip(1) {
+                        let count = counts.entry(directory.to_owned()).or_default();
+                        *count = count.saturating_add(1);
+                    }
                 }
-            }
-            let mut rows = Vec::new();
-            for config in configs {
-                let direct_count = if !config.recursive {
-                    Some(
-                        assets
-                            .iter()
-                            .filter(|asset| asset.parent() == Some(config.path.as_path()))
-                            .count()
-                            .min(i32::MAX as usize) as i32,
-                    )
-                } else {
-                    None
-                };
-                let mut pending = vec![(config.path, 0)];
-                while let Some((path, depth)) = pending.pop() {
-                    let expanded = config.recursive && expanded.contains(&path);
-                    let mut children = if expanded {
-                        child_directories(&path, include_hidden)
+                let mut rows = Vec::new();
+                for config in configs {
+                    let direct_count = if !config.recursive {
+                        Some(
+                            assets
+                                .iter()
+                                .filter(|asset| asset.parent() == Some(config.path.as_path()))
+                                .count()
+                                .min(i32::MAX as usize) as i32,
+                        )
                     } else {
-                        Vec::new()
+                        None
                     };
-                    let has_children = if expanded {
-                        !children.is_empty()
-                    } else {
-                        config.recursive && has_child_directories(&path, include_hidden)
-                    };
-                    rows.push(InboxFolderRow {
-                        name: file_name_of(&path).into(),
-                        path: display_path(&path).into(),
-                        count: direct_count
-                            .unwrap_or_else(|| counts.get(&path).copied().unwrap_or_default()),
-                        depth,
-                        expanded,
-                        has_children,
-                        available: path.is_dir(),
-                    });
-                    sort_directories(&mut children, gimage_core::FolderSort::NameAscending);
-                    pending.extend(children.into_iter().rev().map(|child| (child, depth + 1)));
+                    let mut pending = vec![(config.path, 0)];
+                    while let Some((path, depth)) = pending.pop() {
+                        let expanded = config.recursive && expanded.contains(&path);
+                        let mut children = if expanded {
+                            child_directories(&path, include_hidden)
+                        } else {
+                            Vec::new()
+                        };
+                        let has_children = if expanded {
+                            !children.is_empty()
+                        } else {
+                            config.recursive && has_child_directories(&path, include_hidden)
+                        };
+                        rows.push(InboxFolderRow {
+                            name: file_name_of(&path).into(),
+                            path: display_path(&path).into(),
+                            count: direct_count
+                                .unwrap_or_else(|| counts.get(&path).copied().unwrap_or_default()),
+                            depth,
+                            expanded: expanded && has_children,
+                            has_children,
+                            available: path.is_dir(),
+                        });
+                        sort_directories(&mut children, gimage_core::FolderSort::NameAscending);
+                        pending.extend(children.into_iter().rev().map(|child| (child, depth + 1)));
+                    }
                 }
-            }
-            core.emit(AppEvent::InboxTreeReady { serial, rows });
-        });
+                core.emit(AppEvent::InboxTreeReady { serial, rows });
+            })
+        {
+            tracing::warn!(%error, "could not build inbox folder tree");
+        }
     }
 
     pub(super) fn finish_inbox_tree(&self, serial: u64, rows: Vec<InboxFolderRow>) {
@@ -306,16 +346,29 @@ impl UiState {
         {
             return;
         }
-        if let Some(path) = self.current_inbox_path() {
-            self.open_inbox_folder(path, None, true);
+        let Some(path) = self.current_inbox_path() else {
+            self.inbox.displayed_revision = self.inbox.contents_revision;
+            return;
+        };
+        let Some(config) = self.inbox_config_for(&path) else {
+            self.inbox.displayed_revision = self.inbox.contents_revision;
+            return;
+        };
+        if self.inbox.unavailable_roots.contains(&config.path) {
+            self.inbox.displayed_revision = self.inbox.contents_revision;
+            return;
         }
+        self.open_inbox_folder(path, None, true);
     }
 
     pub(super) fn browsing_inbox(&self) -> bool {
-        !self.ui.global::<App>().get_inbox_path().is_empty()
+        self.inbox.current_path.is_some() || !self.ui.global::<App>().get_inbox_path().is_empty()
     }
 
     pub(super) fn current_inbox_path(&self) -> Option<PathBuf> {
+        if let Some(path) = &self.inbox.current_path {
+            return self.inbox_config_for(path).map(|_| path.clone());
+        }
         let display = self.ui.global::<App>().get_inbox_path();
         (!display.is_empty())
             .then(|| self.inbox_display_path(display.as_str()))
@@ -445,7 +498,7 @@ impl UiState {
             return;
         };
         let selected = refresh
-            .then(|| self.browser.selected)
+            .then_some(self.browser.selected)
             .flatten()
             .and_then(|id| actions::image_meta_for(&self.core, id))
             .map(|meta| meta.path);
@@ -514,18 +567,25 @@ impl UiState {
         let settings = self.core.settings_snapshot();
         let core = Arc::clone(&self.core);
         self.inbox.checking_move = true;
-        std::thread::spawn(move || {
-            let result = (|| {
-                let destination = valid_folder_target(&settings, &source, &destination)?;
-                let files = inspect_folder(&source)?;
-                Ok(InboxFolderMove {
-                    source,
-                    destination,
-                    other: files.other,
+        if let Err(error) = std::thread::Builder::new()
+            .name("gimage-inbox-move-plan".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(|| {
+                    let destination = valid_folder_target(&settings, &source, &destination)?;
+                    let files = inspect_folder(&source)?;
+                    Ok(InboxFolderMove {
+                        source,
+                        destination,
+                        other: files.other,
+                    })
                 })
-            })();
-            core.emit(AppEvent::InboxFolderMoveReady(result));
-        });
+                .unwrap_or_else(|_| Err("检查待收录目录时发生内部错误。".into()));
+                core.emit(AppEvent::InboxFolderMoveReady(result));
+            })
+        {
+            self.inbox.checking_move = false;
+            self.toast(format!("无法检查待收录目录：{error}"), true);
+        }
     }
 
     pub(super) fn inbox_folder_move_ready(&mut self, result: Result<InboxFolderMove, String>) {
@@ -597,7 +657,11 @@ impl UiState {
         }
     }
 
-    pub(super) fn replay_inbox_paths(&mut self, moves: &[(PathBuf, PathBuf)]) {
+    pub(super) fn replay_inbox_paths(
+        &mut self,
+        moves: &[(PathBuf, PathBuf)],
+        replayed_assets: Vec<Asset>,
+    ) {
         if moves.is_empty() {
             return;
         }
@@ -614,22 +678,10 @@ impl UiState {
             self.inbox
                 .removed
                 .retain(|removed, _| !removed.starts_with(path));
-            if let Some(config) = self
-                .core
-                .settings
-                .read()
-                .watch_directories
-                .iter()
-                .filter(|config| intake_watch::in_scope(config, path))
-                .max_by_key(|config| config.path.components().count())
-                && let Some(version) = intake_watch::ready_version(path)
-                && !assets.iter().any(|asset| asset.path == *path)
-            {
-                assets.push(Asset {
-                    path: path.clone(),
-                    source: config.path.clone(),
-                    version,
-                });
+        }
+        for restored in replayed_assets {
+            if !assets.iter().any(|asset| asset.path == restored.path) {
+                assets.push(restored);
             }
         }
         assets.sort_unstable_by(|a, b| {
@@ -725,11 +777,7 @@ fn build_inbox_session(
             Some(ScannedFile {
                 format: ImageFormat::from_media_path(&asset.path)?,
                 size_bytes: asset.version.0,
-                modified_ns: asset
-                    .version
-                    .1
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |time| time.as_nanos().min(i64::MAX as u128) as i64),
+                modified_ns: gimage_catalog::scan::system_time_ns(Some(asset.version.1)),
                 path: asset.path,
             })
         })
@@ -867,21 +915,7 @@ fn inspect_folder(source: &Path) -> Result<FolderFiles, String> {
     while let Some(entry) = entries.next() {
         let entry = entry.map_err(|error| format!("无法完整读取目录：{error}"))?;
         let path = entry.path();
-        let linked = entry.file_type().is_symlink() || {
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                path.symlink_metadata()
-                    .map_err(|error| format!("无法读取项目属性：{error}"))?
-                    .file_attributes()
-                    & 0x400
-                    != 0
-            }
-            #[cfg(not(windows))]
-            {
-                false
-            }
-        };
+        let linked = entry.file_type().is_symlink();
         if entry.file_type().is_dir() {
             if !linked {
                 continue;
@@ -957,8 +991,8 @@ pub(super) fn move_folder(
         let destination = valid_folder_target(settings, &source, &destination)?;
         let files = inspect_folder(&source)?;
         if all {
-            if other.is_empty() && !files.other.is_empty() {
-                return Err("目录新增了其他类型的文件，请重新拖动以选择处理方式。".into());
+            if files.other != other {
+                return Err("目录中的其他文件已变更，请重新拖动以确认处理方式。".into());
             }
             result = crate::transfer::file_operation(vec![source], Some(destination), true);
             return Ok(());
@@ -1024,6 +1058,9 @@ pub(super) fn move_folder(
             }
         }
         if skipped > 0 {
+            // Remove empty newly-created directories on partial/total failure so
+            // failed moves don't leave empty shells behind.
+            result.created_dirs.retain(|dir| std::fs::remove_dir(dir).is_err());
             Err(format!(
                 "已移动 {} 个素材，{skipped} 个文件未移动。{}",
                 result.moves.len(),

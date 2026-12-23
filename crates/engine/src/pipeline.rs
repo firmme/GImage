@@ -98,13 +98,15 @@ pub fn apply_orientation(image: RgbaImage, orientation: u16) -> RgbaImage {
             buffer
         }
         5 => {
-            let rotated = imageops::rotate90(&buffer);
-            imageops::flip_horizontal(&rotated)
+            let mut rotated = imageops::rotate90(&buffer);
+            imageops::flip_horizontal_in_place(&mut rotated);
+            rotated
         }
         6 => imageops::rotate90(&buffer),
         7 => {
-            let rotated = imageops::rotate270(&buffer);
-            imageops::flip_horizontal(&rotated)
+            let mut rotated = imageops::rotate270(&buffer);
+            imageops::flip_horizontal_in_place(&mut rotated);
+            rotated
         }
         8 => imageops::rotate270(&buffer),
         _ => buffer,
@@ -321,7 +323,9 @@ pub(crate) fn render(
     max_edge: Option<u32>,
 ) -> Result<RgbaImage, EngineError> {
     let params = params.normalized();
-    let edge = if params.is_identity() { max_edge } else { None };
+    // Cropping requires full-resolution source pixels before geometry; rotation,
+    // flips and tone adjustments can safely operate on pre-scaled view decodes.
+    let edge = if params.crop.is_none() { max_edge } else { None };
     let decoded = codec::decode_for_view(engine, path, edge, false)?;
 
     let mut image = apply_orientation(decoded.image, decoded.orientation);
@@ -335,10 +339,10 @@ pub(crate) fn render(
     if params.flip_vertical {
         image = flip_vertical(image);
     }
-    apply_tone(&mut image, &params);
     if let Some(edge) = max_edge {
         image = resize_fit(image, edge);
     }
+    apply_tone(&mut image, &params);
     crate::annotations::draw(&mut image, &params);
     Ok(image)
 }

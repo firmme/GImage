@@ -41,7 +41,7 @@ pub(super) struct ConversionState {
     token: u64,
     selected: Option<usize>,
     render_seq: u64,
-    render_due: Option<Instant>,
+    pub(super) render_due: Option<Instant>,
     preview_key: Option<(
         usize,
         Rotation,
@@ -124,7 +124,7 @@ impl UiState {
         let started = std::thread::Builder::new()
             .name("gimage-conversion-list".into())
             .spawn(move || {
-                let items = core.catalog_for(&session)
+                let items = core.read_catalog_for(&session)
                     .conversion_inputs(session.id, &session.sort, &session.filter, selected.as_deref())
                     .map(|rows| rows.into_iter().map(|(id, path)| TaskItem {
                         id, path, edits: None, rename_target: None,
@@ -172,15 +172,16 @@ impl UiState {
                     super::drop_files::PathFilter::Images,
                 )
                 .map(|paths| {
-                    let catalog = core.catalog.lock();
+                    let mut id_map = HashMap::with_capacity(paths.len());
+                    for chunk in paths.chunks(200) {
+                        if let Ok(found) = core.read_catalog().image_ids_for_paths(chunk) {
+                            id_map.extend(found);
+                        }
+                    }
                     paths
                         .into_iter()
                         .map(|path| {
-                            let id = catalog
-                                .image_at_path(&path)
-                                .ok()
-                                .flatten()
-                                .map_or(-1, |image| image.id);
+                            let id = id_map.get(&path).copied().unwrap_or(-1);
                             TaskItem {
                                 id,
                                 path,
@@ -215,15 +216,23 @@ impl UiState {
     }
 
     fn append_conversion_files(&mut self, files: Vec<TaskItem>) {
+        let dedup_key = |path: &std::path::Path| -> String {
+            let text = display_path(path);
+            if cfg!(any(windows, target_os = "macos")) {
+                text.to_lowercase()
+            } else {
+                text
+            }
+        };
         let mut seen: HashSet<_> = self
             .conversion
             .files
             .iter()
-            .map(|item| item.path.clone())
+            .map(|item| dedup_key(&item.path))
             .collect();
         let mut files: Vec<_> = files
             .into_iter()
-            .filter(|item| seen.insert(item.path.clone()))
+            .filter(|item| seen.insert(dedup_key(&item.path)))
             .collect();
         if files.is_empty() {
             return;
@@ -497,13 +506,13 @@ impl UiState {
             return;
         }
         if options.output == OutputPolicy::Overwrite {
-            self.pending_confirm = Some(PendingConfirm::Conversion(options));
-            let app = self.ui.global::<App>();
-            app.set_confirm_title("覆盖输出目录中的同名文件？".into());
-            app.set_confirm_body("同名的现有输出文件将被替换。此批次的源文件会保留。".into());
-            app.set_confirm_label("覆盖并转换".into());
-            app.set_confirm_danger(true);
-            app.set_confirm_open(true);
+            self.open_confirm(
+                PendingConfirm::Conversion(options),
+                "覆盖输出目录中的同名文件？",
+                "同名的现有输出文件将被替换。此批次的源文件会保留。",
+                "覆盖并转换",
+                true,
+            );
         } else {
             self.start_conversion(options);
         }

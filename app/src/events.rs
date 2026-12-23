@@ -78,7 +78,9 @@ pub enum AppEvent {
         intake: bool,
         entry: crate::file_history::Entry,
         replay: Option<crate::file_history::Replay>,
+        replayed_assets: Vec<crate::intake_watch::Asset>,
     },
+    WatchDirectoryValidated(Result<PathBuf, String>),
     InboxFolderMoveReady(Result<crate::ui::inbox::InboxFolderMove, String>),
     InboxTreeReady { serial: u64, rows: Vec<crate::InboxFolderRow> },
     InboxChanged { revision: u64, snapshot: crate::intake_watch::WatchSnapshot },
@@ -91,7 +93,7 @@ pub enum AppEvent {
     },
     DroppedConversion { token: u64, items: Result<Vec<crate::core::TaskItem>, String> },
     BrowserAllSelected { generation: u64, request: u64, ids: Result<Vec<i64>, String> },
-    RenameLoaded { token: u64, entries: Result<Vec<crate::ui::rename_page::RenameEntry>, String> },
+    RenameLoaded { token: u64, entries: Result<(Vec<crate::ui::rename_page::RenameEntry>, usize), String> },
     RenamePreview { token: u64, revision: u64, order: Vec<usize>, targets: Result<Vec<Option<String>>, String> },
     SettingsStats { cache: String, catalog: String, engine: String },
     ConversionLoaded {
@@ -100,7 +102,11 @@ pub enum AppEvent {
     },
     OpenFileFailed { generation: u64, path: PathBuf, error: String, missing: bool },
     CopyImage(Result<RgbaImage, String>),
-    EditSaved { id: i64, result: Result<(), String> },
+    EditSaved {
+        id: i64,
+        path: PathBuf,
+        result: Result<Option<(crate::util::FileVersion, ImageInfo)>, String>,
+    },
     AssetDetailsReady { revision: u64, details: crate::util::AssetDetails },
     ScanProgress {
         generation: u64,

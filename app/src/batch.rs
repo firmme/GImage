@@ -172,9 +172,7 @@ pub fn cancel_queued(core: &AppCore, id: u64) -> bool {
         &job.batch.detail(),
         5,
         "已取消",
-        0,
-        job.batch.items.len(),
-        0,
+        (0, job.batch.items.len(), 0),
     );
     finish(core, id, job.batch, row, vec![], None);
     true
@@ -272,9 +270,7 @@ fn snapshot(
     detail: &str,
     state: i32,
     status: &str,
-    done: usize,
-    total: usize,
-    failed: usize,
+    (done, total, failed): (usize, usize, usize),
 ) -> TaskSnapshot {
     TaskSnapshot {
         id,
@@ -349,9 +345,7 @@ fn drain_queue(core: &AppCore) {
                 "请检查已处理的文件",
                 4,
                 "意外中断",
-                0,
-                total,
-                0,
+                (0, total, 0),
             )));
         }
     }
@@ -361,6 +355,10 @@ fn launch(core: &Arc<AppCore>, batch: Batch) {
     let total = batch.items.len();
     if total == 0 {
         core.toast("没有可处理的文件", true);
+        return;
+    }
+    if batch.overwrites() && core.batch_queue.lock().is_some() {
+        core.toast("已有批量任务在运行，请等待完成后再执行覆盖导出", true);
         return;
     }
     let (id, cancel) = core.register_task();
@@ -374,9 +372,7 @@ fn launch(core: &Arc<AppCore>, batch: Batch) {
         &batch.detail(),
         0,
         "排队中",
-        0,
-        total,
-        0,
+        (0, total, 0),
     )));
     let job = Job {
         id,
@@ -402,7 +398,7 @@ fn launch(core: &Arc<AppCore>, batch: Batch) {
                 core,
                 id,
                 job.batch,
-                snapshot(id, &title, &message, 4, "无法启动", 0, total, 0),
+                snapshot(id, &title, &message, 4, "无法启动", (0, total, 0)),
                 vec![],
                 None,
             );
@@ -426,7 +422,7 @@ fn execute(
             core,
             id,
             batch,
-            snapshot(id, &title, &detail, 5, "已取消", 0, total, 0),
+            snapshot(id, &title, &detail, 5, "已取消", (0, total, 0)),
             vec![],
             None,
         );
@@ -438,7 +434,7 @@ fn execute(
             core,
             id,
             batch,
-            snapshot(id, &title, &message, 4, "无法启动", 0, total, 0),
+            snapshot(id, &title, &message, 4, "无法启动", (0, total, 0)),
             vec![],
             None,
         );
@@ -451,9 +447,7 @@ fn execute(
         &detail,
         1,
         "进行中",
-        0,
-        total,
-        0,
+        (0, total, 0),
     )));
     if let Operation::Export(options, plan) = &mut batch.operation
         && options.output == OutputPolicy::Overwrite
@@ -512,9 +506,7 @@ fn execute(
                         &detail,
                         1,
                         "进行中",
-                        done,
-                        total,
-                        failed,
+                        (done, total, failed),
                     )));
                 }
             }
@@ -573,7 +565,7 @@ fn execute(
         core,
         id,
         batch,
-        snapshot(id, &title, &detail, state, status, done, total, failed),
+        snapshot(id, &title, &detail, state, status, (done, total, failed)),
         failures,
         directory,
     );

@@ -64,11 +64,7 @@ pub fn decode(
     let (width, height) = fit_edge(source_width, source_height, edge.unwrap_or(u32::MAX));
     let len = usize::try_from(u64::from(width) * u64::from(height) * 4)
         .map_err(|_| EngineError::decode(path, "图像像素缓冲过大"))?;
-    let mut pixels = Vec::new();
-    pixels
-        .try_reserve_exact(len)
-        .map_err(|_| EngineError::decode(path, "无法分配图像像素缓冲"))?;
-    pixels.resize(len, 0);
+    let mut pixels = super::allocate_pixels(len, path)?;
     let name = native_path(path)?;
     let reduced = width < source_width || height < source_height;
     // The native context uses exactly width * height * 4 bytes.
@@ -84,14 +80,7 @@ pub fn decode(
     } {
         return Err(EngineError::decode(path, "系统解码器无法解码此文件"));
     }
-    for rgba in pixels.chunks_exact_mut(4) {
-        let alpha = u16::from(rgba[3]);
-        if alpha > 0 && alpha < 255 {
-            for channel in &mut rgba[..3] {
-                *channel = ((u16::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
-            }
-        }
-    }
+    super::unpremultiply_rgba(&mut pixels);
     Ok(Decoded {
         image: RgbaImage::new(width, height, pixels),
         orientation,

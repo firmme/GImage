@@ -71,26 +71,29 @@ impl CropRect {
 
     /// Clamp into 0..=1 while keeping a positive, non-degenerate rectangle.
     pub fn clamped(&self) -> Self {
-        let x = self.x.clamp(0.0, 1.0);
-        let y = self.y.clamp(0.0, 1.0);
-        let width = self.width.clamp(0.0, 1.0 - x);
-        let height = self.height.clamp(0.0, 1.0 - y);
+        let finite = |v: f32| if v.is_nan() { 0.0 } else { v };
+        let x = finite(self.x).clamp(0.0, 1.0);
+        let y = finite(self.y).clamp(0.0, 1.0);
+        let width = finite(self.width).clamp(0.0, 1.0 - x);
+        let height = finite(self.height).clamp(0.0, 1.0 - y);
         Self { x, y, width: width.max(0.0), height: height.max(0.0) }
     }
 
     pub fn is_usable(&self) -> bool {
-        self.clamped().width >= 0.005 && self.clamped().height >= 0.005
+        let c = self.clamped();
+        c.width >= 0.005 && c.height >= 0.005
     }
 
-    /// Pixel rectangle inside an image of `width` x `height`; at least 1 px.
+    /// Pixel rectangle inside an image of `width` x `height`; at least 1 px when non-empty.
     pub fn to_pixels(&self, width: u32, height: u32) -> (u32, u32, u32, u32) {
+        if width == 0 || height == 0 {
+            return (0, 0, 0, 0);
+        }
         let c = self.clamped();
-        let x = (c.x * width as f32).round() as u32;
-        let y = (c.y * height as f32).round() as u32;
-        let w = ((c.width * width as f32).round() as u32).max(1);
-        let h = ((c.height * height as f32).round() as u32).max(1);
-        let w = w.min(width.saturating_sub(x)).max(1);
-        let h = h.min(height.saturating_sub(y)).max(1);
+        let x = ((c.x * width as f32).round() as u32).min(width - 1);
+        let y = ((c.y * height as f32).round() as u32).min(height - 1);
+        let w = ((c.width * width as f32).round() as u32).clamp(1, width - x);
+        let h = ((c.height * height as f32).round() as u32).clamp(1, height - y);
         (x, y, w, h)
     }
 }
@@ -203,12 +206,15 @@ impl EditParams {
 
     /// Clamp every field into its documented range. Always call before use.
     pub fn normalized(&self) -> Self {
+        let clamp_finite = |v: f32, min: f32, max: f32| {
+            if v.is_finite() { v.clamp(min, max) } else { 0.0 }
+        };
         let mut out = self.clone();
         out.version = EDIT_PARAMS_VERSION;
-        out.exposure = out.exposure.clamp(-3.0, 3.0);
-        out.contrast = out.contrast.clamp(-1.0, 1.0);
-        out.saturation = out.saturation.clamp(-1.0, 1.0);
-        out.temperature = out.temperature.clamp(-1.0, 1.0);
+        out.exposure = clamp_finite(out.exposure, -3.0, 3.0);
+        out.contrast = clamp_finite(out.contrast, -1.0, 1.0);
+        out.saturation = clamp_finite(out.saturation, -1.0, 1.0);
+        out.temperature = clamp_finite(out.temperature, -1.0, 1.0);
         out.annotations.retain(|annotation| annotation.is_valid());
         out.annotations.truncate(256);
         if let Some(crop) = out.crop {
@@ -291,7 +297,7 @@ mod tests {
 
     #[test]
     fn invalid_json_falls_back_to_default() {
-        assert_eq!(EditParams::from_json("not json").is_identity(), true);
+        assert!(EditParams::from_json("not json").is_identity());
     }
 
     #[test]
@@ -300,5 +306,28 @@ mod tests {
             .normalized();
         assert!(p.crop.is_none());
         assert_eq!(p.exposure, 3.0);
+    }
+
+    #[test]
+    fn non_finite_params_and_edge_crops_stay_in_bounds() {
+        let bad = EditParams {
+            exposure: f32::NAN,
+            contrast: f32::INFINITY,
+            saturation: f32::NEG_INFINITY,
+            temperature: f32::NAN,
+            crop: Some(CropRect { x: f32::NAN, y: 0.2, width: 0.5, height: f32::NAN }),
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(bad.exposure, 0.0);
+        assert_eq!(bad.contrast, 0.0);
+        assert_eq!(bad.saturation, 0.0);
+        assert_eq!(bad.temperature, 0.0);
+        assert!(bad.crop.is_none());
+
+        let (x, y, w, h) = CropRect { x: 1.0, y: 1.0, width: 0.5, height: 0.5 }.to_pixels(100, 80);
+        assert!(x < 100 && y < 80);
+        assert!(x + w <= 100 && y + h <= 80);
+        assert_eq!(CropRect::FULL.to_pixels(0, 80), (0, 0, 0, 0));
     }
 }

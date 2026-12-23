@@ -24,16 +24,25 @@ pub(super) fn open_catalog(core: &AppCore) -> parking_lot::MutexGuard<'_, gimage
 }
 
 pub fn remap_indexed_path(core: &AppCore, old: &std::path::Path, new: &std::path::Path) -> Result<(), gimage_catalog::CatalogError> {
+    remap_indexed_paths(core, &[(old.to_owned(), new.to_owned())])
+}
+
+pub fn remap_indexed_paths(core: &AppCore, moves: &[(PathBuf, PathBuf)]) -> Result<(), gimage_catalog::CatalogError> {
+    if moves.is_empty() {
+        return Ok(());
+    }
     let mut catalog = core.catalog.lock();
-    if old.parent() == new.parent()
-        && let Some(session) = core.current_session()
-        && (old.starts_with(&session.path) || session.path.starts_with(old))
+    if let Some(session) = core.current_session()
+        && moves.iter().any(|(old, new)| {
+            old.parent() == new.parent()
+                && (old.starts_with(&session.path) || session.path.starts_with(old))
+        })
         && let Some(scan) = core.scan_cancel.lock().as_ref()
     {
         // A scan may have enumerated the old name while the rename was running.
         scan.cancel();
     }
-    catalog.remap_path(old, new)
+    catalog.remap_paths(moves)
 }
 
 /// Start a new scan generation. Cancels any in-flight scan and clears the UI
@@ -46,16 +55,32 @@ pub fn browser_display_depth(descendants: bool, searching: bool, depth: u8) -> O
     if searching { None } else if descendants { Some(depth) } else { Some(0) }
 }
 
+struct ScanLaunch {
+    path: PathBuf,
+    sort: SortSpec,
+    filter: ImageFilter,
+    show_hidden_assets: bool,
+    record_recent: bool,
+    previously_loaded: u32,
+    force_scan: bool,
+}
+
 pub fn begin_scan(core: &Arc<AppCore>, path: PathBuf, sort: SortSpec, filter: ImageFilter, show_hidden_assets: bool, record_recent: bool, previously_loaded: u32) -> u64 {
-    begin_scan_with_policy(core, path, sort, filter, show_hidden_assets, record_recent, previously_loaded, true)
+    begin_scan_with_policy(
+        core,
+        ScanLaunch { path, sort, filter, show_hidden_assets, record_recent, previously_loaded, force_scan: true },
+    )
 }
 
 pub fn begin_folder_scan(core: &Arc<AppCore>, path: PathBuf, sort: SortSpec, filter: ImageFilter, show_hidden_assets: bool, record_recent: bool, previously_loaded: u32) -> u64 {
-    begin_scan_with_policy(core, path, sort, filter, show_hidden_assets, record_recent, previously_loaded, false)
+    begin_scan_with_policy(
+        core,
+        ScanLaunch { path, sort, filter, show_hidden_assets, record_recent, previously_loaded, force_scan: false },
+    )
 }
 
-fn begin_scan_with_policy(core: &Arc<AppCore>, path: PathBuf, sort: SortSpec, mut filter: ImageFilter, show_hidden_assets: bool, record_recent: bool, previously_loaded: u32, force_scan: bool) -> u64 {
-    filter.max_directory_depth = Some(core.settings_snapshot().effective_scan_depth());
+fn begin_scan_with_policy(core: &Arc<AppCore>, mut launch: ScanLaunch) -> u64 {
+    launch.filter.max_directory_depth = Some(core.settings_snapshot().effective_scan_depth());
     let generation = core.next_generation();
     if let Some(token) = core.scan_cancel.lock().take() {
         token.cancel();
@@ -64,14 +89,25 @@ fn begin_scan_with_policy(core: &Arc<AppCore>, path: PathBuf, sort: SortSpec, mu
     *core.scan_cancel.lock() = Some(cancel.clone());
     core.set_session(Some(FolderSession {
         id: 0,
-        path: path.clone(),
+        path: launch.path.clone(),
         generation,
-        sort: sort.clone(),
-        filter: filter.clone(),
+        sort: launch.sort.clone(),
+        filter: launch.filter.clone(),
         total: 0,
         temporary_catalog: None,
     }));
-    spawn_scan(core.clone(), path, generation, cancel, sort, filter, show_hidden_assets, record_recent, PAGE_SIZE.max(previously_loaded), force_scan);
+    spawn_scan(
+        core.clone(),
+        launch.path,
+        generation,
+        cancel,
+        launch.sort,
+        launch.filter,
+        launch.show_hidden_assets,
+        launch.record_recent,
+        PAGE_SIZE.max(launch.previously_loaded),
+        launch.force_scan,
+    );
     generation
 }
 
@@ -144,7 +180,7 @@ fn publish_folder_snapshot(
     if !core.is_current(generation) {
         return Ok(());
     }
-    let catalog = open_catalog(core);
+    let catalog = core.read_catalog();
     let mut page = catalog.images_page(folder_id, sort, &filter, 0, PAGE_SIZE)?;
     let limit = u64::from(page_size).min(page.total) as u32;
     while (page.items.len() as u32) < limit {
@@ -188,7 +224,7 @@ fn spawn_scan(
             let settings = core.settings_snapshot();
             let display_depth = filter.max_directory_depth.unwrap_or(5);
             let scan_depth = usize::MAX;
-            {
+            let needs_new_watch = {
                 let mut watch = core.folder_watch.lock();
                 if !core.is_current(generation) {
                     return;
@@ -198,18 +234,28 @@ fn spawn_scan(
                     .filter(|watch| watch.matches(&path, scan_depth))
                 {
                     watch.rebind_generation(generation);
+                    false
                 } else {
-                    *watch = match crate::folder_watch::FolderWatch::new(
-                        &path,
-                        scan_depth,
-                        generation,
-                    ) {
-                        Ok(watch) => Some(watch),
-                        Err(error) => {
-                            tracing::warn!(%error, folder = %path.display(), "could not watch folder");
-                            None
-                        }
-                    };
+                    true
+                }
+            };
+            if needs_new_watch {
+                let wake_core = Arc::clone(&core);
+                let created = match crate::folder_watch::FolderWatch::new_with_wake(
+                    &path,
+                    scan_depth,
+                    generation,
+                    Some(Arc::new(move || wake_core.wake_ui())),
+                ) {
+                    Ok(watch) => Some(watch),
+                    Err(error) => {
+                        tracing::warn!(%error, folder = %path.display(), "could not watch folder");
+                        None
+                    }
+                };
+                let mut watch = core.folder_watch.lock();
+                if core.is_current(generation) {
+                    *watch = created;
                 }
             }
             let folder_id = {
@@ -242,7 +288,7 @@ fn spawn_scan(
             // Serve cached index immediately so previously scanned folders (especially
             // remote SMB shares) open instantaneously while any refresh runs asynchronously.
             let (last_scan_age, cached_files) = {
-                let catalog = open_catalog(&core);
+                let catalog = core.read_catalog();
                 let age = catalog.folder_last_scan_age(folder_id).ok().flatten();
                 let cached = if age.is_some() {
                     catalog.indexed_folder_files(folder_id).ok()
@@ -481,7 +527,7 @@ pub fn load_page(core: &Arc<AppCore>, generation: u64, offset: u32) {
             if !core.is_current(generation) { return; }
             let page = (|| {
                 if offset == 0 { crate::search_index::prepare(&core, &session)?; }
-                let catalog = core.catalog_for(&session);
+                let catalog = core.read_catalog_for(&session);
                 catalog.images_page(session.id, &session.sort, &session.filter, offset, PAGE_SIZE)
             })();
             match page {
@@ -513,11 +559,18 @@ pub fn load_page(core: &Arc<AppCore>, generation: u64, offset: u32) {
 /// Refresh the folder sidebar + database stats. Cheap enough to run on scans.
 pub fn publish_library(core: &AppCore) {
     let hidden = core.settings_snapshot().hidden_recent_folders;
+    let records = core.read_catalog().recent_folders().unwrap_or_default();
+    // Probe directory existence outside the catalog lock so unreachable network
+    // paths never stall database queries.
+    let visible: Vec<_> = records
+        .into_iter()
+        .filter(|record| !hidden.contains(&record.path) && record.path.is_dir())
+        .take(5)
+        .collect();
     let (folders, stats) = {
-        let catalog = open_catalog(core);
-        let records = catalog.recent_folders().unwrap_or_default();
-        let mut folders = Vec::new();
-        for record in records.iter().filter(|record| !hidden.contains(&record.path) && record.path.is_dir()).take(5) {
+        let catalog = core.read_catalog();
+        let mut folders = Vec::with_capacity(visible.len());
+        for record in visible {
             let count = catalog
                 .count_images(record.id, &ImageFilter::default())
                 .map_or(0, |total| total.min(i64::MAX as u64) as i64);
@@ -585,7 +638,7 @@ pub fn load_edit_params(core: &AppCore, id: i64) -> EditParams {
 }
 
 pub fn set_favorite(core: &AppCore, id: i64, favorite: bool) -> Result<(), String> {
-    core.with_image_catalog(id, |catalog| catalog.set_favorite(id, favorite))
+    core.with_image_catalog_write(id, |catalog| catalog.set_favorite(id, favorite))
         .ok_or("临时列表已关闭")?
         .map_err(|error| error.to_string())
 }
@@ -612,11 +665,17 @@ pub fn plan_rename<'a>(items: impl IntoIterator<Item = &'a TaskItem>, options: &
                 else if extension.is_empty() { format!("{candidate_stem} ({number})") }
                 else { format!("{candidate_stem} ({number}).{extension}") };
             let destination = item.path.with_file_name(&filename);
-            let key = if cfg!(windows) { destination.to_string_lossy().to_lowercase() }
-                else { destination.to_string_lossy().into_owned() };
+            let key = if cfg!(any(windows, target_os = "macos")) {
+                destination.to_string_lossy().to_lowercase()
+            } else {
+                destination.to_string_lossy().into_owned()
+            };
             if reserved.contains(&key) { continue; }
             let exists = destination.try_exists().map_err(|error| format!("无法检查目标文件名：{error}"))?;
-            if !exists || std::fs::canonicalize(&destination).ok().is_some_and(|existing| existing == item.path) {
+            let same_non_symlink = exists
+                && destination.symlink_metadata().is_ok_and(|meta| !meta.file_type().is_symlink())
+                && std::fs::canonicalize(&destination).ok().is_some_and(|existing| existing == item.path);
+            if !exists || same_non_symlink {
                 reserved.insert(key);
                 return Ok(Some(filename));
             }
@@ -709,10 +768,10 @@ pub fn folder_display_name(path: &std::path::Path) -> String {
     #[cfg(windows)]
     if let Some(std::path::Component::Prefix(prefix)) = path.components().next() {
         use std::path::Prefix;
-        if path.file_name().is_none() {
-            if let Prefix::UNC(_, share) | Prefix::VerbatimUNC(_, share) = prefix.kind() {
-                return share.to_string_lossy().into_owned();
-            }
+        if path.file_name().is_none()
+            && let Prefix::UNC(_, share) | Prefix::VerbatimUNC(_, share) = prefix.kind()
+        {
+            return share.to_string_lossy().into_owned();
         }
     }
     path.file_name()

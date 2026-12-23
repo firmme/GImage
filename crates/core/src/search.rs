@@ -226,7 +226,7 @@ fn valid_date(input: &str) -> bool {
         return false;
     }
     let year: u32 = year.parse().unwrap_or(0);
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
     let max = match month {
         "02" => 28 + u32::from(leap),
         "04" | "06" | "09" | "11" => 30,
@@ -234,4 +234,53 @@ fn valid_date(input: &str) -> bool {
         _ => return false,
     };
     year > 0 && (1..=max).contains(&day.parse().unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_structured_conditions_and_quoted_keywords() {
+        let query = SearchQuery::parse(
+            r#"in:name,tag "sunset beach" format:jpg,png size:>=2.5mb date:2024-02-29 rating:4,5 favorite:yes duration:<90s"#,
+        );
+        assert!(query.is_active());
+        assert_eq!(query.keywords, vec!["sunset beach"]);
+        assert!(query.has_field("name", false));
+        assert!(query.has_field("tag", false));
+        assert!(!query.has_field("note", true));
+        assert_eq!(query.conditions.len(), 7);
+        assert!(matches!(
+            &query.conditions[1].1,
+            Condition::Format(formats) if formats == &[ImageFormat::Jpeg, ImageFormat::Png]
+        ));
+        assert!(matches!(
+            &query.conditions[2].1,
+            Condition::Size(Operator::AtLeast, bytes) if *bytes == (2.5 * 1024.0 * 1024.0) as i64
+        ));
+        assert!(matches!(
+            &query.conditions[3].1,
+            Condition::Date(Operator::Equal, date) if date == "2024-02-29"
+        ));
+        assert!(matches!(
+            &query.conditions[4].1,
+            Condition::Rating(Operator::Equal, ratings) if ratings == &[4, 5]
+        ));
+        assert!(matches!(&query.conditions[5].1, Condition::Favorite(true)));
+        assert!(matches!(
+            &query.conditions[6].1,
+            Condition::Duration(Operator::Less, 90_000)
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_dates_and_falls_back_to_keywords() {
+        let query = SearchQuery::parse("date:2023-02-29 rating:>3,4 in:unknown");
+        assert!(query.conditions.is_empty());
+        assert_eq!(query.keywords, vec!["date:2023-02-29", "rating:>3,4", "in:unknown"]);
+
+        let scope_only = SearchQuery::parse("in:name");
+        assert!(!scope_only.is_active());
+    }
 }

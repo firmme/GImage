@@ -45,19 +45,17 @@ impl UiState {
                     && !app.get_inbox_move_open()
                     && !app.get_transfer_open() =>
             {
-                app.set_confirm_title(format!("发现 GImage {}", update.version).into());
-                app.set_confirm_body(
+                let version = update.version.clone();
+                self.open_confirm(
+                    PendingConfirm::Update(update),
+                    format!("发现 GImage {version}"),
                     format!(
                         "当前版本 {}。确认后将下载并校验新版，完成后重启 GImage。",
                         env!("CARGO_PKG_VERSION")
-                    )
-                    .into(),
+                    ),
+                    "下载并更新",
+                    false,
                 );
-                app.set_confirm_label("下载并更新".into());
-                app.set_confirm_danger(false);
-                app.set_confirm_discard(false);
-                self.pending_confirm = Some(PendingConfirm::Update(update));
-                app.set_confirm_open(true);
             }
             Ok(Some(update)) => self.update_toast(
                 format!("发现新版 {}，请关闭当前对话框后重新检查。", update.version),

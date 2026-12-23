@@ -9,4 +9,5 @@ description = "Memory LRU + atomic on-disk thumbnail cache"
 [dependencies]
 gimage-core.workspace = true
 image.workspace = true
+parking_lot.workspace = true
 tracing.workspace = true

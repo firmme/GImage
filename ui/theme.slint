@@ -23,28 +23,37 @@ export global Theme {
 
     // Accents
     out property <color> accent: dark ? #85b7ff : #2f6fe4;
-    out property <color> accent-hover: dark ? #6ba0ff : #4a86ec;
     out property <color> accent-soft: dark ? #1b2c47 : #e3edff;
     out property <color> primary: dark ? #f1f1ef : #232323;
     out property <color> primary-hover: dark ? #d6d6d4 : #3b3b3b;
     out property <color> on-primary: dark ? #181818 : #ffffff;
     out property <color> focus: dark ? #9dbff0 : #2f6fe4;
-    out property <color> on-accent: #ffffff;
+    out property <color> on-accent: dark ? #101722 : #ffffff;
+    out property <color> accent-tint: dark ? #5296eb2b : #2f6fe422;
+    out property <color> accent-tint-strong: dark ? #86b7ff49 : #2f6fe438;
     out property <color> favorite: #f2c14e;
     out property <color> danger: #e5484d;
+    out property <color> danger-bg: dark ? #3a1d1f : #fdecec;
+    out property <color> danger-text: dark ? #ffb4b4 : #b42318;
+    out property <color> danger-hover: dark ? #58272a : #fbd5d5;
+    out property <color> danger-pressed: dark ? #7a2226 : #f8b4b4;
+    out property <color> danger-border: dark ? #e5484d55 : #e5484d66;
     out property <color> success: #3fb950;
     out property <color> warning: #e3a008;
+
+    // Overlays & elevation
+    out property <color> scrim: dark ? #00000099 : #00000055;
+    out property <color> shadow: dark ? #00000066 : #00000024;
+    out property <color> shadow-soft: dark ? #00000044 : #00000018;
+    out property <color> overlay-bg: dark ? #161616cc : #1b1f26cc;
+    out property <color> overlay-hover: dark ? #111111e5 : #1b1f26e8;
 
     out property <length> radius-sm: 6px;
     out property <length> radius: 8px;
     out property <length> radius-lg: 12px;
-    out property <length> gap: 8px;
-    out property <length> pad: 16px;
     out property <length> control-h: 34px;
     out property <length> status-bar-h: 30px;
-    out property <length> preview-status-h: 30px;
 
     in-out property <string> font: "Microsoft YaHei UI";
-    out property <string> font-display: font;
     out property <string> mono: "Cascadia Mono";
 }

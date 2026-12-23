@@ -62,7 +62,7 @@ impl ImageFormat {
     }
 
     pub fn from_catalog_extension(ext: &str) -> Option<Self> {
-        let ext = ext.to_ascii_lowercase();
+        let ext = ext.trim_start_matches('.').to_ascii_lowercase();
         Self::from_extension(&ext)
             .or_else(|| VIDEO_EXTENSIONS.contains(&ext.as_str()).then_some(Self::Other(ext)))
     }
@@ -196,6 +196,7 @@ impl ImageFilter {
             && self.extensions.is_empty()
             && !self.favorites_only
             && !self.include_missing
+            && self.max_directory_depth.is_none()
             && self.directory_prefix.is_none()
             && self.excluded_paths.is_empty()
     }

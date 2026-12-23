@@ -1,31 +1,31 @@
-use gimage_catalog::{CatalogError, SearchMetadata};
+use gimage_catalog::{
+    CatalogError, SEARCH_FIELD_DIMENSIONS, SEARCH_FIELD_PROPERTIES, SEARCH_FIELD_VIDEO,
+    SearchMetadata,
+};
 use gimage_core::search::{Condition, SearchQuery};
 
 use crate::core::{AppCore, FolderSession};
-
-const PROPERTIES: i64 = 1;
-const DIMENSIONS: i64 = 2;
-const VIDEO: i64 = 4;
 
 pub fn prepare(core: &AppCore, session: &FolderSession) -> Result<(), CatalogError> {
     let query = SearchQuery::parse(&session.filter.query);
     let mut fields = 0;
     let all = session.filter.search_all_text_fields;
-    let properties = !query.keywords.is_empty()
-        && (query.has_field("tag", all) || query.has_field("note", all))
+    let keyword_needs_properties =
+        !query.keywords.is_empty() && (query.has_field("tag", all) || query.has_field("note", all));
+    let properties = keyword_needs_properties
         || query
             .conditions
             .iter()
             .any(|(_, item)| matches!(item, Condition::Rating(..)));
     if properties && cfg!(any(windows, target_os = "macos")) {
-        fields |= PROPERTIES;
+        fields |= SEARCH_FIELD_PROPERTIES;
     }
     let dimensions = query
         .conditions
         .iter()
         .any(|(_, item)| matches!(item, Condition::Dimensions(..)));
     if dimensions {
-        fields |= DIMENSIONS;
+        fields |= SEARCH_FIELD_DIMENSIONS;
     }
     let video = dimensions
         || query
@@ -33,7 +33,7 @@ pub fn prepare(core: &AppCore, session: &FolderSession) -> Result<(), CatalogErr
             .iter()
             .any(|(_, item)| matches!(item, Condition::Duration(..)));
     let video_fields = if video {
-        fields & !DIMENSIONS | VIDEO
+        fields & !SEARCH_FIELD_DIMENSIONS | SEARCH_FIELD_VIDEO
     } else {
         fields
     };
@@ -42,24 +42,35 @@ pub fn prepare(core: &AppCore, session: &FolderSession) -> Result<(), CatalogErr
     }
 
     let mut candidates = session.filter.clone();
-    candidates.query = query
-        .conditions
-        .iter()
-        .filter_map(|(range, item)| {
-            matches!(
-                item,
-                Condition::Format(_)
-                    | Condition::Size(..)
-                    | Condition::Date(..)
-                    | Condition::Favorite(_)
-            )
-            .then(|| &session.filter.query[range.clone()])
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
+    let mut parts: Vec<String> = Vec::new();
+    // When keywords only target filename/folder/path/extension, preserve them
+    // so SQLite pre-filters candidates before probing slow file properties.
+    if !keyword_needs_properties {
+        for word in &query.keywords {
+            if word.chars().any(char::is_whitespace) {
+                parts.push(format!("\"{word}\""));
+            } else {
+                parts.push(word.clone());
+            }
+        }
+    }
+    for (range, item) in &query.conditions {
+        let keep = matches!(
+            item,
+            Condition::Format(_)
+                | Condition::Size(..)
+                | Condition::Date(..)
+                | Condition::Favorite(_)
+        ) || (!keyword_needs_properties && matches!(item, Condition::Fields(_)));
+        if keep {
+            parts.push(session.filter.query[range.clone()].to_owned());
+        }
+    }
+    candidates.query = parts.join(" ");
+
     let mut after = 0;
     while core.is_current(session.generation) {
-        let batch = core.catalog_for(session).search_metadata_candidates(
+        let batch = core.read_catalog_for(session).search_metadata_candidates(
             session.id,
             &candidates,
             after,
@@ -69,27 +80,46 @@ pub fn prepare(core: &AppCore, session: &FolderSession) -> Result<(), CatalogErr
         if batch.is_empty() {
             break;
         }
+        #[cfg(windows)]
+        let prop_probe = (fields & SEARCH_FIELD_PROPERTIES != 0
+            || video_fields & SEARCH_FIELD_PROPERTIES != 0)
+            .then(crate::native::PropertyProbe::new)
+            .flatten();
+
+        let mut updates = Vec::with_capacity(batch.len());
         for (image, needed) in batch {
             if !core.is_current(session.generation) {
+                if !updates.is_empty() {
+                    let _ = core.catalog_for(session).save_search_metadata_batch(&updates);
+                }
                 return Ok(());
             }
             after = image.id;
             let mut data = SearchMetadata::default();
-            if needed & PROPERTIES != 0 {
+            let mut succeeded = 0;
+            if needed & SEARCH_FIELD_PROPERTIES != 0 {
                 #[cfg(windows)]
-                crate::native::search_properties(&image.path, &mut data);
+                let ok = prop_probe
+                    .as_ref()
+                    .is_some_and(|probe| probe.search_properties(&image.path, &mut data));
                 #[cfg(target_os = "macos")]
-                crate::macos::search_properties(&image.path, &mut data);
+                let ok = crate::macos::search_properties(&image.path, &mut data);
+                #[cfg(not(any(windows, target_os = "macos")))]
+                let ok = false;
+                if ok {
+                    succeeded |= SEARCH_FIELD_PROPERTIES;
+                }
             }
-            if needed & VIDEO != 0
+            if needed & SEARCH_FIELD_VIDEO != 0
                 && let Some(video) = crate::video::metadata(&image.path)
             {
                 if let Some((width, height)) = video.dimensions {
                     (data.width, data.height) = (Some(width), Some(height));
                 }
                 data.duration_ms = video.duration_ms;
+                succeeded |= SEARCH_FIELD_VIDEO;
             }
-            if needed & DIMENSIONS != 0 {
+            if needed & SEARCH_FIELD_DIMENSIONS != 0 {
                 let dimensions = match (image.width, image.height) {
                     (Some(width), Some(height)) if (5..=8).contains(&image.orientation) => {
                         Some((height, width))
@@ -103,10 +133,15 @@ pub fn prepare(core: &AppCore, session: &FolderSession) -> Result<(), CatalogErr
                 };
                 if let Some((width, height)) = dimensions {
                     (data.width, data.height) = (Some(width), Some(height));
+                    succeeded |= SEARCH_FIELD_DIMENSIONS;
                 }
             }
-            core.catalog_for(session)
-                .save_search_metadata(&image, needed, &data)?;
+            if succeeded != 0 {
+                updates.push((image, succeeded, data));
+            }
+        }
+        if !updates.is_empty() {
+            core.catalog_for(session).save_search_metadata_batch(&updates)?;
         }
     }
     Ok(())

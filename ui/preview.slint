@@ -138,7 +138,7 @@ component VideoControls inherits HorizontalLayout {
     IconButton {
         side: 26px;
         icon: App.video-playing ? "pause" : "play";
-        tip: App.video-playing ? "暂停" : "播放";
+        tip: App.video-playing ? "暂停 · 空格" : "播放 · 空格";
         enabled: !App.preview-loading && App.video-error == "";
         clicked => { App.preview-activity += 1; App.video-command("toggle", 0); }
     }
@@ -172,11 +172,20 @@ component VideoControls inherits HorizontalLayout {
             background: Theme.accent;
         }
         seek := TouchArea {
+            property <bool> scrubbing: false;
             enabled: progress.seekable;
             mouse-cursor: pointer;
-            clicked => {
-                App.preview-activity += 1;
-                App.video-command("seek", progress.pointer-fraction * App.video-duration);
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                    self.scrubbing = true;
+                    App.preview-activity += 1;
+                } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left && self.scrubbing) {
+                    self.scrubbing = false;
+                    App.preview-activity += 1;
+                    App.video-command("seek", progress.pointer-fraction * App.video-duration);
+                } else if (event.kind == PointerEventKind.cancel) {
+                    self.scrubbing = false;
+                }
             }
         }
     }
@@ -186,14 +195,14 @@ component VideoControls inherits HorizontalLayout {
         time-measure := Text {
             visible: false;
             text: root.clock(App.video-duration) + " / " + root.clock(App.video-duration);
-            font-family: "monospace";
+            font-family: Theme.mono;
             font-size: 12px;
         }
         Text {
             width: parent.width;
             height: parent.height;
             color: Theme.text-muted;
-            font-family: "monospace";
+            font-family: Theme.mono;
             font-size: 12px;
             vertical-alignment: center;
             horizontal-alignment: left;
@@ -224,6 +233,11 @@ export component PreviewPage inherits Rectangle {
     changed canvas-y => { App.preview-canvas-y = root.canvas-y; }
     property <length> canvas-w: canvas.width;
     property <length> canvas-h: canvas.height;
+    property <length> img-w: root.source-w * App.preview-zoom * 1px;
+    property <length> img-h: root.source-h * App.preview-zoom * 1px;
+    property <length> max-pan-x: max(0px, (root.img-w - canvas.width) / 2);
+    property <length> max-pan-y: max(0px, (root.img-h - canvas.height) / 2);
+    property <bool> can-pan: !App.preview-video && (root.max-pan-x > 1px || root.max-pan-y > 1px);
 
     init => {
         App.preview-canvas-x = root.canvas-x;
@@ -305,17 +319,19 @@ export component PreviewPage inherits Rectangle {
                 width: parent.width;
                 height: parent.height;
                 TouchArea {
-                    mouse-cursor: root.dragging ? MouseCursor.grabbing : MouseCursor.default;
+                    mouse-cursor: root.dragging ? MouseCursor.grabbing : root.can-pan ? MouseCursor.grab : MouseCursor.default;
                     pointer-event(pe) => {
                         if (!App.preview-video && pe.kind == PointerEventKind.down && pe.button == PointerEventButton.right && App.preview-id >= 0) {
                             file-menu.show-at-pointer(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                         } else if (!App.preview-video && pe.kind == PointerEventKind.down && pe.button == PointerEventButton.left) {
                             preview-keys.focus();
-                            root.dragging = true;
-                            root.drag-x = self.mouse-x;
-                            root.drag-y = self.mouse-y;
-                            root.drag-pan-x = App.preview-pan-x;
-                            root.drag-pan-y = App.preview-pan-y;
+                            if (root.can-pan) {
+                                root.dragging = true;
+                                root.drag-x = self.mouse-x;
+                                root.drag-y = self.mouse-y;
+                                root.drag-pan-x = App.preview-pan-x;
+                                root.drag-pan-y = App.preview-pan-y;
+                            }
                             root.reveal-chrome(true);
                         } else if (pe.kind == PointerEventKind.up || pe.kind == PointerEventKind.cancel) {
                             root.dragging = false;
@@ -324,8 +340,8 @@ export component PreviewPage inherits Rectangle {
                             App.preview-activity += 1;
                             root.reveal-chrome(root.dragging || self.mouse-y < 44px || self.mouse-y > self.height - 40px);
                             if (root.dragging) {
-                                App.preview-pan-x = root.drag-pan-x + self.mouse-x - root.drag-x;
-                                App.preview-pan-y = root.drag-pan-y + self.mouse-y - root.drag-y;
+                                App.preview-pan-x = clamp(root.drag-pan-x + self.mouse-x - root.drag-x, -root.max-pan-x, root.max-pan-x);
+                                App.preview-pan-y = clamp(root.drag-pan-y + self.mouse-y - root.drag-y, -root.max-pan-y, root.max-pan-y);
                             }
                         }
                     }
@@ -560,7 +576,7 @@ component FloatingButton inherits Rectangle {
     width: 32px;
     height: 32px;
     border-radius: self.width / 2;
-    background: pointer.has-hover ? #111111df : #11111191;
+    background: pointer.has-hover ? Theme.overlay-hover : Theme.overlay-bg;
     opacity: root.enabled ? 1 : 0.45;
     border-width: keys.has-focus ? 2px : 1px;
     border-color: keys.has-focus ? Theme.focus : #ffffff35;
@@ -613,13 +629,13 @@ export component PreviewOverlay inherits Rectangle {
         height: parent.height;
         Menu {
             MenuItem { title: "使用默认应用打开"; activated => { App.file-action(App.preview-id, "open"); } }
-            MenuItem { title: App.macos ? "在访达中显示" : App.windows ? "在资源管理器中显示" : "显示文件位置"; activated => { App.file-action(App.preview-id, "reveal"); } }
+            MenuItem { title: App.reveal-file-label; activated => { App.file-action(App.preview-id, "reveal"); } }
             MenuSeparator {}
             MenuItem { title: "复制文件"; activated => { App.file-action(App.preview-id, "copy-file"); } }
             MenuItem { title: "复制完整路径"; activated => { App.file-action(App.preview-id, "copy-path"); } }
+            MenuItem { title: "重命名"; activated => { App.file-action(App.preview-id, "rename"); } }
             Menu {
                 title: "文件管理";
-                MenuItem { title: "重命名"; activated => { App.file-action(App.preview-id, "rename"); } }
                 if App.native-tools: MenuItem { title: "剪切文件"; activated => { App.file-action(App.preview-id, "cut-file"); } }
                 MenuItem { title: "复制文件名"; activated => { App.file-action(App.preview-id, "copy-name"); } }
                 if App.native-tools: MenuItem { title: "属性"; activated => { App.file-action(App.preview-id, "properties"); } }
@@ -628,7 +644,6 @@ export component PreviewOverlay inherits Rectangle {
                 title: "素材工具";
                 MenuItem { title: "设为文件夹封面"; activated => { App.file-action(App.preview-id, "cover"); } }
                 MenuItem { title: App.sel-hidden ? "取消隐藏" : "隐藏素材"; activated => { App.file-action(App.preview-id, "hide"); } }
-                MenuItem { title: "导出副本"; activated => { App.file-action(App.preview-id, "export"); } }
                 if App.context-rename != 2: MenuItem { title: "批量重命名"; activated => { App.file-action(App.preview-id, "context-rename"); } }
             }
             MenuSeparator {}
@@ -682,8 +697,8 @@ export component PreviewOverlay inherits Rectangle {
                 width: filmstrip.tile-width;
                 height: 50px;
                 border-radius: 5px;
-                background: #222222b8;
-                drop-shadow-color: #00000085;
+                background: Theme.overlay-bg;
+                drop-shadow-color: Theme.shadow;
                 drop-shadow-blur: 7px;
                 drop-shadow-offset-y: 2px;
                 Rectangle {
@@ -701,6 +716,8 @@ export component PreviewOverlay inherits Rectangle {
                     if asset.state != 1: Icon {
                         name: asset.video ? "video" : "image";
                         size: 20px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
                         tint: #ffffff98;
                     }
                 }

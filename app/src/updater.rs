@@ -25,7 +25,6 @@ pub struct StagedUpdate {
     directory: TempDir,
     #[cfg(not(target_os = "macos"))]
     executable: PathBuf,
-    #[cfg(not(target_os = "macos"))]
     sha256: String,
 }
 
@@ -57,12 +56,50 @@ struct Asset {
 }
 
 #[cfg(not(target_os = "macos"))]
+fn powershell_runtime_dir() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        let mut buf = vec![0u16; 260];
+        let len = unsafe {
+            windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+            )
+        } as usize;
+        if len > 0 && len < buf.len() {
+            let sys32 = PathBuf::from(OsString::from_wide(&buf[..len]));
+            return Ok(sys32.join("WindowsPowerShell/v1.0"));
+        }
+    }
+    let system = std::env::var_os("SystemRoot").ok_or("找不到 Windows 系统目录")?;
+    Ok(Path::new(&system).join("System32/WindowsPowerShell/v1.0"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn current_process_start_filetime() -> Option<u64> {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let mut created = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let mut exit = created;
+        let mut kernel = created;
+        let mut user = created;
+        if GetProcessTimes(GetCurrentProcess(), &mut created, &mut exit, &mut kernel, &mut user) != 0 {
+            return Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime));
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
 fn powershell(script: &str) -> Result<Command, String> {
     if !cfg!(all(windows, target_arch = "x86_64")) {
         return Err("自动更新仅支持 Windows x64".into());
     }
-    let system = std::env::var_os("SystemRoot").ok_or("找不到 Windows 系统目录")?;
-    let runtime = Path::new(&system).join("System32/WindowsPowerShell/v1.0");
+    let runtime = powershell_runtime_dir()?;
     let mut command = Command::new(runtime.join("powershell.exe"));
     command.env("PSModulePath", runtime.join("Modules"));
     let bytes: Vec<_> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -158,8 +195,19 @@ pub fn check() -> Result<Option<Update>, String> {
         [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
         $response = Open-UpdateResponse $env:GIMAGE_UPDATE_API 20000
         try {
-            $reader = [IO.StreamReader]::new($response.GetResponseStream(), [Text.Encoding]::UTF8)
-            try { [Console]::Write($reader.ReadToEnd()) } finally { $reader.Dispose() }
+            $stream = $response.GetResponseStream()
+            $memory = [IO.MemoryStream]::new()
+            try {
+                $buffer = [byte[]]::new(16384)
+                $limit = 2 * 1024 * 1024
+                while (($count = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                    if ($memory.Length + $count -gt $limit) {
+                        throw 'GitHub release response exceeded size limit.'
+                    }
+                    $memory.Write($buffer, 0, $count)
+                }
+                [Console]::Write([Text.Encoding]::UTF8.GetString($memory.ToArray()))
+            } finally { $memory.Dispose() }
         } finally { $response.Dispose() }
     "#
     ))?
@@ -222,18 +270,23 @@ pub fn download(update: Update) -> Result<StagedUpdate, String> {
 #[cfg(not(target_os = "macos"))]
 impl StagedUpdate {
     pub fn launch(self) -> Result<(), String> {
-        powershell(concat!(
+        let mut command = powershell(concat!(
             include_str!("../../scripts/update-sha256.ps1"),
             include_str!("../../scripts/apply-update.ps1")
-        ))?
-        .env("GIMAGE_UPDATE_PARENT", std::process::id().to_string())
-        .env("GIMAGE_UPDATE_DIRECTORY", self.directory.path())
-        .env("GIMAGE_UPDATE_TARGET", &self.executable)
-        .env("GIMAGE_UPDATE_SHA256", &self.sha256)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("无法启动更新程序：{error}"))?;
+        ))?;
+        command
+            .env("GIMAGE_UPDATE_PARENT", std::process::id().to_string())
+            .env("GIMAGE_UPDATE_DIRECTORY", self.directory.path())
+            .env("GIMAGE_UPDATE_TARGET", &self.executable)
+            .env("GIMAGE_UPDATE_SHA256", &self.sha256)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(start_ft) = current_process_start_filetime() {
+            command.env("GIMAGE_UPDATE_PARENT_START", start_ft.to_string());
+        }
+        command
+            .spawn()
+            .map_err(|error| format!("无法启动更新程序：{error}"))?;
         let _ = self.directory.keep();
         Ok(())
     }

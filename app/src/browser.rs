@@ -121,7 +121,7 @@ pub(super) struct BrowserState {
     directory_scroll: std::collections::VecDeque<((String, i32), DirectoryScroll)>,
     restore_file_scroll: Option<f32>,
     restore_folder_scroll: Option<f32>,
-    scroll_restore_due: Option<Instant>,
+    pub(super) scroll_restore_due: Option<Instant>,
     pub(super) rows: Rc<VecModel<GridRow>>,
     pub(super) folder_covers: Vec<FolderCovers>,
     pub(super) child_folder_model: Rc<VecModel<ChildFolder>>,
@@ -130,6 +130,7 @@ pub(super) struct BrowserState {
     pub(super) format_model: Rc<VecModel<FormatChip>>,
     extensions: Vec<String>,
     pub(super) entries: Vec<Entry>,
+    pub(super) entry_by_id: HashMap<i64, usize>,
     pub(super) total: u64,
     pub(super) loaded: u32,
     pub(super) loading_more: bool,
@@ -142,6 +143,7 @@ pub(super) struct BrowserState {
     // Cached only for the matching details request; cleared on path/version changes.
     details_video_dimensions: Option<(u32, u32)>,
     details_active: bool,
+    details_tx: Option<crossbeam_channel::Sender<(u64, PathBuf, bool)>>,
     pub(super) marked: HashSet<i64>,
     pub(super) marked_folders: HashSet<String>,
     pub(super) mark_request: u64,
@@ -152,6 +154,7 @@ pub(super) struct BrowserState {
     pub(super) preview: PreviewState,
     pub(super) preview_items: Rc<VecModel<ImageCell>>,
     pub(super) pending_reload: Option<Instant>,
+    pub(super) reload_after_scan: bool,
     pub(super) query_pending: bool,
     pub(super) pending_columns: Option<Instant>,
 }
@@ -171,6 +174,7 @@ impl BrowserState {
             format_model: Rc::new(VecModel::from(Vec::<FormatChip>::new())),
             extensions: Vec::new(),
             entries: Vec::new(),
+            entry_by_id: HashMap::new(),
             total: 0,
             loaded: 0,
             loading_more: false,
@@ -182,12 +186,13 @@ impl BrowserState {
             details_request: None,
             details_video_dimensions: None,
             details_active: false,
+            details_tx: None,
             marked: HashSet::new(),
             marked_folders: HashSet::new(),
             mark_request: 0,
             selection_anchor: None,
             refreshed_flow_anchor: None,
-            sort: sort,
+            sort,
             filter: ImageFilter::default(),
             preview: PreviewState {
                 seq: 0,
@@ -198,6 +203,7 @@ impl BrowserState {
             },
             preview_items: Rc::new(VecModel::default()),
             pending_reload: None,
+            reload_after_scan: false,
             query_pending: false,
             pending_columns: None,
         }
@@ -282,6 +288,15 @@ impl UiState {
     }
 
     fn cell_for(&self, entry: &Entry) -> ImageCell {
+        let settings = self.core.settings.read();
+        self.cell_for_with_hidden(entry, &settings.hidden_assets)
+    }
+
+    fn cell_for_with_hidden(
+        &self,
+        entry: &Entry,
+        hidden_assets: &std::collections::BTreeSet<PathBuf>,
+    ) -> ImageCell {
         ImageCell {
             id: entry.meta.id as i32,
             name: file_name_of(&entry.meta.path).into(),
@@ -290,12 +305,7 @@ impl UiState {
             state: entry.state,
             favorite: entry.meta.favorite,
             video: entry.meta.format.is_video(),
-            hidden: self
-                .core
-                .settings
-                .read()
-                .hidden_assets
-                .contains(&entry.meta.path),
+            hidden: hidden_assets.contains(&entry.meta.path),
         }
     }
 
@@ -384,10 +394,10 @@ impl UiState {
             self.browser.restore_folder_scroll = None;
         }
         if !self.browser.entries.is_empty()
-            && let Some(offset) = self.browser.restore_file_scroll.take() {
-            if self.ui.global::<App>().get_file_grid_scroll() >= 0. {
-                self.restore_scroll_offset(false, offset);
-            }
+            && let Some(offset) = self.browser.restore_file_scroll.take()
+            && self.ui.global::<App>().get_file_grid_scroll() >= 0.
+        {
+            self.restore_scroll_offset(false, offset);
         }
         self.request_visible_thumbnails();
     }
@@ -400,7 +410,12 @@ impl UiState {
         } else {
             app.get_child_folders().row_count()
         };
+        let is_flow = app.get_browser_layout() != 0;
+        self.browser.selected_index = None;
+        self.browser.entry_by_id.clear();
+        self.browser.entry_by_id.reserve(self.browser.entries.len());
         for (index, entry) in self.browser.entries.iter_mut().enumerate() {
+            self.browser.entry_by_id.insert(entry.meta.id, index);
             if self.browser.selected == Some(entry.meta.id) {
                 self.browser.selected_index = Some(index);
             }
@@ -408,14 +423,15 @@ impl UiState {
             entry.row = slot / columns;
             entry.col = slot % columns - folder_count.saturating_sub(entry.row * columns);
             if self.browser.selected != Some(entry.meta.id)
-                && (if app.get_browser_layout() != 0 {
+                && (if is_flow {
                     self.browser.flow.resident.binary_search(&index).is_err()
                 } else { !self.browser.visible_rows.contains(&entry.row) })
                 && entry.thumb.take().is_some() {
                 entry.state = 0;
             }
         }
-        let mut rows = Vec::new();
+        let hidden_assets = self.core.settings.read().hidden_assets.clone();
+        let mut rows = Vec::with_capacity((self.browser.entries.len() + folder_count).div_ceil(columns));
         for row in 0..(self.browser.entries.len() + folder_count).div_ceil(columns) {
             let start = (row * columns).saturating_sub(folder_count);
             let end = ((row + 1) * columns)
@@ -423,7 +439,7 @@ impl UiState {
                 .min(self.browser.entries.len());
             let cells: Vec<ImageCell> = self.browser.entries[start..end]
                 .iter()
-                .map(|entry| self.cell_for(entry))
+                .map(|entry| self.cell_for_with_hidden(entry, &hidden_assets))
                 .collect();
             rows.push(GridRow {
                 cells: ModelRc::new(VecModel::from(cells)),
@@ -431,7 +447,6 @@ impl UiState {
         }
         self.browser.rows.set_vec(rows);
         app.set_file_grid_prefix(folder_count as i32);
-        app.set_grid_rows(ModelRc::new(self.browser.rows.clone()));
         self.rebuild_flow();
     }
 
@@ -665,12 +680,15 @@ impl UiState {
             entry.error = None;
         }
         self.rebuild_rows();
-        if let Some(app) = self.app() {
-            app.set_sel_thumb(slint::Image::default());
-        }
+        self.app().set_sel_thumb(slint::Image::default());
     }
 
     pub(super) fn entry_index(&self, id: i64) -> Option<usize> {
+        if let Some(&index) = self.browser.entry_by_id.get(&id)
+            && self.browser.entries.get(index).is_some_and(|entry| entry.meta.id == id)
+        {
+            return Some(index);
+        }
         self.browser
             .entries
             .iter()
@@ -796,12 +814,29 @@ impl UiState {
             .partition_point(|entry| entry.row < previous.end);
         for index in start..end {
             let entry = &mut self.browser.entries[index];
-            if !self.browser.visible_rows.contains(&entry.row) && entry.thumb.take().is_some() {
+            if self.browser.selected_index != Some(index)
+                && !self.browser.visible_rows.contains(&entry.row)
+                && entry.thumb.take().is_some()
+            {
                 entry.state = 0;
                 self.refresh_row(index);
             }
         }
         self.request_visible_thumbnails();
+    }
+
+    pub(super) fn evict_browser_thumbs(&mut self) {
+        self.update_thumbnail_viewport(0..0);
+        let resident = std::mem::take(&mut self.browser.flow.resident);
+        for index in resident {
+            if self.browser.selected_index != Some(index)
+                && let Some(entry) = self.browser.entries.get_mut(index)
+                && entry.thumb.take().is_some()
+            {
+                entry.state = 0;
+                self.refresh_row(index);
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -826,7 +861,7 @@ impl UiState {
         if !same_details_request {
             self.browser.details_video_dimensions = None;
         }
-        let Some(app) = self.app() else { return };
+        let app = self.app();
         app.set_selected_child_folder("".into());
         app.set_selected_id(id as i32);
         app.set_sel_video(meta.format.is_video());
@@ -874,11 +909,10 @@ impl UiState {
         self.browser.selected_index = None;
         self.browser.details_request = None;
         self.browser.details_video_dimensions = None;
-        if let Some(app) = self.app() {
-            app.set_selected_id(-1);
-            app.set_sel_description(slint::ModelRc::default());
-            app.set_sel_thumb(slint::Image::default());
-        }
+        let app = self.app();
+        app.set_selected_id(-1);
+        app.set_sel_description(slint::ModelRc::default());
+        app.set_sel_thumb(slint::Image::default());
     }
 
     pub(super) fn set_marked(&mut self, marked: HashSet<i64>) {
@@ -894,11 +928,12 @@ impl UiState {
             .copied()
             .collect();
         self.browser.marked = marked;
+        let hidden_assets = self.core.settings.read().hidden_assets.clone();
         for entry in &self.browser.entries {
             if changed.contains(&entry.meta.id)
                 && let Some(row) = self.browser.rows.row_data(entry.row)
             {
-                row.cells.set_row_data(entry.col, self.cell_for(entry));
+                row.cells.set_row_data(entry.col, self.cell_for_with_hidden(entry, &hidden_assets));
             }
         }
         let app = self.ui.global::<App>();
@@ -944,7 +979,7 @@ impl UiState {
             .name("gimage-select-all".into())
             .spawn(move || {
                 let ids = core
-                    .catalog_for(&session)
+                    .read_catalog_for(&session)
                     .image_ids(session.id, &session.filter)
                     .map_err(|error| error.to_string());
                 core.emit(AppEvent::BrowserAllSelected {
@@ -1115,7 +1150,19 @@ impl UiState {
         let columns = self.browser.columns;
         let direction = delta as isize;
         let index = current.as_ref().and_then(|item| self.grid_index(item, folder_pane));
-        let mut target = index.map_or(0, |index| index.saturating_add_signed(direction).min(last));
+        let mut target = if !folder_pane
+            && app.get_browser_layout() != 0
+            && direction.unsigned_abs() == columns
+            && let Some(index) = index
+        {
+            self.browser
+                .flow
+                .vertical_neighbor(index, direction > 0)
+                .unwrap_or(index)
+                .min(last)
+        } else {
+            index.map_or(0, |index| index.saturating_add_signed(direction).min(last))
+        };
         if !range && !mixed && folders_visible && files_visible && direction.unsigned_abs() >= columns
             && let Some(index) = index {
             if folder_pane && direction > 0 && index + columns > last {
@@ -1145,7 +1192,7 @@ impl UiState {
     pub(super) fn set_preview_window(&self, id: i64, path: PathBuf) {
         let mut neighbors = Vec::new();
         if let Some(session) = self.core.current_session().filter(|session| session.id > 0) {
-            let catalog = self.core.catalog_for(&session);
+            let catalog = self.core.read_catalog_for(&session);
             for delta in [1, -1] {
                 if let Ok(Some(meta)) =
                     catalog.neighbor(session.id, &session.sort, &session.filter, id, delta)
@@ -1163,11 +1210,10 @@ impl UiState {
         self.video_pending = None;
         self.animated_preview.clear();
         self.core.preview_buffer.clear();
-        if let Some(app) = self.app() {
-            app.set_preview_video(false);
-            app.set_video_play_overlay(false);
-            app.set_preview_image(slint::Image::default());
-        }
+        let app = self.app();
+        app.set_preview_video(false);
+        app.set_video_play_overlay(false);
+        app.set_preview_image(slint::Image::default());
     }
 
     pub(super) fn open_preview(&mut self, id: i64) {
@@ -1221,7 +1267,7 @@ impl UiState {
         };
         self.record_preview(meta.path.clone());
         self.page = 1;
-        self.update_thumbnail_viewport(0..0);
+        self.evict_browser_thumbs();
         self.select(id);
         let position = self
             .entry_index(id)
@@ -1229,7 +1275,7 @@ impl UiState {
             .or_else(|| {
                 let session = self.core.current_session()?;
                 self.core
-                    .catalog_for(&session)
+                    .read_catalog_for(&session)
                     .image_position(session.id, &session.sort, &session.filter, id)
                     .ok()
                     .flatten()
@@ -1238,7 +1284,7 @@ impl UiState {
         let total = self.browser.total.max(position).min(i32::MAX as u64) as i32;
         let title = file_name_of(&meta.path);
         self.video_pending = video.then_some(meta.path.clone());
-        let Some(app) = self.app() else { return };
+        let app = self.app();
         app.set_preview_w(0);
         app.set_preview_h(0);
         app.set_exif_open(false);
@@ -1280,7 +1326,7 @@ impl UiState {
             .or_else(|| {
                 self.core.current_session().and_then(|session| {
                     self.core
-                        .catalog_for(&session)
+                        .read_catalog_for(&session)
                         .images_window(session.id, &session.sort, &session.filter, start, 7)
                         .ok()
                 })
@@ -1311,6 +1357,22 @@ impl UiState {
                 let id = item.id as i32;
                 if let Some(cell) = previous.get(&id).filter(|cell| cell.state != 0) {
                     return cell.clone();
+                }
+                let key = gimage_cache::ThumbKey::for_path(
+                    &item.path,
+                    item.size_bytes,
+                    item.modified_ns,
+                    px,
+                );
+                if let Some(cached) = self.core.cache.get_memory(&key) {
+                    return ImageCell {
+                        id,
+                        name: item.file_name.into(),
+                        thumb: to_slint_image(&cached),
+                        state: 1,
+                        video: item.format.is_video(),
+                        ..Default::default()
+                    };
                 }
                 requests.push((ThumbRequest {
                     generation: self.generation,
@@ -1363,16 +1425,13 @@ impl UiState {
             let (width, height) = (image.width(), image.height());
             self.browser.preview.width = width;
             self.browser.preview.height = height;
-            if let Some(app) = self.app() {
-                app.set_preview_w(width as i32);
-                app.set_preview_h(height as i32);
-                app.set_preview_loading(false);
-            }
+            let app = self.app();
+            app.set_preview_w(width as i32);
+            app.set_preview_h(height as i32);
+            app.set_preview_loading(false);
             self.core.preview_buffer.prefetch();
         }
-        if let Some(app) = self.app() {
-            app.set_preview_image(slint::Image::from_rgba8(image));
-        }
+        self.app().set_preview_image(slint::Image::from_rgba8(image));
     }
 
     pub(super) fn set_preview_detail(&mut self, detail: bool) {
@@ -1402,13 +1461,47 @@ impl UiState {
         }
         let Some((revision, meta)) = &self.browser.details_request else { return };
         if meta.missing { return; }
-        let (revision, path, video) = (*revision, meta.path.clone(), meta.format.is_video());
-        self.browser.details_active = true;
-        let core = Arc::clone(&self.core);
-        std::thread::spawn(move || {
-            let details = crate::util::asset_details(&path, video);
-            core.emit(AppEvent::AssetDetailsReady { revision, details });
-        });
+        let job = (*revision, meta.path.clone(), meta.format.is_video());
+        if self.browser.details_tx.is_none() {
+            let (tx, rx) = crossbeam_channel::unbounded::<(u64, PathBuf, bool)>();
+            let core = Arc::clone(&self.core);
+            match std::thread::Builder::new()
+                .name("gimage-asset-details".into())
+                .spawn(move || {
+                    while let Ok(mut latest) = rx.recv() {
+                        while let Ok(newer) = rx.try_recv() {
+                            latest = newer;
+                        }
+                        let (revision, path, video) = latest;
+                        let details = std::panic::catch_unwind(|| crate::util::asset_details(&path, video))
+                            .unwrap_or_else(|_| crate::util::AssetDetails {
+                                video_dimensions: None,
+                                description: Vec::new(),
+                                created: "—".into(),
+                                accessed: "—".into(),
+                                encoding: "—".into(),
+                                dpi: "—".into(),
+                                depth: "—".into(),
+                                exif: if video { "未找到视频元数据" } else { "未找到 EXIF 信息" }.into(),
+                            });
+                        core.emit(AppEvent::AssetDetailsReady { revision, details });
+                    }
+                })
+            {
+                Ok(_) => self.browser.details_tx = Some(tx),
+                Err(error) => {
+                    tracing::warn!(%error, "could not start asset details worker");
+                    return;
+                }
+            }
+        }
+        if let Some(tx) = &self.browser.details_tx {
+            if tx.send(job).is_ok() {
+                self.browser.details_active = true;
+            } else {
+                self.browser.details_tx = None;
+            }
+        }
     }
 
     pub(super) fn finish_asset_details(&mut self, revision: u64, details: crate::util::AssetDetails) {
@@ -1423,7 +1516,7 @@ impl UiState {
                 if video {
                     self.browser.details_video_dimensions = details.video_dimensions;
                 }
-                let Some(app) = self.app() else { return };
+                let app = self.app();
                 if video && let Some((width, height)) = details.video_dimensions {
                     app.set_sel_dims(format!("{width} × {height}").into());
                 }
@@ -1446,7 +1539,7 @@ impl UiState {
             return;
         };
         let neighbor = {
-            let catalog = self.core.catalog_for(&session);
+            let catalog = self.core.read_catalog_for(&session);
             catalog
                 .neighbor(session.id, &session.sort, &session.filter, current, delta)
                 .ok()
@@ -1518,7 +1611,8 @@ impl UiState {
             .name("gimage-folder-cards".into())
             .spawn(move || {
                 let settings = core.settings_snapshot();
-                let files = actions::open_catalog(&core)
+                let files = core
+                    .read_catalog()
                     .indexed_folder_files(folder_id)
                     .unwrap_or_default();
                 if !core.is_current(generation) {
@@ -1568,12 +1662,11 @@ impl UiState {
                 self.browser.loaded,
             );
             self.browser.loading_more = false;
-            if let Some(app) = self.app() {
-                app.set_loading_more(false);
-                app.set_scan_in_place(true);
-                app.set_scanning(true);
-                app.set_scan_status("正在重新扫描…".into());
-            }
+            let app = self.app();
+            app.set_loading_more(false);
+            app.set_scan_in_place(true);
+            app.set_scanning(true);
+            app.set_scan_status("正在重新扫描…".into());
             self.start_scan_task();
         }
     }
@@ -1582,13 +1675,14 @@ impl UiState {
         self.clear_browser_selection();
         let app = self.ui.global::<App>();
         if app.get_scanning() {
-            self.browser.pending_reload = Some(Instant::now() + Duration::from_millis(120));
+            self.browser.reload_after_scan = true;
             return;
         }
         let Some(mut session) = self.core.current_session().filter(|session| session.id > 0) else {
             return;
         };
         self.browser.pending_reload = None;
+        self.browser.reload_after_scan = false;
         let generation = self.core.next_generation();
         let temporary = session.temporary_catalog.is_some();
         let descendants = app.get_show_descendants();
@@ -1627,19 +1721,18 @@ impl UiState {
         self.browser.query_pending = false;
         self.browser.flow = Default::default();
         self.browser.entries.clear();
+        self.browser.entry_by_id.clear();
         self.browser.loaded = 0;
         self.browser.total = 0;
         self.browser.loading_more = false;
         self.browser.rows.set_vec(Vec::new());
-        if let Some(app) = self.app() {
-            app.set_grid_rows(ModelRc::new(self.browser.rows.clone()));
-            app.set_search_loading(false);
-            app.set_file_grid_prefix(0);
-            app.set_loaded_images(0);
-            app.set_total_images(0);
-            app.set_loading_more(false);
-            app.set_can_load_more(false);
-        }
+        let app = self.app();
+        app.set_search_loading(false);
+        app.set_file_grid_prefix(0);
+        app.set_loaded_images(0);
+        app.set_total_images(0);
+        app.set_loading_more(false);
+        app.set_can_load_more(false);
     }
 
     pub(super) fn load_more(&mut self) {
@@ -1651,9 +1744,7 @@ impl UiState {
             return;
         }
         self.browser.loading_more = true;
-        if let Some(app) = self.app() {
-            app.set_loading_more(true);
-        }
+        self.app().set_loading_more(true);
         actions::load_page(&self.core, self.generation, self.browser.loaded);
     }
 
@@ -1663,10 +1754,9 @@ impl UiState {
         settings.sort = self.browser.sort.clone();
         self.core.update_settings(settings.clone());
         let _ = settings.save(&gimage_core::paths::settings_path());
-        if let Some(app) = self.app() {
-            app.set_sort_index(index);
-            app.set_sort_descending(descending);
-        }
+        let app = self.app();
+        app.set_sort_index(index);
+        app.set_sort_descending(descending);
         self.query_view();
     }
 
@@ -1691,11 +1781,36 @@ impl UiState {
         self.query_view();
     }
 
+    pub(super) fn clear_all_filters(&mut self) {
+        let app = self.ui.global::<App>();
+        search_ui::restore(&app, "");
+        app.set_search_open(false);
+        app.set_favorites_only(false);
+        app.set_selected_child_folder("".into());
+        app.set_child_folder_scope("".into());
+        if app.get_show_hidden_assets() {
+            app.set_show_hidden_assets(false);
+            self.browser.filter.excluded_paths = self
+                .core
+                .settings
+                .read()
+                .hidden_assets
+                .iter()
+                .cloned()
+                .collect();
+            self.refresh_folder_cards();
+        }
+        self.browser.filter.query.clear();
+        self.browser.filter.favorites_only = false;
+        self.browser.filter.extensions.clear();
+        self.browser.filter.directory_prefix = None;
+        self.update_format_chips();
+        self.query_view();
+    }
+
     pub(super) fn set_favorites_filter(&mut self, only: bool) {
         self.browser.filter.favorites_only = only;
-        if let Some(app) = self.app() {
-            app.set_favorites_only(only);
-        }
+        self.app().set_favorites_only(only);
         self.query_view();
     }
 
@@ -1725,7 +1840,7 @@ impl UiState {
             .current_session()
             .and_then(|session| {
                 self.core
-                    .catalog_for(&session)
+                    .read_catalog_for(&session)
                     .folder_extensions_at_depth(session.id, session.filter.max_directory_depth)
                     .ok()
             })
@@ -1762,38 +1877,16 @@ impl UiState {
         };
         let favorite = !meta.favorite;
         if let Err(error) = actions::set_favorite(&self.core, id, favorite) {
-            if let Some(app) = self.app() {
-                app.set_toast_message(format!("收藏失败：{error}").into());
-                app.set_toast_error(true);
-            }
+            self.toast(format!("收藏失败：{error}"), true);
             return;
         }
-        if let Some(entry) = self
-            .browser
-            .entries
-            .iter_mut()
-            .find(|entry| entry.meta.id == id)
-        {
-            entry.meta.favorite = favorite;
-        }
         if let Some(index) = self.entry_index(id) {
+            self.browser.entries[index].meta.favorite = favorite;
             self.refresh_row(index);
         }
-        if let Some(app) = self.app() {
-            if self.browser.selected == Some(id) {
-                app.set_sel_favorite(favorite);
-            }
-            app.set_toast_message(
-                if favorite {
-                    "已加入收藏"
-                } else {
-                    "已取消收藏"
-                }
-                .into(),
-            );
-            app.set_toast_error(false);
+        if self.browser.selected == Some(id) {
+            self.app().set_sel_favorite(favorite);
         }
-        self.toast_until = Some(Instant::now() + Duration::from_secs(3));
         if self.browser.filter.favorites_only {
             self.query_view();
         }
@@ -1820,6 +1913,53 @@ impl UiState {
         if columns != self.browser.columns {
             self.browser.columns = columns;
             self.browser.pending_columns = Some(Instant::now() + Duration::from_millis(120));
+        }
+    }
+
+    pub(super) fn update_video(&mut self) {
+        if self.page != 1 {
+            self.video = None;
+            self.video_pending = None;
+            return;
+        }
+        let app = self.ui.global::<App>();
+        #[cfg(windows)]
+        if self.video_pending.is_some() && crate::transfer::hwnd(&self.ui).is_none() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if self.video_pending.is_some() && crate::macos::ns_view(self.ui.window()).is_none() {
+            return;
+        }
+        let error = if let Some(path) = self.video_pending.take() {
+            match crate::video::Player::open(self.ui.window(), &path) {
+                Ok(player) => {
+                    self.video = Some(player);
+                    None
+                }
+                Err(error) => {
+                    if path.metadata().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+                        self.close_browser_preview();
+                        self.refresh();
+                        self.report_open_failure(&path, &error, true);
+                        return;
+                    }
+                    Some(error)
+                }
+            }
+        } else {
+            self.video
+                .as_mut()
+                .and_then(|video| video.update(&app, self.ui.window().scale_factor()).err())
+        };
+        if let Some(error) = error {
+            self.video = None;
+            app.set_preview_loading(false);
+            app.set_video_playing(false);
+            app.set_video_duration(0.0);
+            app.set_video_time(0.0);
+            tracing::warn!(%error, "video preview failed");
+            app.set_video_error("无法播放此视频。可能是格式或编码不受支持，也可能是文件无法读取。".into());
         }
     }
 }

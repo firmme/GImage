@@ -4,7 +4,7 @@ import { App } from "state.slint";
 import { Icon } from "icons.slint";
 import { ConfirmDialog } from "dialogs.slint";
 import {
-    AppButton, AppToggle, HelpMark, IconButton, MacWindowControls, Segmented, SlimScrollbar, Stepper, WindowOutline,
+    AppButton, AppToggle, Divider, HelpMark, IconButton, MacWindowControls, PixelInput, Segmented, SlimScrollbar, Stepper, WindowOutline,
 } from "widgets.slint";
 
 component SettingsCard inherits Rectangle {
@@ -50,7 +50,9 @@ component SettingRow inherits HorizontalLayout {
     in property <string> label;
     in property <string> hint: "";
     in property <string> icon: "";
+    in property <bool> dimmed: false;
     spacing: 12px;
+    opacity: root.dimmed ? 0.5 : 1.0;
     if root.icon != "": VerticalLayout {
         alignment: center;
         Icon { name: root.icon; }
@@ -139,12 +141,10 @@ component SettingsPage inherits Rectangle {
     callback dismiss();
     property <length> scroll-pos: -settings-scroll.content-y;
     property <length> max-scroll: max(0px, settings-scroll.content-height - settings-scroll.visible-height);
-    property <int> active-section: root.max-scroll > 0px && root.scroll-pos >= root.max-scroll - 8px ? 8
-        : root.scroll-pos + 36px >= sec-about.y ? 8
-        : root.scroll-pos + 36px >= sec-data.y ? 7
-        : App.windows && root.scroll-pos + 36px >= sec-context.y ? 6
-        : root.scroll-pos + 36px >= sec-cache.y ? 5
-        : root.scroll-pos + 36px >= sec-drop.y ? 4
+    property <int> active-section: root.max-scroll > 0px && root.scroll-pos >= root.max-scroll - 8px ? 6
+        : root.scroll-pos + 36px >= sec-about.y ? 6
+        : App.windows && root.scroll-pos + 36px >= sec-context.y ? 5
+        : root.scroll-pos + 36px >= sec-cache.y ? 4
         : root.scroll-pos + 36px >= sec-watch.y ? 3
         : root.scroll-pos + 36px >= sec-library.y ? 2
         : root.scroll-pos + 36px >= sec-scan.y ? 1
@@ -192,14 +192,14 @@ component SettingsPage inherits Rectangle {
 
         Rectangle { height: 1px; background: Theme.border; }
 
-        // Main split: left navigation + right single-column scrollable content & footer
+        // Main split: left navigation + right single-column scrollable content
         HorizontalLayout {
             vertical-stretch: 1;
             spacing: 0px;
 
             // Left navigation rail
             Rectangle {
-                width: 184px;
+                width: 180px;
                 background: Theme.surface;
 
                 VerticalLayout {
@@ -225,50 +225,36 @@ component SettingsPage inherits Rectangle {
                         clicked => { root.scroll-to(sec-library.y); }
                     }
                     NavItem {
-                        label: "监控目录";
+                        label: "待收录目录";
                         icon: "eye";
                         active: root.active-section == 3;
                         clicked => { root.scroll-to(sec-watch.y); }
                     }
                     NavItem {
-                        label: "文件拖拽";
-                        icon: "arrow";
-                        active: root.active-section == 4;
-                        clicked => { root.scroll-to(sec-drop.y); }
-                    }
-                    NavItem {
-                        label: "内存与缓存";
+                        label: "缓存与数据";
                         icon: "tasks";
-                        active: root.active-section == 5;
+                        active: root.active-section == 4;
                         clicked => { root.scroll-to(sec-cache.y); }
                     }
                     if App.windows: NavItem {
                         label: "文件右键菜单";
                         icon: "menu";
-                        active: root.active-section == 6;
+                        active: root.active-section == 5;
                         clicked => { root.scroll-to(sec-context.y); }
-                    }
-                    NavItem {
-                        label: "数据";
-                        icon: "folder";
-                        active: root.active-section == 7;
-                        clicked => { root.scroll-to(sec-data.y); }
                     }
                     NavItem {
                         label: "关于";
                         icon: "info";
-                        active: root.active-section == 8;
+                        active: root.active-section == 6;
                         clicked => { root.scroll-to(sec-about.y); }
                     }
 
                     Rectangle { vertical-stretch: 1; }
-
                 }
             }
 
             Rectangle { width: 1px; background: Theme.border; }
 
-            // Right content area: single-column scrollable settings + bottom-right save footer
             VerticalLayout {
                 horizontal-stretch: 1;
                 spacing: 0px;
@@ -301,23 +287,29 @@ component SettingsPage inherits Rectangle {
                                 SettingRow {
                                     label: "深色主题";
                                     AppToggle {
+                                        label: "深色主题";
                                         checked <=> App.settings-dark;
                                         toggled(v) => { App.theme-toggled(v); }
                                     }
                                 }
                                 SettingRow {
-                                    label: "缩略图最长边";
+                                    label: "缩略图分辨率";
                                     Segmented {
                                         options: ["160 px", "320 px", "640 px"];
                                         current: App.settings-thumb-px <= 160 ? 0 : App.settings-thumb-px >= 640 ? 2 : 1;
                                         changed(i) => {
                                             App.settings-thumb-px = i == 0 ? 160 : i == 1 ? 320 : 640;
+                                            App.settings-apply();
                                         }
                                     }
                                 }
                                 SettingRow {
                                     label: "减少动画";
-                                    AppToggle { checked <=> App.settings-low-power; }
+                                    AppToggle {
+                                        label: "减少动画";
+                                        checked <=> App.settings-low-power;
+                                        toggled => { App.settings-apply(); }
+                                    }
                                 }
                             }
 
@@ -325,21 +317,29 @@ component SettingsPage inherits Rectangle {
                                 title: "扫描与性能";
                                 SettingRow {
                                     label: "显示子目录中的素材";
-                                    hint: "目录统计始终包含所有层级";
-                                    AppToggle { checked <=> App.settings-recursive; }
+                                    AppToggle {
+                                        label: "显示子目录中的素材";
+                                        checked <=> App.settings-recursive;
+                                        toggled => { App.settings-apply(); }
+                                    }
                                 }
                                 SettingRow {
                                     label: "显示隐藏文件和目录";
-                                    AppToggle { checked <=> App.settings-hidden; }
+                                    AppToggle {
+                                        label: "显示隐藏文件和目录";
+                                        checked <=> App.settings-hidden;
+                                        toggled => { App.settings-apply(); }
+                                    }
                                 }
                                 SettingRow {
                                     label: "后台并发任务数";
                                     Stepper {
-                                        width: 128px;
+                                        width: 112px;
                                         min-value: 1;
                                         max-value: 8;
                                         step: 1;
                                         value <=> App.settings-concurrency;
+                                        changed => { App.settings-apply(); }
                                     }
                                 }
                             }
@@ -347,10 +347,26 @@ component SettingsPage inherits Rectangle {
                             sec-library := SettingsSection {
                                 title: "资源库";
                                 SettingRow {
-                                    label: "预览剪贴板中的远程路径";
-                                    hint: "切回窗口时读取，仅限已添加的远程资源库";
-                                    AppToggle { checked <=> App.settings-clipboard-path-previews; }
+                                    label: "外部或网络磁盘拖入本地时";
+                                    Segmented {
+                                        options: ["询问", "复制", "移动"];
+                                        current: App.settings-external-drop;
+                                        changed(index) => {
+                                            App.settings-external-drop = index;
+                                            App.settings-apply();
+                                        }
+                                    }
                                 }
+                                SettingRow {
+                                    label: "预览剪贴板中的远程路径";
+                                    hint: "仅限已添加的远程资源库";
+                                    AppToggle {
+                                        label: "预览剪贴板中的远程路径";
+                                        checked <=> App.settings-clipboard-path-previews;
+                                        toggled => { App.settings-apply(); }
+                                    }
+                                }
+                                if App.libraries.length > 0: Divider {}
                                 for library in App.libraries: SettingRow {
                                     label: library.name;
                                     hint: library.path;
@@ -375,7 +391,7 @@ component SettingsPage inherits Rectangle {
                             }
 
                             sec-watch := SettingsSection {
-                                title: "监控目录";
+                                title: "待收录目录";
                                 for directory in App.watch-directories: VerticalLayout {
                                     spacing: 6px;
                                     Text {
@@ -402,48 +418,48 @@ component SettingsPage inherits Rectangle {
                                 HorizontalLayout {
                                     alignment: start;
                                     AppButton {
-                                        text: "添加监控目录"; icon: "plus"; ghost: true;
+                                        text: "添加待收录目录"; icon: "plus"; ghost: true;
                                         clicked => { App.add-watch-directory(); }
                                     }
                                 }
                             }
 
-                            sec-drop := SettingsSection {
-                                title: "文件拖拽";
-                                SettingRow {
-                                    label: "从网络共享或移动磁盘拖入本地";
-                                    Segmented {
-                                        options: ["询问", "复制", "移动"];
-                                        current: App.settings-external-drop;
-                                        changed(index) => { App.settings-external-drop = index; }
-                                    }
-                                }
-                            }
-
                             sec-cache := SettingsSection {
-                                title: "内存与缓存";
+                                title: "缓存与数据";
                                 SettingRow {
-                                    label: "内存缓存上限（MB）";
-                                    Stepper {
-                                        width: 128px;
+                                    label: "内存缓存上限";
+                                    hint: "16 – 512 MB";
+                                    PixelInput {
+                                        width: 112px;
                                         min-value: 16;
                                         max-value: 512;
-                                        step: 16;
+                                        suffix: "MB";
+                                        label: "内存缓存上限";
                                         value <=> App.settings-mem-mb;
+                                        committed => { App.settings-apply(); }
                                     }
                                 }
                                 SettingRow {
-                                    label: "磁盘缓存上限（MB）";
-                                    Stepper {
-                                        width: 128px;
+                                    label: "磁盘缓存上限";
+                                    hint: "32 – 10240 MB";
+                                    PixelInput {
+                                        width: 112px;
                                         min-value: 32;
                                         max-value: 10240;
-                                        step: 32;
+                                        suffix: "MB";
+                                        label: "磁盘缓存上限";
                                         value <=> App.settings-disk-mb;
+                                        committed => { App.settings-apply(); }
                                     }
                                 }
-                                Text {
+                                if App.cache-stats != "": Text {
                                     text: App.cache-stats;
+                                    color: Theme.text-dim;
+                                    font-size: 11px;
+                                    wrap: word-wrap;
+                                }
+                                if App.db-stats != "": Text {
+                                    text: App.db-stats;
                                     color: Theme.text-dim;
                                     font-size: 11px;
                                     wrap: word-wrap;
@@ -471,46 +487,52 @@ component SettingsPage inherits Rectangle {
                                 title: "文件右键菜单";
                                 shown: App.windows;
                                 SettingRow {
-                                    label: "添加到 Windows 资源管理器";
-                                    hint: "Windows 11 中位于「显示更多选项」。支持单张图片或整个文件夹。";
-                                    AppToggle { checked <=> App.settings-explorer-menu; }
+                                    label: "集成到 Windows 右键菜单";
+                                    hint: "Windows 11 中位于「显示更多选项」";
+                                    AppToggle {
+                                        label: "集成到 Windows 右键菜单";
+                                        checked <=> App.settings-explorer-menu;
+                                        toggled => { App.settings-apply(); }
+                                    }
                                 }
                                 SettingRow {
                                     label: "预览素材";
-                                    hint: "在主菜单中显示";
-                                    Segmented {
-                                        options: ["显示", "隐藏"];
-                                        current: App.settings-context-browse == 2 ? 1 : 0;
-                                        changed(index) => { App.settings-context-browse = index == 0 ? 0 : 2; }
+                                    dimmed: !App.settings-explorer-menu;
+                                    AppToggle {
+                                        label: "预览素材";
+                                        enabled: App.settings-explorer-menu;
+                                        checked: App.settings-context-browse != 2;
+                                        toggled(on) => {
+                                            App.settings-context-browse = on ? 0 : 2;
+                                            App.settings-apply();
+                                        }
                                     }
                                 }
                                 SettingRow {
                                     label: "转换图片";
-                                    hint: "在「素材工具」中显示";
-                                    Segmented {
-                                        options: ["显示", "隐藏"];
-                                        current: App.settings-context-convert == 2 ? 1 : 0;
-                                        changed(index) => { App.settings-context-convert = index == 0 ? 1 : 2; }
+                                    dimmed: !App.settings-explorer-menu;
+                                    AppToggle {
+                                        label: "转换图片";
+                                        enabled: App.settings-explorer-menu;
+                                        checked: App.settings-context-convert != 2;
+                                        toggled(on) => {
+                                            App.settings-context-convert = on ? 1 : 2;
+                                            App.settings-apply();
+                                        }
                                     }
                                 }
                                 SettingRow {
                                     label: "批量重命名";
-                                    hint: "在「素材工具」中显示";
-                                    Segmented {
-                                        options: ["显示", "隐藏"];
-                                        current: App.settings-context-rename == 2 ? 1 : 0;
-                                        changed(index) => { App.settings-context-rename = index == 0 ? 1 : 2; }
+                                    dimmed: !App.settings-explorer-menu;
+                                    AppToggle {
+                                        label: "批量重命名";
+                                        enabled: App.settings-explorer-menu;
+                                        checked: App.settings-context-rename != 2;
+                                        toggled(on) => {
+                                            App.settings-context-rename = on ? 1 : 2;
+                                            App.settings-apply();
+                                        }
                                     }
-                                }
-                            }
-
-                            sec-data := SettingsSection {
-                                title: "数据";
-                                Text {
-                                    text: App.db-stats;
-                                    color: Theme.text-dim;
-                                    font-size: 11px;
-                                    wrap: word-wrap;
                                 }
                             }
 
@@ -536,12 +558,16 @@ component SettingsPage inherits Rectangle {
                                     }
                                 }
                                 if App.updater-available: SettingRow {
-                                    label: "启动时检查更新";
-                                    AppToggle { checked <=> App.settings-check-updates; }
+                                    label: "启动时自动检查更新";
+                                    AppToggle {
+                                        label: "启动时自动检查更新";
+                                        checked <=> App.settings-check-updates;
+                                        toggled => { App.settings-apply(); }
+                                    }
                                 }
                                 HorizontalLayout {
                                     alignment: start;
-                                    AboutSlint { width: 270px; height: 95px; }
+                                    AboutSlint { width: 168px; height: 58px; }
                                 }
                             }
                         }
@@ -560,15 +586,15 @@ component SettingsPage inherits Rectangle {
 
                 Rectangle { height: 1px; background: Theme.border; }
 
-                // Bottom-right save bar
+                // Compact status footer (all changes apply immediately)
                 Rectangle {
-                    height: 54px;
+                    height: 48px;
                     background: Theme.bg;
                     HorizontalLayout {
                         padding-left: 20px;
-                        padding-right: 20px;
-                        padding-top: 10px;
-                        padding-bottom: 10px;
+                        padding-right: 16px;
+                        padding-top: 7px;
+                        padding-bottom: 7px;
                         spacing: 8px;
                         if App.toast-message != "": Text {
                             text: App.toast-message;
@@ -579,15 +605,9 @@ component SettingsPage inherits Rectangle {
                         }
                         Rectangle { horizontal-stretch: 1; }
                         AppButton {
-                            text: "取消";
+                            text: "关闭";
                             ghost: true;
                             clicked => { root.dismiss(); }
-                        }
-                        AppButton {
-                            text: "保存设置";
-                            icon: "check";
-                            primary: true;
-                            clicked => { App.settings-apply(); }
                         }
                     }
                 }
@@ -613,7 +633,11 @@ export component SettingsWindow inherits Window {
     forward-focus: settings-keys;
     settings-keys := FocusScope {
         key-pressed(event) => {
-            if (event.text == Key.Escape && !App.confirm-open) { root.dismiss(); return accept; }
+            if (event.text == Key.Escape) {
+                if (App.confirm-open) { App.confirm-canceled(); }
+                else { root.dismiss(); }
+                return accept;
+            }
             return reject;
         }
         SettingsPage {

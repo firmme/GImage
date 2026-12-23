@@ -3,7 +3,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-OUT = Path(r"E:\code\GImage\samples\demo")
+OUT = Path(__file__).resolve().parent.parent / "samples" / "demo"
 OUT.mkdir(parents=True, exist_ok=True)
 
 PALETTES = [

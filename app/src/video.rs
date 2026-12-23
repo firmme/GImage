@@ -6,6 +6,20 @@ pub struct VideoMetadata {
     pub duration_ms: Option<i64>,
 }
 
+/// True whenever a Slint dialog or popup sits over the native video surface.
+pub fn overlay_obscures_video(app: &crate::App<'_>) -> bool {
+    app.get_transfer_open()
+        || app.get_confirm_open()
+        || app.get_export_open()
+        || app.get_toolbar_menu_open()
+        || app.get_toolbox_open()
+        || app.get_search_open()
+        || app.get_smb_open()
+        || app.get_inbox_move_open()
+        || app.get_card_size_open()
+        || !app.get_file_rename().is_empty()
+}
+
 #[cfg(windows)]
 mod win {
     use std::path::Path;
@@ -50,7 +64,7 @@ mod win {
                 let module =
                     LoadLibraryExW(w!("mfplay.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
                 let address = GetProcAddress(module, s!("MFPCreateMediaPlayer"))?;
-                Some(std::mem::transmute::<_, CreatePlayer>(address))
+                Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, CreatePlayer>(address))
             })
             .ok_or_else(|| anyhow::anyhow!("Windows 媒体功能不可用"))
     }
@@ -104,12 +118,15 @@ mod win {
                     LoadLibraryExW(w!("mfreadwrite.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
                         .ok()?;
                 Some((
-                    std::mem::transmute::<_, Startup>(GetProcAddress(platform, s!("MFStartup"))?),
-                    std::mem::transmute::<_, Shutdown>(GetProcAddress(platform, s!("MFShutdown"))?),
-                    std::mem::transmute::<_, SourceReader>(GetProcAddress(
-                        reader,
-                        s!("MFCreateSourceReaderFromURL"),
-                    )?),
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, Startup>(
+                        GetProcAddress(platform, s!("MFStartup"))?,
+                    ),
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, Shutdown>(
+                        GetProcAddress(platform, s!("MFShutdown"))?,
+                    ),
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, SourceReader>(
+                        GetProcAddress(reader, s!("MFCreateSourceReaderFromURL"))?,
+                    ),
                 ))
             })
             .as_ref()?;
@@ -291,16 +308,24 @@ mod win {
         message: u32,
         wparam: WPARAM,
         lparam: LPARAM,
-        _: usize,
+        subclass_id: usize,
         reference: usize,
     ) -> LRESULT {
-        if message == WM_PAINT {
+        if message == WM_NCDESTROY {
+            unsafe {
+                let _ = RemoveWindowSubclass(hwnd, Some(video_window), subclass_id);
+            }
+            return unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+        }
+        if message == WM_PAINT && reference != 0 {
             let mut paint = PAINTSTRUCT::default();
             unsafe {
-                BeginPaint(hwnd, &mut paint);
+                let dc = BeginPaint(hwnd, &mut paint);
                 let player = &*(reference as *const IMFPMediaPlayer);
                 let _ = player.UpdateVideo();
-                let _ = EndPaint(hwnd, &paint);
+                if !dc.is_invalid() {
+                    let _ = EndPaint(hwnd, &paint);
+                }
             }
             return LRESULT(0);
         }
@@ -312,31 +337,39 @@ mod win {
         message: u32,
         wparam: WPARAM,
         lparam: LPARAM,
-        _: usize,
+        subclass_id: usize,
         _: usize,
     ) -> LRESULT {
+        if message == WM_NCDESTROY {
+            unsafe {
+                let _ = RemoveWindowSubclass(hwnd, Some(play_overlay_window), subclass_id);
+            }
+            return unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+        }
         if message == WM_PAINT {
             let mut paint = PAINTSTRUCT::default();
             unsafe {
                 let dc = BeginPaint(hwnd, &mut paint);
-                let mut rect = RECT::default();
-                let _ = GetClientRect(hwnd, &mut rect);
-                let side = rect.right;
-                let dark = CreateSolidBrush(COLORREF(0x262626));
-                FillRect(dc, &rect, dark);
-                let _ = DeleteObject(dark.into());
-                let white = CreateSolidBrush(COLORREF(0xffffff));
-                let old_brush = SelectObject(dc, white.into());
-                let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
-                let _ = Polygon(dc, &[
-                    POINT { x: side * 23 / 56, y: side * 17 / 56 },
-                    POINT { x: side * 39 / 56, y: side / 2 },
-                    POINT { x: side * 23 / 56, y: side * 39 / 56 },
-                ]);
-                SelectObject(dc, old_pen);
-                SelectObject(dc, old_brush);
-                let _ = DeleteObject(white.into());
-                let _ = EndPaint(hwnd, &paint);
+                if !dc.is_invalid() {
+                    let mut rect = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut rect);
+                    let side = rect.right;
+                    let dark = CreateSolidBrush(COLORREF(0x262626));
+                    FillRect(dc, &rect, dark);
+                    let _ = DeleteObject(dark.into());
+                    let white = CreateSolidBrush(COLORREF(0xffffff));
+                    let old_brush = SelectObject(dc, white.into());
+                    let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+                    let _ = Polygon(dc, &[
+                        POINT { x: side * 23 / 56, y: side * 17 / 56 },
+                        POINT { x: side * 39 / 56, y: side / 2 },
+                        POINT { x: side * 23 / 56, y: side * 39 / 56 },
+                    ]);
+                    SelectObject(dc, old_pen);
+                    SelectObject(dc, old_brush);
+                    let _ = DeleteObject(white.into());
+                    let _ = EndPaint(hwnd, &paint);
+                }
             }
             return LRESULT(0);
         }
@@ -361,15 +394,13 @@ mod win {
         };
         let _apartment = crate::native::UiApartment::new().ok()?;
         let path = crate::transfer::wide_path(path);
+        let px = px.clamp(1, 4096) as i32;
         unsafe {
             let factory: IShellItemImageFactory =
                 SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None).ok()?;
             let bitmap = factory
                 .GetImage(
-                    SIZE {
-                        cx: px as i32,
-                        cy: px as i32,
-                    },
+                    SIZE { cx: px, cy: px },
                     SIIGBF_THUMBNAILONLY,
                 )
                 .ok()?;
@@ -399,18 +430,23 @@ mod win {
                     ..Default::default()
                 };
                 let dc = GetDC(None);
-                let lines = GetDIBits(
-                    dc,
-                    bitmap,
-                    0,
-                    height,
-                    Some(pixels.as_mut_ptr().cast()),
-                    &mut format,
-                    DIB_RGB_COLORS,
-                );
-                ReleaseDC(None, dc);
+                let lines = if !dc.is_invalid() {
+                    let lines = GetDIBits(
+                        dc,
+                        bitmap,
+                        0,
+                        height,
+                        Some(pixels.as_mut_ptr().cast()),
+                        &mut format,
+                        DIB_RGB_COLORS,
+                    );
+                    ReleaseDC(None, dc);
+                    lines
+                } else {
+                    0
+                };
                 (lines == info.bmHeight).then(|| {
-                    for pixel in pixels.chunks_exact_mut(4) {
+                    for pixel in pixels.as_chunks_mut::<4>().0 {
                         pixel.swap(0, 2);
                         pixel[3] = 255;
                     }
@@ -521,10 +557,7 @@ mod win {
             .map(|value| (value * scale).round() as i32);
             let hidden = rect[2] <= 1
                 || rect[3] <= 1
-                || app.get_transfer_open()
-                || app.get_confirm_open()
-                || app.get_export_open()
-                || app.get_toolbar_menu_open();
+                || super::overlay_obscures_video(app);
             unsafe {
                 if hidden {
                     if !self.hidden {
@@ -630,6 +663,9 @@ mod win {
     impl Drop for Player {
         fn drop(&mut self) {
             unsafe {
+                if let Some(overlay) = self.play_overlay.take() {
+                    let _ = RemoveWindowSubclass(overlay, Some(play_overlay_window), 1);
+                }
                 let _ = RemoveWindowSubclass(self.window, Some(video_window), 1);
                 let _ = self.player.Shutdown();
                 let _ = DestroyWindow(self.window);
@@ -660,7 +696,7 @@ pub struct Player;
 #[cfg(not(any(windows, target_os = "macos")))]
 impl Player {
     pub fn open(_: &slint::Window, _: &std::path::Path) -> Result<Self, String> {
-        Err("内置视频播放需要 Windows。".into())
+        Err("当前系统不支持内置视频播放。".into())
     }
 
     pub fn update(&mut self, _: &crate::App<'_>, _: f32) -> Result<(), String> {

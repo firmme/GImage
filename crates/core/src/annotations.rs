@@ -142,7 +142,11 @@ fn flip(p: MarkPoint, params: &EditParams) -> MarkPoint {
 
 impl MarkPoint {
     pub fn to_canvas(self, params: &EditParams) -> Self {
-        let crop = params.crop.unwrap_or(CropRect::FULL);
+        let crop = params
+            .crop
+            .map(|crop| crop.clamped())
+            .filter(|crop| crop.width > 0.0 && crop.height > 0.0)
+            .unwrap_or(CropRect::FULL);
         let p = Self {
             x: (self.x - crop.x) / crop.width,
             y: (self.y - crop.y) / crop.height,

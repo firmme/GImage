@@ -13,8 +13,18 @@ function Start-GImage {
 
 try {
     $parent = Get-Process -Id ([int]$env:GIMAGE_UPDATE_PARENT) -ErrorAction SilentlyContinue
-    if ($parent -and !$parent.WaitForExit(45000)) {
-        throw 'GImage did not exit before the update timeout.'
+    if ($parent) {
+        $sameParent = $true
+        if ($env:GIMAGE_UPDATE_PARENT_START) {
+            try {
+                $sameParent = ($parent.StartTime.ToFileTimeUtc() -eq [long]$env:GIMAGE_UPDATE_PARENT_START)
+            } catch {
+                $sameParent = $false
+            }
+        }
+        if ($sameParent -and !$parent.WaitForExit(45000)) {
+            throw 'GImage did not exit before the update timeout.'
+        }
     }
     $parentExited = $true
     if ((Get-UpdateSha256 $replacement) -ine $env:GIMAGE_UPDATE_SHA256) {
@@ -37,11 +47,18 @@ try {
 } catch {
     $reason = $_.Exception.Message
     if ($swapped) {
-        try {
-            [IO.File]::Replace($backup, $target, $failed)
-            $swapped = $false
-        } catch {
-            $reason += [Environment]::NewLine + "Previous executable: $backup"
+        for ($attempt = 1; $attempt -le 12; $attempt++) {
+            try {
+                [IO.File]::Replace($backup, $target, $failed)
+                $swapped = $false
+                break
+            } catch {
+                if ($attempt -eq 12) {
+                    $reason += [Environment]::NewLine + "Previous executable: $backup"
+                } else {
+                    Start-Sleep -Milliseconds 250
+                }
+            }
         }
     }
     if (!$swapped -and ![IO.File]::Exists($target) -and [IO.File]::Exists($backup)) {

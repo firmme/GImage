@@ -1,6 +1,7 @@
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { App, TaskRow } from "state.slint";
+import { Icon } from "icons.slint";
 import { AppButton, Badge, EmptyHint, HProgress, IconButton } from "widgets.slint";
 
 component TaskCard inherits Rectangle {
@@ -152,11 +153,17 @@ export component TasksPage inherits Rectangle {
             }
         }
 
-        if App.tasks.length > 0: ScrollView {
-            VerticalLayout {
-                padding: 20px;
-                spacing: 10px;
-                for task in App.tasks: TaskCard { task: task; }
+        if App.tasks.length > 0: ListView {
+            vertical-stretch: 1;
+            horizontal-scrollbar-policy: always-off;
+            for task in App.tasks: Rectangle {
+                height: card.preferred-height + 10px;
+                card := TaskCard {
+                    x: 20px;
+                    y: 5px;
+                    width: parent.width - 40px;
+                    task: task;
+                }
             }
         }
     }
@@ -207,8 +214,15 @@ export component TaskStatus inherits IconButton {
             fraction: 0.22;
             stroke: Theme.text-muted;
         }
-        Text {
-            text: App.task-completed ? "✓" : App.active-tasks > 0 ? "\{App.active-tasks}" : "";
+        if App.active-tasks == 0 && !App.task-completed: Icon {
+            name: "tasks";
+            size: 10px;
+            tint: Theme.text-muted;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+        }
+        if App.active-tasks > 0 || App.task-completed: Text {
+            text: App.task-completed ? "✓" : "\{App.active-tasks}";
             color: App.task-completed ? Theme.success : Theme.text;
             font-size: App.active-tasks > 99 ? 7px : App.active-tasks > 9 ? 8px : 9px;
             font-weight: 600;

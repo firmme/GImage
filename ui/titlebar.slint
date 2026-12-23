@@ -1,6 +1,6 @@
 import { Theme } from "theme.slint";
 import { App } from "state.slint";
-import { AppButton, AppToggle, AppSlider, IconButton, MacWindowControls } from "widgets.slint";
+import { AppButton, AppSlider, IconButton, MacWindowControls, ToggleRow } from "widgets.slint";
 import { SearchBox } from "search.slint";
 import { IconMenu } from "context.slint";
 import { Icon } from "icons.slint";
@@ -8,7 +8,6 @@ import { Icon } from "icons.slint";
 component ToolTile inherits Rectangle {
     in property <string> label;
     in property <string> icon;
-    out property <bool> hovered: pointer.has-hover;
     callback chosen();
     border-radius: Theme.radius-sm;
     background: pointer.has-hover || keys.has-focus ? Theme.hover : Theme.surface;
@@ -44,76 +43,38 @@ component ToolTile inherits Rectangle {
 }
 
 component ToolbarPopover inherits Rectangle {
-    in property <bool> trigger-hovered;
-    in-out property <bool> panel-hovered;
     in-out property <bool> open;
-    in-out property <bool> pinned;
     in-out property <length> panel-x;
     in-out property <length> panel-y;
-    in property <bool> allow-hover: true;
     callback opening();
 
-    function show-panel(pin: bool) {
-        if (App.toolbar-menu-open || (!pin && !root.allow-hover)) { return; }
-        if (!root.open) {
+    public function toggle() {
+        if (App.toolbar-menu-open) { return; }
+        if (root.open) {
+            root.open = false;
+        } else {
             root.opening();
             root.panel-x = root.absolute-position.x;
             root.panel-y = root.absolute-position.y + root.height + 4px;
-            root.pinned = pin;
             root.open = true;
-        } else if (pin) {
-            root.pinned = true;
-        }
-        hide-delay.stop();
-    }
-
-    public function toggle-pin() {
-        if (root.open && root.pinned) { root.open = false; }
-        else { root.show-panel(true); }
-    }
-
-    function update-hover() {
-        if (!root.open || root.trigger-hovered || root.panel-hovered || root.pinned) { hide-delay.stop(); }
-        else { hide-delay.start(); hide-delay.restart(); }
-    }
-
-    changed trigger-hovered => {
-        if (root.trigger-hovered) { root.show-panel(false); }
-        root.update-hover();
-    }
-    changed panel-hovered => { root.update-hover(); }
-    changed open => {
-        if (!root.open) { root.pinned = false; root.panel-hovered = false; }
-        root.update-hover();
-    }
-
-    hide-delay := Timer {
-        interval: 220ms;
-        running: false;
-        triggered => {
-            self.stop();
-            if (!root.trigger-hovered && !root.panel-hovered && !root.pinned) { root.open = false; }
         }
     }
 }
 
 component ToolboxTrigger inherits ToolbarPopover {
     in property <bool> icons-only;
-    width: icons-only ? 34px : 90px;
-    trigger-hovered: trigger.hovered;
-    panel-hovered <=> App.toolbox-panel-hovered;
+    width: icons-only ? 34px : 84px;
     open <=> App.toolbox-open;
-    pinned <=> App.toolbox-pinned;
     panel-x <=> App.toolbox-x;
     panel-y <=> App.toolbox-y;
-    allow-hover: !App.card-size-pinned;
     opening => { App.card-size-open = false; }
 
     trigger := AppButton {
-        compact: true; text: root.icons-only ? "" : "工具箱"; icon: root.icons-only ? "convert" : "grid"; ghost: true;
+        compact: true; text: root.icons-only ? "" : "工具箱"; icon: "toolbox"; ghost: true;
         accessible-label: "工具箱";
+        tip: root.icons-only ? "工具箱" : "";
         active: App.page == 5 || App.page == 6 || App.toolbox-open;
-        clicked => { root.toggle-pin(); }
+        clicked => { root.toggle(); }
     }
 }
 
@@ -124,17 +85,13 @@ export component ToolboxPanel inherits Rectangle {
     border-width: 1px;
     border-color: Theme.border-strong;
     background: Theme.elevated;
-    drop-shadow-color: #00000055;
-    drop-shadow-blur: 8px;
+    drop-shadow-color: Theme.shadow;
+    drop-shadow-blur: 10px;
     drop-shadow-offset-y: 3px;
 
-    property <bool> hovered: surface.has-hover || convert.hovered || rename.hovered;
-    property <bool> pinned: App.toolbox-pinned;
-    changed hovered => { App.toolbox-panel-hovered = self.hovered; }
-    changed pinned => { if (self.pinned) { convert.focus(); } }
-    init => { if (self.pinned) { convert.focus(); } }
+    init => { convert.focus(); }
 
-    surface := TouchArea {}
+    TouchArea {}
     HorizontalLayout {
         padding: 8px;
         spacing: 8px;
@@ -151,16 +108,12 @@ export component ToolboxPanel inherits Rectangle {
 
 component CardSizeTrigger inherits ToolbarPopover {
     in property <bool> icons-only;
-    width: root.icons-only ? 32px : 73px;
+    width: root.icons-only ? 32px : 68px;
     property <string> layout-icon: App.browser-layout == 1 ? "masonry" : App.browser-layout == 2 ? "justified" : "grid";
     property <string> layout-tip: "视图 · " + (App.browser-layout == 1 ? "瀑布流" : App.browser-layout == 2 ? "等高拼贴" : "网格");
-    trigger-hovered: trigger.hovered;
-    panel-hovered <=> App.card-size-hovered;
     open <=> App.card-size-open;
-    pinned <=> App.card-size-pinned;
     panel-x <=> App.card-size-x;
     panel-y <=> App.card-size-y;
-    allow-hover: !App.toolbox-pinned;
     opening => { App.toolbox-open = false; }
 
     trigger := AppButton {
@@ -168,26 +121,9 @@ component CardSizeTrigger inherits ToolbarPopover {
         compact: true; ghost: true;
         icon: root.layout-icon;
         accessible-label: "视图";
-        Tooltip { text: @markdown("\{root.layout-tip}"); }
+        tip: root.layout-tip;
         active: App.card-size-open;
-        clicked => { root.toggle-pin(); }
-    }
-}
-
-component ViewToggle inherits Rectangle {
-    in property <string> label;
-    in-out property <bool> checked;
-    out property <bool> hovered: hit.has-hover;
-    height: 32px;
-    accessible-role: checkbox;
-    accessible-label: root.label;
-    accessible-checked: root.checked;
-    accessible-action-default => { root.checked = !root.checked; }
-    Text { text: root.label; color: Theme.text; vertical-alignment: center; }
-    AppToggle { x: parent.width - self.width; y: 5px; checked: root.checked; }
-    hit := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.checked = !root.checked; }
+        clicked => { root.toggle(); }
     }
 }
 
@@ -198,12 +134,11 @@ export component CardSizePanel inherits Rectangle {
     border-width: 1px;
     border-color: Theme.border-strong;
     background: Theme.elevated;
-    property <bool> hovered: surface.has-hover || slider.hovered || slider.dragging || names.hovered || compact.hovered
-        || grid.hovered || masonry.hovered || justified.hovered;
-    property <bool> pinned: App.card-size-pinned;
-    changed hovered => { App.card-size-hovered = self.hovered; }
-    changed pinned => { if (self.pinned) { keys.focus(); } }
-    init => { if (self.pinned) { keys.focus(); } }
+    drop-shadow-color: Theme.shadow;
+    drop-shadow-blur: 10px;
+    drop-shadow-offset-y: 3px;
+
+    init => { keys.focus(); }
     keys := FocusScope {
         key-pressed(event) => {
             if (event.text == Key.Escape) { App.card-size-open = false; return accept; }
@@ -215,7 +150,7 @@ export component CardSizePanel inherits Rectangle {
         }
     }
 
-    surface := TouchArea {}
+    TouchArea {}
     VerticalLayout {
         padding: 10px;
         spacing: 2px;
@@ -254,8 +189,8 @@ export component CardSizePanel inherits Rectangle {
             changed(value) => { App.card-size-level = round(value); }
             reset => { self.value = 4; App.card-size-level = 4; }
         }
-        names := ViewToggle { label: "隐藏文件名"; checked <=> App.hide-filenames; }
-        compact := ViewToggle { label: "紧凑布局"; checked <=> App.compact-layout; }
+        names := ToggleRow { label: "隐藏文件名"; checked <=> App.hide-filenames; }
+        compact := ToggleRow { label: "紧凑布局"; checked <=> App.compact-layout; }
     }
 }
 
@@ -271,6 +206,7 @@ export component TitleBar inherits Rectangle {
     changed sort-open => { App.toolbar-menu-open = root.sort-open || root.main-menu-open; }
     changed main-menu-open => { App.toolbar-menu-open = root.sort-open || root.main-menu-open; }
     property <bool> image-tools: root.preview-actions && !App.preview-video && !App.sel-missing;
+    property <bool> show-tasks-button: (App.page >= 2 && !App.fullscreen && !root.overflow-actions) || App.active-tasks > 0;
 
     height: 40px;
     background: App.page == 1 ? Theme.canvas : Theme.bg;
@@ -283,7 +219,6 @@ export component TitleBar inherits Rectangle {
 
         TouchArea { double-clicked => { root.maximize(); } }
     }
-
 
     HorizontalLayout {
         padding-left: 8px;
@@ -302,7 +237,6 @@ export component TitleBar inherits Rectangle {
             width: App.windows || App.macos ? 34px : 30px;
             enabled: !App.fullscreen;
             Image {
-                // Rasterize the mark at the toolbar size, independently of the native icon.
                 source: App.windows || App.macos
                     ? @image-url("assets/gimage-windows.svg") : App.native-window-icon;
                 width: App.windows || App.macos ? 28px : 23px;
@@ -313,39 +247,54 @@ export component TitleBar inherits Rectangle {
             Tooltip { text: @markdown("GImage"); }
             TouchArea { double-clicked => { root.maximize(); } }
         }
-        AppButton {
+        if App.page != 1 && App.page != 2: AppButton {
             compact: true;
             text: root.browser-actions && root.width < 1050px ? "" : "浏览";
             accessible-label: "浏览";
             icon: "grid";
             ghost: true;
-            active: App.page <= 1;
+            active: App.page == 0;
             clicked => { App.page-requested(0); }
         }
-        if !App.fullscreen: ToolboxTrigger { icons-only: root.browser-actions && root.width < 1050px; }
-        if App.page <= 1 && !App.fullscreen: IconButton {
+        if (App.page == 1 || App.page == 2) && !App.fullscreen: AppButton {
+            compact: true;
+            text: "返回";
+            icon: "back";
+            ghost: true;
+            tip: App.page == 1 ? "返回浏览 · Esc" : "返回浏览";
+            clicked => { App.page-requested(0); }
+        }
+        if !App.fullscreen && App.page != 2: ToolboxTrigger { icons-only: root.browser-actions && root.width < 1050px; }
+        if App.page == 0 && !App.fullscreen: IconButton {
             icon: "previous"; tip: App.macos ? "后退 · ⌘[" : "后退 · Alt+←"; enabled: App.can-go-back;
             clicked => { App.folder-navigation("back"); }
         }
-        if App.page <= 1 && !App.fullscreen: IconButton {
+        if App.page == 0 && !App.fullscreen: IconButton {
             icon: "next"; tip: App.macos ? "前进 · ⌘]" : "前进 · Alt+→"; enabled: App.can-go-forward;
             clicked => { App.folder-navigation("forward"); }
         }
-        if App.page <= 1 && !App.fullscreen: IconButton {
+        if App.page == 0 && !App.fullscreen: IconButton {
             icon: "arrow-up"; tip: App.macos ? "上一级 · ⌘↑" : "上一级 · Alt+↑"; enabled: App.can-go-up;
             clicked => { App.folder-navigation("up"); }
         }
-        if App.page <= 1 && !App.fullscreen: IconButton {
+        if App.page == 0 && !App.fullscreen: IconButton {
             icon: "undo";
-            tip: App.file-undo-label == "" ? "撤销 (" + App.shortcut-modifier + "Z)" : "撤销" + "：" + App.file-undo-label + " (" + App.shortcut-modifier + "Z)";
+            tip: App.file-undo-label == "" ? "撤销 (" + App.shortcut-modifier + "Z)" : "撤销：" + App.file-undo-label + " (" + App.shortcut-modifier + "Z)";
             enabled: !App.file-history-busy && App.file-undo-label != "";
             clicked => { App.file-history-action("undo"); }
         }
-        if App.page <= 1 && !App.fullscreen: IconButton {
+        if App.page == 0 && !App.fullscreen: IconButton {
             icon: "redo";
-            tip: App.file-redo-label == "" ? "重做 (" + App.shortcut-modifier + "Y)" : "重做" + "：" + App.file-redo-label + " (" + App.shortcut-modifier + "Y)";
+            tip: App.file-redo-label == "" ? "重做 (" + App.shortcut-modifier + "Y)" : "重做：" + App.file-redo-label + " (" + App.shortcut-modifier + "Y)";
             enabled: !App.file-history-busy && App.file-redo-label != "";
             clicked => { App.file-history-action("redo"); }
+        }
+        if root.image-tools && !App.fullscreen: AppButton {
+            compact: true;
+            ghost: true;
+            text: "编辑";
+            icon: "edit";
+            clicked => { App.file-action(App.preview-id, "edit"); }
         }
         if App.page == 2: AppButton {
             compact: true;
@@ -354,6 +303,22 @@ export component TitleBar inherits Rectangle {
             icon: "save";
             enabled: App.edit-dirty && !App.edit-saving;
             clicked => { App.save-edit(); }
+        }
+        if App.page == 2 && App.edit-id >= 0: AppButton {
+            compact: true;
+            ghost: true;
+            text: "导出";
+            icon: "export";
+            enabled: !App.edit-saving;
+            clicked => { App.open-export(); }
+        }
+        if App.page == 2 && App.edit-id >= 0: AppButton {
+            compact: true;
+            ghost: true;
+            text: "重置";
+            icon: "refresh";
+            enabled: App.edit-dirty && !App.edit-saving;
+            clicked => { App.reset-edits(); }
         }
 
         scope-title := Text {
@@ -381,7 +346,7 @@ export component TitleBar inherits Rectangle {
         }
         if root.browser-actions: sort-menu := IconMenu {
             changed open => { root.sort-open = self.open; }
-            width: root.width < 1020px ? 32px : 73px;
+            width: root.width < 1020px ? 32px : 68px;
             menu-width: 172px;
             shown-count: 5;
             active-action: ["name", "date", "size"][App.sort-index];
@@ -413,7 +378,7 @@ export component TitleBar inherits Rectangle {
             icon: "folder"; tip: "打开目录"; clicked => { App.open-folder(); }
         }
 
-        if (!App.fullscreen && !root.overflow-actions) || App.active-tasks > 0: IconButton {
+        if root.show-tasks-button: IconButton {
             icon: "tasks";
             tip: App.active-tasks > 0 ? "\{App.active-tasks} 个任务运行中" : "任务";
             active: App.page == 3;
@@ -423,28 +388,46 @@ export component TitleBar inherits Rectangle {
             changed open => { root.main-menu-open = self.open; }
             width: 32px;
             menu-width: 220px;
-            shown-count: 4 + (App.updater-available ? 1 : 0) + (App.page != 0 || App.fullscreen || root.overflow-actions ? 1 : 0) + ((App.fullscreen || root.overflow-actions) && App.active-tasks == 0 ? 1 : 0) + (root.preview-actions ? (App.preview-video ? 2 : 4) : App.page == 2 ? 1 : 0)
-                + (root.image-tools ? (App.native-tools ? 2 : 1) : 0) - (App.native-tools ? 0 : 1 + (root.preview-actions && !App.preview-video ? 1 : 0))
-                + (App.page == 2 && App.edit-dirty ? 1 : 0)
-                + (root.browser-actions ? 2 + (App.scanning ? 0 : 1) : 0);
+            property <bool> s-folder: App.page != 0 || App.fullscreen || root.overflow-actions;
+            property <bool> s-preview: root.preview-actions;
+            property <bool> s-edit: root.image-tools && App.fullscreen;
+            property <bool> s-print: root.image-tools && App.native-tools;
+            property <bool> s-wallpaper: App.native-tools && root.preview-actions && !App.preview-video;
+            property <bool> s-export: root.preview-actions && !App.preview-video;
+            property <bool> s-browser: root.browser-actions;
+            property <bool> s-refresh: root.browser-actions && !App.scanning;
+            property <bool> s-tasks: !root.show-tasks-button;
+            property <bool> s-update: App.updater-available;
+            property <bool> s-assoc: App.native-tools;
+            shown-count: 3
+                + (self.s-folder ? 1 : 0)
+                + (self.s-preview ? 2 : 0)
+                + (self.s-edit ? 1 : 0)
+                + (self.s-print ? 1 : 0)
+                + (self.s-wallpaper ? 1 : 0)
+                + (self.s-export ? 1 : 0)
+                + (self.s-browser ? 2 : 0)
+                + (self.s-refresh ? 1 : 0)
+                + (self.s-tasks ? 1 : 0)
+                + (self.s-update ? 1 : 0)
+                + (self.s-assoc ? 1 : 0);
             commands: [
                 { label: "打开素材", icon: "image", action: "open-image", shown: true },
-                { label: "打开目录", icon: "folder", action: "open-folder", shown: App.page != 0 || App.fullscreen || root.overflow-actions },
-                { label: App.native-tools ? "用其他应用打开" : "使用默认应用打开", icon: "external", action: "open-with", shown: root.preview-actions, divider: true },
-                { label: App.macos ? "在访达中显示" : App.windows ? "在资源管理器中显示" : "显示文件位置", icon: "folder", action: "reveal", shown: root.preview-actions },
-                { label: "编辑", icon: "edit", action: "edit", shown: root.image-tools, divider: true },
-                { label: "打印", icon: "print", action: "print", shown: root.image-tools && App.native-tools },
-                { label: "设为桌面背景", icon: "image", action: "wallpaper", shown: App.native-tools && root.preview-actions && !App.preview-video },
-                { label: "导出副本", icon: "export", action: "export", shown: (root.preview-actions && !App.preview-video) || App.page == 2 },
-                { label: "清除草稿", icon: "trash", action: "clear-edit", shown: App.page == 2 && App.edit-dirty },
-                { label: App.favorites-only ? "显示全部素材" : "只看收藏", icon: "star", action: "favorite", shown: root.browser-actions, divider: true },
-                { label: App.show-hidden-assets ? "仅显示正常素材" : "显示已隐藏素材", icon: "eye", action: "hidden-assets", shown: root.browser-actions },
-                { label: "重新扫描", icon: "refresh", action: "refresh", shown: root.browser-actions && !App.scanning },
+                { label: "打开目录", icon: "folder", action: "open-folder", shown: self.s-folder },
+                { label: App.native-tools ? "用其他应用打开" : "使用默认应用打开", icon: "external", action: "open-with", shown: self.s-preview, divider: true },
+                { label: App.reveal-file-label, icon: "folder", action: "reveal", shown: self.s-preview },
+                { label: "编辑", icon: "edit", action: "edit", shown: self.s-edit, divider: true },
+                { label: "打印", icon: "print", action: "print", shown: self.s-print, divider: !self.s-edit },
+                { label: "设为桌面背景", icon: "image", action: "wallpaper", shown: self.s-wallpaper },
+                { label: "导出副本", icon: "export", action: "export", shown: self.s-export },
+                { label: App.favorites-only ? "显示全部素材" : "只看收藏", icon: "star", action: "favorite", shown: self.s-browser, divider: true },
+                { label: App.show-hidden-assets ? "仅显示正常素材" : "显示已隐藏素材", icon: "eye", action: "hidden-assets", shown: self.s-browser },
+                { label: "重新扫描", icon: "refresh", action: "refresh", shown: self.s-refresh },
                 { label: Theme.dark ? "切换浅色主题" : "切换深色主题", icon: "theme", action: "theme", shown: true, divider: true },
-                { label: "任务", icon: "tasks", action: "tasks", shown: (App.fullscreen || root.overflow-actions) && App.active-tasks == 0 },
-                { label: "检查更新", icon: "refresh", action: "check-updates", shown: App.updater-available },
+                { label: "任务", icon: "tasks", action: "tasks", shown: self.s-tasks },
+                { label: "检查更新", icon: "refresh", action: "check-updates", shown: self.s-update },
                 { label: "设置", icon: "settings", action: "settings", shown: true },
-                { label: "文件关联", icon: "link", action: "association", shown: App.native-tools },
+                { label: "文件关联", icon: "link", action: "association", shown: self.s-assoc },
             ];
             chosen(action) => {
                 if (action == "open-image") { App.open-image(); }
@@ -454,7 +437,6 @@ export component TitleBar inherits Rectangle {
                 else if (action == "edit" || action == "print") { App.file-action(App.preview-id, action); }
                 else if (action == "wallpaper") { App.file-action(App.preview-id, "wallpaper"); }
                 else if (action == "export") { App.open-export(); }
-                else if (action == "clear-edit") { App.reset-edits(); }
                 else if (action == "favorite") { App.favorites-filter-changed(!App.favorites-only); }
                 else if (action == "hidden-assets") { App.toggle-hidden-assets(); }
                 else if (action == "refresh") { App.refresh(); }

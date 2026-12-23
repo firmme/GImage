@@ -2,7 +2,7 @@ import { ScrollView } from "std-widgets.slint";
 import { App } from "state.slint";
 import { Theme } from "theme.slint";
 import { Icon } from "icons.slint";
-import { AppButton, IconButton, TextField } from "widgets.slint";
+import { AppButton, HelpMark, IconButton, Segmented, TextField } from "widgets.slint";
 
 component SearchChoice inherits AppButton {
     in property <bool> chosen: false;
@@ -16,8 +16,8 @@ component SearchChoice inherits AppButton {
 export component SearchBox inherits Rectangle {
     in property <length> expanded-width: 220px;
     property <bool> revealed: false;
-    out property <bool> expanded: root.revealed || input.has-focus || App.search-open
-        || App.search-text != "" || App.search-tokens.length > 0;
+    property <bool> has-query: App.search-text != "" || App.search-tokens.length > 0;
+    out property <bool> expanded: root.revealed || input.has-focus || App.search-open || root.has-query;
     width: root.expanded ? root.expanded-width : 32px;
     height: 32px;
     border-radius: 7px;
@@ -44,7 +44,7 @@ export component SearchBox inherits Rectangle {
     if root.expanded: Icon { x: 8px; y: 8px; name: "search"; size: 15px; }
     pills := ScrollView {
         x: 28px;
-        width: min(146px, max(0px, root.width - 108px), tokens.preferred-width);
+        width: min(146px, max(0px, root.width - (root.has-query ? 132px : 108px)), tokens.preferred-width);
         height: root.height;
         content-width: tokens.preferred-width;
         content-height: self.height;
@@ -81,11 +81,12 @@ export component SearchBox inherits Rectangle {
     keys := FocusScope {
         visible: root.expanded;
         x: 28px + pills.width;
-        width: max(0px, root.width - self.x - 30px);
+        width: max(0px, root.width - self.x - (root.has-query ? 54px : 30px));
         height: root.height;
         forward-focus: input;
         key-pressed(event) => {
             if (event.text != Key.Escape) { return reject; }
+            if (App.search-preset-menu >= 0) { App.search-preset-menu = -1; return accept; }
             if (App.search-open) { App.close-search-filters(); return accept; }
             root.revealed = false;
             App.focus-grid += 1;
@@ -137,6 +138,17 @@ export component SearchBox inherits Rectangle {
             input.focus();
         }
     }
+    if root.expanded && root.has-query: IconButton {
+        x: parent.width - 52px; y: 4px;
+        side: 24px;
+        icon: "close";
+        tip: "清空搜索";
+        clicked => {
+            App.search-text = "";
+            App.search-remove(-1);
+            App.search-changed("", true);
+        }
+    }
     if root.expanded: IconButton {
         x: parent.width - 28px; y: 4px;
         side: 24px;
@@ -182,7 +194,7 @@ component SearchFilterControl inherits VerticalLayout {
             }
         }
         button := AppButton {
-            width: 88px;
+            width: 78px;
             text: root.spec.multiple ? "多选" : "预设";
             icon: "chevron-down"; compact: true;
             accessible-label: "选择" + root.spec.label;
@@ -201,8 +213,8 @@ export component SearchFilterPanel inherits Rectangle {
     border-width: 1px;
     border-color: Theme.border-strong;
     background: Theme.elevated;
-    drop-shadow-color: #00000055;
-    drop-shadow-blur: 8px;
+    drop-shadow-color: Theme.shadow;
+    drop-shadow-blur: 10px;
     drop-shadow-offset-y: 3px;
     in property <[FilterSpec]> specs: [
         { label: "格式", key: "format", example: "png,jpeg", presets: ["png", "jpeg", "webp", "gif", "mp4", "mov"], multiple: true },
@@ -210,10 +222,7 @@ export component SearchFilterPanel inherits Rectangle {
         { label: "大小", key: "size", example: ">=10MB", presets: ["<1MB", ">=10MB", ">=100MB"] },
         { label: "修改日期", key: "date", example: ">=YYYY-MM-DD", presets: ["今天", "最近 7 天", "最近 30 天"] },
         { label: "视频时长", key: "duration", example: "<30s", presets: ["<30s", ">=1m", ">=10m"] },
-        { label: "星级", key: "rating", example: "3,5 或 >=3", presets: ["0", "1", "2", "3", "4", "5"], labels: ["未评级", "1 星", "2 星", "3 星", "4 星", "5 星"], multiple: true },
-        { label: "收藏", key: "favorite", example: "yes / no", presets: ["yes", "no"], labels: ["已收藏", "未收藏"] },
     ];
-    property <int> open-menu: -1;
     property <length> menu-right;
     property <length> menu-anchor-top;
     property <length> menu-anchor-height;
@@ -222,8 +231,9 @@ export component SearchFilterPanel inherits Rectangle {
         padding: 12px;
         spacing: 8px;
         HorizontalLayout {
-            spacing: 6px;
+            spacing: 4px;
             Text { text: "关键词匹配范围"; font-size: 12px; color: Theme.text; font-weight: 600; vertical-alignment: center; }
+            HelpMark { tip: "在搜索框可直接输入条件，如 format:png、size:>=10MB，按空格或回车确认。"; }
             Rectangle { horizontal-stretch: 1; }
             AppButton { text: "清除条件"; ghost: true; compact: true; enabled: App.search-tokens.length > 0 || App.search-draft-condition; clicked => { App.search-remove(-1); } }
             IconButton {
@@ -244,7 +254,7 @@ export component SearchFilterPanel inherits Rectangle {
             property <length> row-height: 52px;
             property <length> gap: 10px;
             property <length> column-width: (self.width - self.gap) / 2;
-            height: 4 * self.row-height + 3 * self.gap;
+            height: 3 * self.row-height + 2 * self.gap;
             for spec[index] in root.specs: SearchFilterControl {
                 x: mod(index, 2) * (grid.column-width + grid.gap);
                 y: floor(index / 2) * (grid.row-height + grid.gap);
@@ -256,25 +266,52 @@ export component SearchFilterPanel inherits Rectangle {
                     root.menu-right = right - root.absolute-position.x;
                     root.menu-anchor-top = top - root.absolute-position.y;
                     root.menu-anchor-height = height;
-                    root.open-menu = index;
+                    App.search-preset-menu = index;
                 }
             }
-            Text {
+            VerticalLayout {
                 x: grid.column-width + grid.gap;
-                y: 3 * (grid.row-height + grid.gap);
+                y: 2 * (grid.row-height + grid.gap);
                 width: grid.column-width;
                 height: grid.row-height;
-                text: "在搜索框输入 size:>=10MB 等条件，按空格或回车确认。";
-                wrap: word-wrap; color: Theme.text-muted; font-size: 11px; vertical-alignment: center;
+                spacing: 4px;
+                Text { text: "收藏"; color: Theme.text-muted; font-size: 11px; }
+                Segmented {
+                    options: ["全部", "已收藏", "未收藏"];
+                    current: App.search-values[6] == "yes" ? 1 : App.search-values[6] == "no" ? 2 : 0;
+                    changed(i) => {
+                        App.search-condition("favorite", i == 1 ? "yes" : i == 2 ? "no" : "");
+                    }
+                }
+            }
+        }
+        VerticalLayout {
+            spacing: 4px;
+            Text { text: "星级"; color: Theme.text-muted; font-size: 11px; }
+            HorizontalLayout {
+                spacing: 5px;
+                alignment: start;
+                for item in [
+                    { key: "0", label: "未评级" },
+                    { key: "1", label: "1 星" },
+                    { key: "2", label: "2 星" },
+                    { key: "3", label: "3 星" },
+                    { key: "4", label: "4 星" },
+                    { key: "5", label: "5 星" },
+                ]: SearchChoice {
+                    text: item.label;
+                    chosen: App.search-preset-active("rating", item.key, App.search-values[5]);
+                    clicked => { App.search-toggle-preset("rating", item.key); }
+                }
             }
         }
         if App.search-error != "": Text { text: App.search-error; color: Theme.danger; font-size: 12px; }
     }
-    if root.open-menu >= 0: TouchArea {
-        clicked => { root.open-menu = -1; }
+    if App.search-preset-menu >= 0: TouchArea {
+        clicked => { App.search-preset-menu = -1; }
     }
-    if root.open-menu >= 0: presets-menu := Rectangle {
-        property <FilterSpec> spec: root.specs[root.open-menu];
+    if App.search-preset-menu >= 0 && App.search-preset-menu < root.specs.length: presets-menu := Rectangle {
+        property <FilterSpec> spec: root.specs[App.search-preset-menu];
         width: 156px;
         height: self.spec.presets.length * 32px + 14px;
         x: clamp(root.menu-right - self.width, 6px, root.width - self.width - 6px);
@@ -285,17 +322,17 @@ export component SearchFilterPanel inherits Rectangle {
         border-radius: Theme.radius-sm;
         border-width: 1px;
         border-color: Theme.border-strong;
-        drop-shadow-color: #00000044;
-        drop-shadow-blur: 6px;
+        drop-shadow-color: Theme.shadow-soft;
+        drop-shadow-blur: 8px;
         TouchArea {}
         VerticalLayout {
             padding: 7px;
             for preset[index] in presets-menu.spec.presets: SearchChoice {
                 text: presets-menu.spec.labels.length == 0 ? preset : presets-menu.spec.labels[index];
-                chosen: App.search-preset-active(presets-menu.spec.key, preset, App.search-values[root.open-menu]);
+                chosen: App.search-preset-active(presets-menu.spec.key, preset, App.search-values[App.search-preset-menu]);
                 clicked => {
                     if (presets-menu.spec.multiple) { App.search-toggle-preset(presets-menu.spec.key, preset); }
-                    else { App.search-condition(presets-menu.spec.key, preset); root.open-menu = -1; }
+                    else { App.search-condition(presets-menu.spec.key, preset); App.search-preset-menu = -1; }
                 }
             }
         }

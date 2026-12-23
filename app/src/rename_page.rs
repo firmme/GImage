@@ -17,45 +17,169 @@ pub(super) struct RenameState {
     entries: Arc<Vec<RenameEntry>>,
     session: u64,
     revision: u64,
-    due: Option<Instant>,
+    pub(super) due: Option<Instant>,
     preview_running: bool,
     preview_config: Option<(RenameOptions, i32, bool)>,
     loads_pending: usize,
+    pub(super) waiting_for_scan: Option<i32>,
+    order: Vec<usize>,
     preview: Vec<(usize, String)>,
 }
 
 impl UiState {
     pub(super) fn load_rename(&mut self) {
+        let app = self.ui.global::<App>();
+        app.set_rename_selected(-1);
         if let Some(item) = self.workbench_file.take() {
+            app.set_rename_scope(3);
             self.queue_rename_load(move || Ok(vec![(item.id, item.path)]));
             return;
         }
-        let mut ids = self.browser.marked.clone();
-        if ids.is_empty() {
-            ids.extend(self.browser.selected);
+        if !self.browser.marked.is_empty() {
+            self.load_rename_scope(0);
+        } else if self.core.current_session().is_some() {
+            self.load_rename_scope(1);
+        } else {
+            app.set_rename_scope(3);
         }
-        if ids.is_empty() {
+    }
+
+    pub(super) fn change_rename_scope(&mut self, scope: i32) {
+        if self.page != 6 || self.rename.loads_pending > 0 {
             return;
         }
-        let Some(session) = self.core.current_session() else {
+        self.clear_rename_list();
+        if scope == 3 {
+            self.ui.global::<App>().set_rename_scope(3);
+            return;
+        }
+        self.load_rename_scope(scope);
+    }
+
+    fn clear_rename_list(&mut self) {
+        self.rename.session += 1;
+        self.rename.revision += 1;
+        self.rename.due = None;
+        self.rename.preview_running = false;
+        self.rename.preview_config = None;
+        self.rename.waiting_for_scan = None;
+        self.rename.entries = Arc::new(Vec::new());
+        self.rename.order.clear();
+        self.rename.preview.clear();
+        let app = self.ui.global::<App>();
+        app.set_rename_rows(ModelRc::default());
+        app.set_rename_preview_pending(false);
+        app.set_rename_error("".into());
+        app.set_rename_target_count(0);
+        app.set_rename_changed_count(0);
+        app.set_rename_selected(-1);
+    }
+
+    pub(super) fn load_rename_scope(&mut self, scope: i32) {
+        if self.page != 6 {
+            return;
+        }
+        let Some(mut session) = self.core.current_session() else {
+            self.ui.global::<App>().set_rename_scope(3);
             return;
         };
+        let app = self.ui.global::<App>();
+        if app.get_scanning() {
+            self.rename.waiting_for_scan = Some(scope);
+            app.set_rename_loading(true);
+            return;
+        }
+        self.rename.waiting_for_scan = None;
+        app.set_rename_scope(scope);
         let core = Arc::clone(&self.core);
-        self.queue_rename_load(move || {
-            let catalog = core.catalog_for(&session);
-            ids.into_iter()
-                .filter_map(|id| {
-                    catalog
-                        .get_image(id)
-                        .transpose()
-                        .map(|result| result.map(|image| (id, image.path)))
-                })
-                .collect::<Result<_, _>>()
-                .map_err(|error| error.to_string())
-        });
+        match scope {
+            0 => {
+                let mut ids = self.browser.marked.clone();
+                if ids.is_empty() {
+                    ids.extend(self.browser.selected);
+                }
+                if ids.is_empty() {
+                    return;
+                }
+                self.queue_rename_load(move || {
+                    let catalog = core.read_catalog_for(&session);
+                    ids.into_iter()
+                        .filter_map(|id| {
+                            catalog
+                                .get_image(id)
+                                .transpose()
+                                .map(|result| result.map(|image| (id, image.path)))
+                        })
+                        .collect::<Result<_, _>>()
+                        .map_err(|error| error.to_string())
+                });
+            }
+            1 | 2 => {
+                if scope == 2 {
+                    session.filter = ImageFilter {
+                        max_directory_depth: session.filter.max_directory_depth,
+                        excluded_paths: session.filter.excluded_paths,
+                        ..ImageFilter::default()
+                    };
+                }
+                self.queue_rename_load(move || {
+                    core.read_catalog_for(&session)
+                        .conversion_inputs(session.id, &session.sort, &session.filter, None)
+                        .map_err(|error| error.to_string())
+                });
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn remove_rename_row(&mut self, row_index: i32) {
+        if self.page != 6 || self.rename.loads_pending > 0 || row_index < 0 {
+            return;
+        }
+        let Some(&entry_index) = self.rename.order.get(row_index as usize) else {
+            return;
+        };
+        let entries = Arc::make_mut(&mut self.rename.entries);
+        if entry_index >= entries.len() {
+            return;
+        }
+        entries.remove(entry_index);
+        let remaining = entries.len();
+        let app = self.ui.global::<App>();
+        app.set_rename_scope(3);
+        app.set_rename_target_count(remaining as i32);
+        if remaining == 0 {
+            self.rename.order.clear();
+            self.rename.preview.clear();
+            self.rename.due = None;
+            app.set_rename_rows(ModelRc::default());
+            app.set_rename_changed_count(0);
+            app.set_rename_preview_pending(false);
+            app.set_rename_selected(-1);
+        } else {
+            let next_sel = (row_index as usize).min(remaining - 1) as i32;
+            app.set_rename_selected(next_sel);
+            self.schedule_rename_preview();
+        }
+    }
+
+    pub(super) fn reset_rename_rules(&mut self) {
+        let app = self.ui.global::<App>();
+        app.set_rename_regex(false);
+        app.set_rename_numbered(false);
+        app.set_rename_find("".into());
+        app.set_rename_replace("".into());
+        app.set_rename_prefix("".into());
+        app.set_rename_suffix("".into());
+        app.set_rename_extension("".into());
+        app.set_rename_start("1".into());
+        app.set_rename_padding(3);
+        app.set_rename_error("".into());
+        self.schedule_rename_preview();
     }
 
     pub(super) fn rename_drop_paths(&mut self, paths: Vec<PathBuf>) {
+        self.ui.global::<App>().set_rename_scope(3);
         let settings = self.core.settings_snapshot();
         self.queue_rename_load(move || {
             super::drop_files::collect_paths(
@@ -77,23 +201,33 @@ impl UiState {
             dialog = dialog.set_directory(session.path);
         }
         if let Some(paths) = dialog.pick_files() {
+            app.set_rename_scope(3);
             self.queue_rename_load(move || Ok(paths.into_iter().map(|path| (-1, path)).collect()));
         }
     }
 
     pub(super) fn rename_open_path(&mut self, path: PathBuf) {
+        let include_hidden = self.core.settings.read().include_hidden;
         self.queue_rename_load(move || {
             if path.is_dir() {
                 let mut files = Vec::new();
                 for entry in std::fs::read_dir(path).map_err(|error| error.to_string())? {
-                    let entry = entry.map_err(|error| error.to_string())?;
-                    if entry
-                        .file_type()
-                        .map_err(|error| error.to_string())?
-                        .is_file()
-                    {
-                        files.push((-1, entry.path()));
+                    let entry = match entry {
+                        Ok(entry) => entry,
+                        Err(_) => continue,
+                    };
+                    if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                        continue;
                     }
+                    if !include_hidden
+                        && gimage_core::paths::is_hidden_entry(
+                            &entry.file_name().to_string_lossy(),
+                            entry.metadata().ok().as_ref(),
+                        )
+                    {
+                        continue;
+                    }
+                    files.push((-1, entry.path()));
                 }
                 Ok(files)
             } else {
@@ -115,31 +249,54 @@ impl UiState {
             .name("gimage-rename-list".into())
             .spawn(move || {
                 let entries = paths().and_then(|paths| {
-                    paths
-                        .into_iter()
-                        .map(|(id, path)| {
-                            let read_error =
-                                |error| format!("无法读取 {}：{error}", display_path(&path));
-                            let resolved = path.canonicalize().map_err(read_error)?;
-                            let metadata = resolved.metadata().map_err(read_error)?;
-                            if !metadata.is_file() {
-                                return Err(format!("所选路径不是文件：{}", display_path(&path)));
+                    let mut loaded = Vec::with_capacity(paths.len());
+                    let mut skipped = 0usize;
+                    let mut first_error = None;
+                    for (id, path) in paths {
+                        let read_error =
+                            |error| format!("无法读取 {}：{error}", display_path(&path));
+                        let resolved = match path.canonicalize().map_err(read_error) {
+                            Ok(resolved) => resolved,
+                            Err(error) => {
+                                skipped += 1;
+                                first_error.get_or_insert(error);
+                                continue;
                             }
-                            Ok(RenameEntry {
-                                name_key: file_name_of(&resolved).to_lowercase(),
-                                size: metadata.len(),
-                                created: metadata.created().ok(),
-                                modified: metadata.modified().ok(),
-                                identity: crate::file_history::file_identity(&resolved),
-                                item: TaskItem {
-                                    id,
-                                    path: resolved,
-                                    edits: None,
-                                    rename_target: None,
-                                },
-                            })
-                        })
-                        .collect()
+                        };
+                        let metadata = match resolved.metadata().map_err(read_error) {
+                            Ok(metadata) if metadata.is_file() => metadata,
+                            Ok(_) => {
+                                skipped += 1;
+                                first_error.get_or_insert_with(|| {
+                                    format!("所选路径不是文件：{}", display_path(&path))
+                                });
+                                continue;
+                            }
+                            Err(error) => {
+                                skipped += 1;
+                                first_error.get_or_insert(error);
+                                continue;
+                            }
+                        };
+                        loaded.push(RenameEntry {
+                            name_key: file_name_of(&resolved).to_lowercase(),
+                            size: metadata.len(),
+                            created: metadata.created().ok(),
+                            modified: metadata.modified().ok(),
+                            identity: crate::file_history::file_identity(&resolved),
+                            item: TaskItem {
+                                id,
+                                path: resolved,
+                                edits: None,
+                                rename_target: None,
+                            },
+                        });
+                    }
+                    if loaded.is_empty() && skipped > 0 {
+                        Err(first_error.unwrap_or_else(|| "无法读取所选文件".into()))
+                    } else {
+                        Ok((loaded, skipped))
+                    }
                 });
                 core.emit(AppEvent::RenameLoaded { token, entries });
             });
@@ -148,7 +305,11 @@ impl UiState {
         }
     }
 
-    pub(super) fn rename_loaded(&mut self, token: u64, entries: Result<Vec<RenameEntry>, String>) {
+    pub(super) fn rename_loaded(
+        &mut self,
+        token: u64,
+        entries: Result<(Vec<RenameEntry>, usize), String>,
+    ) {
         if self.page != 6 || self.rename.session != token {
             return;
         }
@@ -156,20 +317,31 @@ impl UiState {
         self.rename.loads_pending = self.rename.loads_pending.saturating_sub(1);
         app.set_rename_loading(self.rename.loads_pending > 0);
         match entries {
-            Ok(entries) => {
+            Ok((entries, skipped)) => {
+                let dedup_key = |path: &std::path::Path| -> String {
+                    let text = display_path(path);
+                    if cfg!(any(windows, target_os = "macos")) {
+                        text.to_lowercase()
+                    } else {
+                        text
+                    }
+                };
                 let mut paths: HashSet<_> = self
                     .rename
                     .entries
                     .iter()
-                    .map(|entry| entry.item.path.clone())
+                    .map(|entry| dedup_key(&entry.item.path))
                     .collect();
                 let combined = Arc::make_mut(&mut self.rename.entries);
                 combined.extend(
                     entries
                         .into_iter()
-                        .filter(|entry| paths.insert(entry.item.path.clone())),
+                        .filter(|entry| paths.insert(dedup_key(&entry.item.path))),
                 );
                 app.set_rename_target_count(combined.len() as i32);
+                if skipped > 0 {
+                    self.toast(format!("已跳过 {skipped} 个无法读取的文件"), true);
+                }
                 self.schedule_rename_preview();
             }
             Err(error) => self.toast(error, true),
@@ -305,6 +477,7 @@ impl UiState {
                 vec![None; order.len()]
             }
         };
+        self.rename.order = order.clone();
         let rows: Vec<_> = order
             .into_iter()
             .zip(targets)
@@ -345,6 +518,8 @@ impl UiState {
         app.set_rename_error("".into());
         app.set_rename_target_count(0);
         app.set_rename_changed_count(0);
+        app.set_rename_selected(-1);
+        app.set_rename_scope(3);
     }
 
     pub(super) fn confirm_rename_plan(&mut self) {
@@ -388,11 +563,13 @@ impl UiState {
         if items.is_empty() {
             return;
         }
-        app.set_confirm_title(format!("重命名 {} 个文件？", items.len()).into());
-        app.set_confirm_body("将按预览修改磁盘上的文件名。".into());
-        app.set_confirm_label("开始重命名".into());
-        app.set_confirm_danger(true);
-        self.pending_confirm = Some(PendingConfirm::Rename(items, options));
-        app.set_confirm_open(true);
+        let count = items.len();
+        self.open_confirm(
+            PendingConfirm::Rename(items, options),
+            format!("重命名 {count} 个文件？"),
+            "将按预览修改磁盘上的文件名。",
+            "开始重命名",
+            true,
+        );
     }
 }

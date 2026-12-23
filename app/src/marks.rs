@@ -163,10 +163,14 @@ pub fn hits(
             (point.x * w, point.y * h)
         })
         .collect();
-    let (ax, ay) = points[0];
+    let Some(&(ax, ay)) = points.first() else {
+        return false;
+    };
     match mark.kind {
         AnnotationKind::Mosaic => {
-            let (bx, by) = points[1];
+            let Some(&(bx, by)) = points.get(1) else {
+                return false;
+            };
             x >= ax.min(bx) - eraser
                 && x <= ax.max(bx) + eraser
                 && y >= ay.min(by) - eraser
@@ -198,19 +202,23 @@ pub fn hits(
             };
             let on_stroke = if matches!(mark.kind, AnnotationKind::Line | AnnotationKind::Arrow)
                 && mark.style != StrokeStyle::Solid
+                && let (Some(&start), Some(&end)) = (points.first(), points.get(1))
             {
                 mark.style
-                    .line_segments(points[0], points[1], width)
+                    .line_segments(start, end, width)
                     .iter()
                     .any(|segment| segment.windows(2).any(|pair| near(pair[0], pair[1])))
             } else {
                 points.windows(2).any(|pair| near(pair[0], pair[1]))
             };
             on_stroke
-                || points.len() == 1 && near(points[0], points[0])
-                || mark.kind == AnnotationKind::Polygon && near(*points.last().unwrap(), points[0])
+                || points.len() == 1 && near((ax, ay), (ax, ay))
+                || mark.kind == AnnotationKind::Polygon
+                    && points.last().is_some_and(|&last| near(last, (ax, ay)))
                 || mark.kind == AnnotationKind::Arrow
-                    && (x - points[1].0).hypot(y - points[1].1) <= width * 4.0 + eraser
+                    && points
+                        .get(1)
+                        .is_some_and(|&(bx, by)| (x - bx).hypot(y - by) <= width * 4.0 + eraser)
         }
     }
 }

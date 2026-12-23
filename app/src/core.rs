@@ -113,6 +113,7 @@ pub struct AppCore {
     pub capabilities: CodecCapabilities,
     pub cache: Arc<ThumbnailCache>,
     pub catalog: Mutex<Catalog>,
+    catalog_reader: Option<Mutex<Catalog>>,
     pub settings: RwLock<Settings>,
     pub events: Sender<AppEvent>,
     pub events_rx: Receiver<AppEvent>,
@@ -161,6 +162,7 @@ impl AppCore {
             capabilities,
             cache,
             catalog: Mutex::new(catalog),
+            catalog_reader: None,
             settings: RwLock::new(settings),
             events,
             events_rx,
@@ -265,8 +267,24 @@ impl AppCore {
         self.session.lock().clone()
     }
 
+    pub fn with_catalog_reader(mut self, reader: Catalog) -> Self {
+        self.catalog_reader = Some(Mutex::new(reader));
+        self
+    }
+
+    pub fn read_catalog(&self) -> parking_lot::MutexGuard<'_, Catalog> {
+        self.catalog_reader.as_ref().unwrap_or(&self.catalog).lock()
+    }
+
     pub fn catalog_for<'a>(&'a self, session: &'a FolderSession) -> parking_lot::MutexGuard<'a, Catalog> {
         session.temporary_catalog.as_deref().unwrap_or(&self.catalog).lock()
+    }
+
+    pub fn read_catalog_for<'a>(&'a self, session: &'a FolderSession) -> parking_lot::MutexGuard<'a, Catalog> {
+        match &session.temporary_catalog {
+            Some(temp) => temp.lock(),
+            None => self.read_catalog(),
+        }
     }
 
     pub fn with_image_catalog<T>(&self, id: i64, read: impl FnOnce(&Catalog) -> T) -> Option<T> {
@@ -275,17 +293,41 @@ impl AppCore {
             let catalog = session.temporary_catalog.as_ref()?;
             Some(read(&catalog.lock()))
         } else {
-            Some(read(&self.catalog.lock()))
+            Some(read(&self.read_catalog()))
+        }
+    }
+
+    pub fn with_image_catalog_write<T>(&self, id: i64, write: impl FnOnce(&Catalog) -> T) -> Option<T> {
+        if id >= FIRST_TEMP_IMAGE_ID {
+            let session = self.current_session()?;
+            let catalog = session.temporary_catalog.as_ref()?;
+            Some(write(&catalog.lock()))
+        } else {
+            Some(write(&self.catalog.lock()))
         }
     }
 
     pub fn reserve_temp_image_ids(&self, count: usize) -> Option<i64> {
         let count = i64::try_from(count).ok()?;
+        let max_id = i64::from(i32::MAX);
+        if count > max_id - FIRST_TEMP_IMAGE_ID {
+            return None;
+        }
         let mut start = self.next_temp_image_id.load(Ordering::Relaxed);
         loop {
-            let end = start.checked_add(count).filter(|&id| id <= i64::from(i32::MAX))?;
-            match self.next_temp_image_id.compare_exchange_weak(start, end, Ordering::Relaxed, Ordering::Relaxed) {
-                Ok(_) => return Some(start),
+            let (base, end) = match start.checked_add(count) {
+                Some(end) if end <= max_id => (start, end),
+                // Wrap around the ~647M temporary ID space when exhausted by
+                // long-lived inbox refreshes (history retains at most 2 temp catalogs).
+                _ => (FIRST_TEMP_IMAGE_ID, FIRST_TEMP_IMAGE_ID + count),
+            };
+            match self.next_temp_image_id.compare_exchange_weak(
+                start,
+                end,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(base),
                 Err(current) => start = current,
             }
         }

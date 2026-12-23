@@ -116,6 +116,9 @@ pub fn register_file_open() {
 
 pub fn take_open_files() -> Vec<(i32, PathBuf)> {
     unsafe extern "C" fn append(context: *mut c_void, action: i32, path: *const c_char) {
+        if path.is_null() {
+            return;
+        }
         let paths = unsafe { &mut *context.cast::<Vec<(i32, PathBuf)>>() };
         let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
         paths.push((action, std::ffi::OsString::from_vec(bytes.to_vec()).into()));
@@ -174,11 +177,29 @@ pub fn wallpaper(_: &crate::core::AppCore, image: &RgbaImage) -> Result<bool, St
     if !unsafe { gi_wallpaper(image.pixels.as_ptr(), width, height, path.as_ptr()) } {
         return Err("macOS 无法设置桌面背景".into());
     }
-    file.keep().map_err(|error| error.to_string())?;
+    let (_, kept) = file.keep().map_err(|error| error.to_string())?;
+    // Prune older generated wallpaper PNGs so the data directory does not grow unboundedly.
+    if let Ok(entries) = std::fs::read_dir(&directory) {
+        for entry in entries.flatten() {
+            if entry.path() != kept {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
     Ok(true)
 }
 
 fn dimensions(image: &RgbaImage) -> Result<(i32, i32), String> {
+    if image.width == 0 || image.height == 0 {
+        return Err("图像尺寸无效".into());
+    }
+    let expected = (image.width as usize)
+        .checked_mul(image.height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "图像尺寸溢出".to_string())?;
+    if image.pixels.len() != expected {
+        return Err("图像像素数据不完整".into());
+    }
     let width = i32::try_from(image.width).map_err(|error| error.to_string())?;
     let height = i32::try_from(image.height).map_err(|error| error.to_string())?;
     Ok((width, height))
@@ -225,10 +246,7 @@ impl Player {
         ];
         let hidden = rect[2] <= 1.0
             || rect[3] <= 1.0
-            || app.get_transfer_open()
-            || app.get_confirm_open()
-            || app.get_export_open()
-            || app.get_toolbar_menu_open();
+            || crate::video::overlay_obscures_video(app);
         let (mut duration, mut time, mut playing) = (0.0, 0.0, false);
         match unsafe {
             gi_video_update(
@@ -283,6 +301,9 @@ pub fn drop_point(window: &slint::Window) -> Option<(f32, f32)> {
 
 fn smb_mount_path(address: &str, allow_mount: bool) -> (i32, PathBuf) {
     unsafe extern "C" fn receive(context: *mut c_void, path: *const c_char) {
+        if path.is_null() {
+            return;
+        }
         let path = unsafe { CStr::from_ptr(path) };
         let result = unsafe { &mut *context.cast::<PathBuf>() };
         *result = PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes()));
@@ -320,19 +341,29 @@ pub fn library_volume(path: &Path) -> i32 {
     file_path(path).map_or(-1, |path| unsafe { gi_library_volume(path.as_ptr()) })
 }
 
-pub fn search_properties(path: &Path, metadata: &mut gimage_catalog::SearchMetadata) {
+pub fn search_properties(path: &Path, metadata: &mut gimage_catalog::SearchMetadata) -> bool {
+    struct ProbeState<'a> {
+        metadata: &'a mut gimage_catalog::SearchMetadata,
+        ok: bool,
+    }
     unsafe extern "C" fn receive(ctx: *mut c_void, tags: *const c_char, note: *const c_char, rating: i32) {
         let text = |value: *const c_char| {
-            (!value.is_null()).then(|| unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned())
+            (!value.is_null())
+                .then(|| unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned())
+                .filter(|value| !value.is_empty())
         };
-        let metadata = unsafe { &mut *ctx.cast::<gimage_catalog::SearchMetadata>() };
-        metadata.tags = text(tags);
-        metadata.note = text(note);
-        metadata.rating = (1..=5).contains(&rating).then_some(i64::from(rating));
+        let state = unsafe { &mut *ctx.cast::<ProbeState<'_>>() };
+        state.metadata.tags = text(tags);
+        state.metadata.note = text(note);
+        state.metadata.rating = (1..=5).contains(&rating).then_some(i64::from(rating));
+        state.ok = true;
     }
-    if let Ok(path) = file_path(path) {
-        unsafe { gi_search_properties(path.as_ptr(), receive, std::ptr::from_mut(metadata).cast()); }
-    }
+    let Ok(path) = file_path(path) else {
+        return false;
+    };
+    let mut state = ProbeState { metadata, ok: false };
+    unsafe { gi_search_properties(path.as_ptr(), receive, std::ptr::from_mut(&mut state).cast()); }
+    state.ok
 }
 
 pub fn metadata(path: &Path) -> Option<crate::video::VideoMetadata> {
@@ -345,12 +376,16 @@ pub fn metadata(path: &Path) -> Option<crate::video::VideoMetadata> {
         height: u32,
         duration: f64,
     ) {
-        let encoding = unsafe { CStr::from_ptr(encoding) }
-            .to_string_lossy()
-            .into_owned();
-        let summary = unsafe { CStr::from_ptr(summary) }
-            .to_string_lossy()
-            .into_owned();
+        let encoding = if encoding.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(encoding) }.to_string_lossy().into_owned()
+        };
+        let summary = if summary.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(summary) }.to_string_lossy().into_owned()
+        };
         let dimensions = (width > 0 && height > 0).then_some((width, height));
         let duration_ms = (duration.is_finite() && duration > 0.0).then(|| (duration * 1000.0).round() as i64);
         unsafe { *ctx.cast::<Option<VideoMetadata>>() = Some(VideoMetadata { encoding, summary, dimensions, duration_ms }) };
@@ -369,7 +404,15 @@ pub fn metadata(path: &Path) -> Option<crate::video::VideoMetadata> {
 
 pub fn thumbnail(path: &Path, edge: u32) -> Option<RgbaImage> {
     unsafe extern "C" fn receive(ctx: *mut c_void, width: u32, height: u32, pixels: *const u8) {
-        let len = width as usize * height as usize * 4;
+        if pixels.is_null() || width == 0 || height == 0 {
+            return;
+        }
+        let Some(len) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|count| count.checked_mul(4))
+        else {
+            return;
+        };
         let pixels = unsafe { std::slice::from_raw_parts(pixels, len) }.to_vec();
         unsafe { *ctx.cast::<Option<RgbaImage>>() = Some(RgbaImage::new(width, height, pixels)) };
     }

@@ -27,10 +27,19 @@ pub fn format_time_ns(ns: i64) -> String {
     format_file_date(dt)
 }
 
+static LOCAL_OFFSET: std::sync::OnceLock<Option<time::UtcOffset>> = std::sync::OnceLock::new();
+
+/// Capture the local UTC offset while the process is still single-threaded so
+/// macOS/Linux timestamp formatting does not degrade to UTC later.
+pub fn init_local_offset() {
+    let _ = LOCAL_OFFSET.get_or_init(|| time::UtcOffset::current_local_offset().ok());
+}
+
 fn format_file_date(dt: time::OffsetDateTime) -> String {
-    let local = time::UtcOffset::local_offset_at(dt)
-        .map(|offset| dt.to_offset(offset))
-        .unwrap_or(dt);
+    let offset = time::UtcOffset::local_offset_at(dt)
+        .ok()
+        .or_else(|| LOCAL_OFFSET.get().copied().flatten());
+    let local = offset.map(|offset| dt.to_offset(offset)).unwrap_or(dt);
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}",
         local.year(),
@@ -81,17 +90,14 @@ pub fn asset_details(path: &Path, video: bool) -> AssetDetails {
         time.map(|time| format_file_date(time.into())).unwrap_or_else(|| "—".into())
     };
     let image = if video { Default::default() } else { gimage_engine::image_properties(path) };
-    let exif = (!video).then(|| {
-        let file = std::fs::File::open(path).ok()?;
-        exif::Reader::new().read_from_container(&mut std::io::BufReader::new(file)).ok()
-    }).flatten();
+    let exif = (!video).then(|| gimage_engine::read_exif(path)).flatten();
     let video_details = video.then(|| crate::video::metadata(path)).flatten();
     let encoding = if video {
         video_details.as_ref().map(|details| details.encoding.clone())
     } else {
         gimage_engine::image_encoding(path)
     }.filter(|encoding| !encoding.is_empty()).unwrap_or_else(|| "—".into());
-    let dpi = exif.as_ref().and_then(exif_dpi).or(image.dpi);
+    let dpi = exif.as_ref().and_then(|details| details.dpi).or(image.dpi);
     let axis = |dpi: f64| format!("{dpi:.2}").trim_end_matches('0').trim_end_matches('.').to_owned();
     let dpi = dpi.map(|(x, y)| {
         let (x, y) = (axis(x), axis(y));
@@ -109,74 +115,9 @@ pub fn asset_details(path: &Path, video: bool) -> AssetDetails {
         exif: if video {
             video_details.map(|details| details.summary).unwrap_or_else(|| "未找到可读取的视频元数据".into())
         } else {
-            exif.as_ref().map(exif_text).filter(|text| !text.is_empty()).unwrap_or_else(|| "未找到 EXIF 信息".into())
+            exif.map(|details| details.summary).filter(|text| !text.is_empty()).unwrap_or_else(|| "未找到 EXIF 信息".into())
         },
     }
-}
-
-fn exif_dpi(data: &exif::Exif) -> Option<(f64, f64)> {
-    use exif::{In, Tag, Value};
-    let unit = data.get_field(Tag::ResolutionUnit, In::PRIMARY)
-        .and_then(|field| field.value.get_uint(0)).unwrap_or(2);
-    let scale = match unit {
-        2 => 1.0,
-        3 => 2.54,
-        _ => return None,
-    };
-    let axis = |tag| {
-        let Value::Rational(values) = &data.get_field(tag, In::PRIMARY)?.value else { return None };
-        let dpi = values.first()?.to_f64() * scale;
-        (dpi.is_finite() && dpi > 0.0).then_some(dpi)
-    };
-    Some((axis(Tag::XResolution)?, axis(Tag::YResolution)?))
-}
-
-fn exif_text(data: &exif::Exif) -> String {
-    use exif::{In, Tag, Value};
-    let get = |tag| data.get_field(tag, In::PRIMARY);
-    let text = |tag| {
-        let Value::Ascii(values) = &get(tag)?.value else { return None; };
-        let value = String::from_utf8_lossy(values.first()?).trim_matches(|ch: char| ch == '\0' || ch.is_whitespace()).to_owned();
-        (!value.is_empty()).then_some(value)
-    };
-    let number = |tag| {
-        let value = match &get(tag)?.value {
-            Value::Rational(values) => values.first()?.to_f64(),
-            Value::SRational(values) => values.first()?.to_f64(),
-            other => f64::from(other.get_uint(0)?),
-        };
-        value.is_finite().then_some(value)
-    };
-    let display = |value: f64| format!("{value:.2}").trim_end_matches('0').trim_end_matches('.').to_owned();
-    let choice = |tag, values: &[&str]| {
-        let index = get(tag)?.value.get_uint(0)? as usize;
-        values.get(index).filter(|value| !value.is_empty()).map(|value| value.to_string())
-    };
-    let timestamp = text(Tag::DateTimeOriginal).or_else(|| text(Tag::DateTimeDigitized)).or_else(|| text(Tag::DateTime))
-        .map(|date| date.replacen(':', "-", 2));
-    let shutter = number(Tag::ExposureTime).filter(|seconds| *seconds > 0.0).map(|seconds| {
-        if seconds < 1.0 { format!("1/{} 秒", display(1.0 / seconds)) } else { format!("{} 秒", display(seconds)) }
-    });
-    let rows = [
-        ("厂商", text(Tag::Make)),
-        ("相机", text(Tag::Model)),
-        ("镜头", text(Tag::LensModel)),
-        ("拍摄时间", timestamp),
-        ("快门速度", shutter),
-        ("光圈", number(Tag::FNumber).map(|f| format!("f/{}", display(f)))),
-        ("感光度", number(Tag::PhotographicSensitivity).map(|iso| format!("ISO {iso:.0}"))),
-        ("焦距", number(Tag::FocalLength).map(|mm| format!("{} mm", display(mm)))),
-        ("35 mm 等效焦距", number(Tag::FocalLengthIn35mmFilm).filter(|mm| *mm > 0.0).map(|mm| format!("{mm:.0} mm"))),
-        ("曝光补偿", number(Tag::ExposureBiasValue).map(|ev| format!("{ev:+.2} EV"))),
-        ("曝光模式", choice(Tag::ExposureMode, &["自动曝光", "手动曝光", "自动包围曝光"])),
-        ("白平衡", choice(Tag::WhiteBalance, &["自动", "手动"])),
-        ("闪光灯", get(Tag::Flash).and_then(|field| field.value.get_uint(0)).map(|value| if value & 1 == 0 { "未闪光" } else { "已闪光" }.into())),
-        ("方向", choice(Tag::Orientation, &["", "正常", "水平翻转", "旋转 180°", "垂直翻转", "转置", "顺时针旋转 90°", "反转置", "逆时针旋转 90°"])),
-        ("色彩空间", get(Tag::ColorSpace).and_then(|field| match field.value.get_uint(0)? { 1 => Some("sRGB".into()), 2 => Some("Adobe RGB".into()), _ => None })),
-        ("软件", text(Tag::Software)),
-    ];
-    rows.into_iter().filter_map(|(label, value)| value.map(|value| format!("{label}  {value}"))).collect::<Vec<_>>().join("
-")
 }
 
 pub fn display_path(path: &Path) -> String {
@@ -264,20 +205,29 @@ pub fn storage_kind(path: &Path) -> StorageKind {
         let query = STORAGE_PROPERTY_QUERY {
             PropertyId: StorageDeviceProperty, QueryType: PropertyStandardQuery, AdditionalParameters: [0],
         };
-        let mut descriptor = [0u32; 256];
+        let mut descriptor = [0u8; 1024];
         let mut bytes = 0;
         let result = unsafe {
             DeviceIoControl(handle.as_raw_handle(), IOCTL_STORAGE_QUERY_PROPERTY, (&raw const query).cast(),
                 std::mem::size_of_val(&query) as u32, descriptor.as_mut_ptr().cast(),
                 std::mem::size_of_val(&descriptor) as u32, &mut bytes, std::ptr::null_mut())
         };
-        if result != 0 && bytes as usize >= std::mem::offset_of!(STORAGE_DEVICE_DESCRIPTOR, RawPropertiesLength) {
-            let descriptor = unsafe { &*descriptor.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>() };
-            if descriptor.BusType == BusTypeUsb {
-                return if descriptor.RemovableMedia { Removable } else { External };
+        let min_len = std::mem::offset_of!(STORAGE_DEVICE_DESCRIPTOR, RawPropertiesLength);
+        if result != 0 && bytes as usize >= min_len {
+            let bus_off = std::mem::offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType);
+            let rem_off = std::mem::offset_of!(STORAGE_DEVICE_DESCRIPTOR, RemovableMedia);
+            let bus_type = i32::from_ne_bytes([
+                descriptor[bus_off],
+                descriptor[bus_off + 1],
+                descriptor[bus_off + 2],
+                descriptor[bus_off + 3],
+            ]);
+            let removable = descriptor[rem_off] != 0;
+            if bus_type == BusTypeUsb {
+                return if removable { Removable } else { External };
             }
         }
-        return Local;
+        Local
     }
     #[cfg(target_os = "macos")]
     match crate::macos::library_volume(path) {
@@ -313,82 +263,6 @@ pub fn is_remote_directory(path: &Path) -> bool {
     { crate::macos::library_volume(path) == 1 }
     #[cfg(not(any(windows, target_os = "macos")))]
     { let _ = path; false }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(windows)]
-    #[test]
-    fn smb_share_has_a_friendly_name_and_preserves_its_address() {
-        let unc = r"\\server\固态盘";
-        let extended = Path::new(r"\\?\UNC\server\固态盘\");
-        assert_eq!(display_path(extended), unc);
-        assert_eq!(crate::actions::folder_display_name(extended), "固态盘");
-        assert_eq!(library_icon(extended), "network-drive");
-        for input in [unc, r"\\\server\固态盘", "smb://server/固态盘", r"\\?\unc\server\固态盘\"] {
-            assert_eq!(smb_path(input).as_deref(), Some(Path::new(unc)));
-        }
-        assert!(smb_path("smb://server").is_none());
-        assert!(smb_path("smb://server/资源/../其他共享").is_none());
-    }
-
-    #[test]
-    fn exif_turns_camera_values_into_readable_units() {
-        use exif::{Field, In, Tag, Value, experimental::Writer};
-        let fields = [
-            Field { tag: Tag::ExposureTime, ifd_num: In::PRIMARY, value: Value::Rational(vec![(1, 125).into()]) },
-            Field { tag: Tag::FNumber, ifd_num: In::PRIMARY, value: Value::Rational(vec![(28, 10).into()]) },
-            Field { tag: Tag::Orientation, ifd_num: In::PRIMARY, value: Value::Short(vec![6]) },
-            Field { tag: Tag::DateTimeOriginal, ifd_num: In::PRIMARY, value: Value::Ascii(vec![b"2026:12:04 11:20:30".to_vec()]) },
-        ];
-        let mut writer = Writer::new();
-        for field in &fields { writer.push_field(field); }
-        let mut bytes = std::io::Cursor::new(Vec::new());
-        writer.write(&mut bytes, true).unwrap();
-        let parsed = exif::Reader::new().read_raw(bytes.into_inner()).unwrap();
-        let readable = exif_text(&parsed);
-        for expected in ["1/125 秒", "f/2.8", "顺时针旋转 90°", "2026-12-04 11:20:30"] {
-            assert!(readable.contains(expected), "{readable}");
-        }
-    }
-
-    #[test]
-    fn reads_file_times_and_image_properties() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("sample.bmp");
-        let mut bmp = [0u8; 58];
-        bmp[..2].copy_from_slice(b"BM");
-        bmp[2..6].copy_from_slice(&58u32.to_le_bytes());
-        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
-        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
-        bmp[18..22].copy_from_slice(&1i32.to_le_bytes());
-        bmp[22..26].copy_from_slice(&1i32.to_le_bytes());
-        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
-        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
-        bmp[34..38].copy_from_slice(&4u32.to_le_bytes());
-        bmp[38..42].copy_from_slice(&11811i32.to_le_bytes());
-        bmp[42..46].copy_from_slice(&7874i32.to_le_bytes());
-        std::fs::write(&path, bmp).unwrap();
-
-        let details = asset_details(&path, false);
-        let metadata = std::fs::metadata(&path).unwrap();
-        if metadata.created().is_ok() { assert_ne!(details.created, "—"); }
-        if metadata.accessed().is_ok() { assert_ne!(details.accessed, "—"); }
-        assert_eq!(details.depth, "24 位/像素");
-        #[cfg(windows)]
-        assert_eq!(details.dpi, "300 × 200");
-        assert_eq!(details.exif, "未找到 EXIF 信息");
-        assert_eq!(details.encoding, "BMP");
-    }
-
-    #[test]
-    fn displays_dos_and_unc_paths_without_changing_device_paths() {
-        assert_eq!(display_path(Path::new(r"\\?\E:\相册\示例.png")), r"E:\相册\示例.png");
-        assert_eq!(display_path(Path::new(r"\\?\UNC\server\share\a.png")), r"\\server\share\a.png");
-        assert_eq!(display_path(Path::new(r"\\?\Volume{id}\a.png")), r"\\?\Volume{id}\a.png");
-    }
 }
 
 pub fn size_text(bytes: u64) -> String {
@@ -444,12 +318,21 @@ pub fn export_destination(source: &Path, options: &gimage_core::ExportOptions) -
 pub fn reveal_in_explorer(path: &Path) {
     #[cfg(target_os = "windows")]
     {
-        let arg = format!("/select,{}", display_path(path));
-        let _ = std::process::Command::new("explorer.exe").arg(arg).spawn();
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+        let wide: Vec<u16> = std::ffi::OsStr::new(&display_path(path))
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let pidl = unsafe { ILCreateFromPathW(wide.as_ptr()) };
+        if !pidl.is_null() {
+            let _ = unsafe { SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0) };
+            unsafe { ILFree(pidl) };
+        }
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+        let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(path).spawn();
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -462,11 +345,27 @@ pub fn reveal_in_explorer(path: &Path) {
 pub fn open_folder_in_shell(path: &Path) {
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("explorer.exe").arg(display_path(path)).spawn();
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        let verb: Vec<u16> = "explore\0".encode_utf16().collect();
+        let target: Vec<u16> = std::ffi::OsStr::new(&display_path(path))
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            );
+        }
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(path).spawn();
+        let _ = std::process::Command::new("/usr/bin/open").arg(path).spawn();
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -492,17 +391,9 @@ fn is_child_directory(entry: &std::fs::DirEntry, kind: std::fs::FileType) -> boo
     if !kind.is_dir() || kind.is_symlink() {
         return false;
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if entry.metadata().is_ok_and(|meta| meta.file_attributes() & 0x400 != 0) {
-            return false;
-        }
-    }
     let name = entry.file_name();
     let name = name.to_string_lossy();
-    !["$RECYCLE.BIN", "System Volume Information", "$WinREAgent", "$SysReset", "Config.Msi"]
-        .iter().any(|excluded| name.eq_ignore_ascii_case(excluded))
+    !gimage_core::paths::is_system_junk_dir(&name)
 }
 
 pub fn has_child_directories(path: &Path, show_hidden: bool) -> bool {
@@ -563,16 +454,22 @@ pub(super) fn strip_root_relative(path: &Path, root: &Path) -> Option<PathBuf> {
     }
     #[cfg(windows)]
     {
-        let path_norm = display_path(path);
-        let root_norm = display_path(root);
-        let root_trimmed = root_norm.trim_end_matches(['\\', '/']);
-        let path_lower = path_norm.to_lowercase();
-        let root_lower = root_trimmed.to_lowercase();
-        if path_lower.starts_with(&root_lower) {
-            let rest = &path_norm[root_trimmed.len()..];
-            if let Some(rest) = rest.strip_prefix('\\').or_else(|| rest.strip_prefix('/')) {
-                return Some(PathBuf::from(rest));
+        let path_norm = PathBuf::from(display_path(path));
+        let root_norm = PathBuf::from(display_path(root));
+        let mut path_components = path_norm.components();
+        for root_comp in root_norm.components() {
+            let path_comp = path_components.next()?;
+            if path_comp.as_os_str().to_string_lossy().to_lowercase()
+                != root_comp.as_os_str().to_string_lossy().to_lowercase()
+            {
+                return None;
             }
+        }
+        let rest: PathBuf = path_components
+            .skip_while(|c| matches!(c, std::path::Component::RootDir))
+            .collect();
+        if !rest.as_os_str().is_empty() {
+            return Some(rest);
         }
     }
     None
@@ -678,4 +575,70 @@ pub fn directory_stats(path: &Path) -> Result<crate::events::DirectoryStats, Str
     result.types = types.into_iter().map(|(name, (count, bytes))| (name, count, bytes)).collect();
     result.types.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn smb_share_has_a_friendly_name_and_preserves_its_address() {
+        let unc = r"\\server\固态盘";
+        let extended = Path::new(r"\\?\UNC\server\固态盘\");
+        assert_eq!(display_path(extended), unc);
+        assert_eq!(crate::actions::folder_display_name(extended), "固态盘");
+        assert_eq!(library_icon(extended), "network-drive");
+        for input in [unc, r"\\\server\固态盘", "smb://server/固态盘", r"\\?\unc\server\固态盘\"] {
+            assert_eq!(smb_path(input).as_deref(), Some(Path::new(unc)));
+        }
+        assert!(smb_path("smb://server").is_none());
+        assert!(smb_path("smb://server/资源/../其他共享").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn strip_root_relative_handles_unicode_case_expansion_safely() {
+        // Turkish capital dotted I ('İ') expands from 2 UTF-8 bytes to 3 when lowercased.
+        let root = Path::new(r"\\?\C:\İ");
+        let path = Path::new("C:\\i\u{307}\\child\\photo.png");
+        assert_eq!(strip_root_relative(path, root), Some(PathBuf::from(r"child\photo.png")));
+        assert_eq!(strip_root_relative(Path::new(r"C:\İextra\a.png"), root), None);
+    }
+
+    #[test]
+    fn reads_file_times_and_image_properties() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sample.bmp");
+        let mut bmp = [0u8; 58];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&58u32.to_le_bytes());
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&1i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&1i32.to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        bmp[34..38].copy_from_slice(&4u32.to_le_bytes());
+        bmp[38..42].copy_from_slice(&11811i32.to_le_bytes());
+        bmp[42..46].copy_from_slice(&7874i32.to_le_bytes());
+        std::fs::write(&path, bmp).unwrap();
+
+        let details = asset_details(&path, false);
+        let metadata = std::fs::metadata(&path).unwrap();
+        if metadata.created().is_ok() { assert_ne!(details.created, "—"); }
+        if metadata.accessed().is_ok() { assert_ne!(details.accessed, "—"); }
+        assert_eq!(details.depth, "24 位/像素");
+        #[cfg(windows)]
+        assert_eq!(details.dpi, "300 × 200");
+        assert_eq!(details.exif, "未找到 EXIF 信息");
+        assert_eq!(details.encoding, "BMP");
+    }
+
+    #[test]
+    fn displays_dos_and_unc_paths_without_changing_device_paths() {
+        assert_eq!(display_path(Path::new(r"\\?\E:\相册\示例.png")), r"E:\相册\示例.png");
+        assert_eq!(display_path(Path::new(r"\\?\UNC\server\share\a.png")), r"\\server\share\a.png");
+        assert_eq!(display_path(Path::new(r"\\?\Volume{id}\a.png")), r"\\?\Volume{id}\a.png");
+    }
 }

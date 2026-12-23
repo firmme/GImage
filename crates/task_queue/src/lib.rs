@@ -5,8 +5,7 @@
 //! queued. Cancellation is cooperative: workers stop claiming new items, but an
 //! in-flight encode finishes and cleans up its temp file.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use gimage_core::CancellationToken;
@@ -40,20 +39,6 @@ pub struct BatchOutcome {
     pub elapsed: Duration,
 }
 
-impl BatchOutcome {
-    pub fn status_label(&self) -> &'static str {
-        if self.canceled {
-            "已取消"
-        } else if self.failed.is_empty() {
-            "已完成"
-        } else if self.succeeded == 0 {
-            "失败"
-        } else {
-            "部分失败"
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub enum BatchEvent {
     Started { total: usize },
@@ -84,31 +69,35 @@ where
     let total = items.len();
     let started = Instant::now();
     emit(BatchEvent::Started { total });
+    if total == 0 {
+        emit(BatchEvent::Finished);
+        return BatchOutcome {
+            total: 0,
+            succeeded: 0,
+            failed: Vec::new(),
+            canceled: cancel.is_cancelled(),
+            elapsed: started.elapsed(),
+        };
+    }
 
-    let workers = options.concurrency.clamp(1, 16).min(total.max(1));
+    let workers = options.concurrency.clamp(1, 16).min(total);
     let next = AtomicUsize::new(0);
-    let done = AtomicUsize::new(0);
+    // Keep `(done, failed)` synchronized so Progress never reports `failed > done`.
+    let progress = std::sync::Mutex::new((0usize, 0usize));
     let failures = std::sync::Mutex::new(Vec::<FailedItem>::new());
-    let canceled = AtomicBool::new(false);
-
-    let items = Arc::new(items);
-    let work = Arc::new(work);
-    let emit = Arc::new(emit);
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            let items = Arc::clone(&items);
-            let work = Arc::clone(&work);
-            let emit = Arc::clone(&emit);
-            let cancel = cancel.clone();
+            let items = &items;
+            let work = &work;
+            let emit = &emit;
+            let cancel = &cancel;
             let next = &next;
-            let done = &done;
+            let progress = &progress;
             let failures = &failures;
-            let canceled = &canceled;
             scope.spawn(move || {
                 loop {
                     if cancel.is_cancelled() {
-                        canceled.store(true, Ordering::SeqCst);
                         break;
                     }
                     let index = next.fetch_add(1, Ordering::SeqCst);
@@ -121,7 +110,7 @@ where
                     let mut attempt = 0;
                     let mut last_error = String::new();
                     let succeeded = loop {
-                        match work(item, &cancel) {
+                        match work(item, cancel) {
                             Ok(()) => break true,
                             Err(err) => {
                                 last_error = err;
@@ -130,6 +119,9 @@ where
                                 }
                                 attempt += 1;
                                 std::thread::sleep(Duration::from_millis(120));
+                                if cancel.is_cancelled() {
+                                    break false;
+                                }
                             }
                         }
                     };
@@ -139,15 +131,20 @@ where
                     } else {
                         failures
                             .lock()
-                            .unwrap()
+                            .unwrap_or_else(|e| e.into_inner())
                             .push(FailedItem { index, error: last_error.clone() });
                         emit(BatchEvent::ItemFailed { index, error: last_error });
                     }
-                    let done_now = done.fetch_add(1, Ordering::SeqCst) + 1;
-                    let failed_now = failures.lock().unwrap().len();
+                    let (done_now, failed_now) = {
+                        let mut counts = progress.lock().unwrap_or_else(|e| e.into_inner());
+                        counts.0 += 1;
+                        if !succeeded {
+                            counts.1 += 1;
+                        }
+                        *counts
+                    };
                     emit(BatchEvent::Progress { done: done_now, failed: failed_now, total });
-                    if cancel.is_cancelled() && done_now < total {
-                        canceled.store(true, Ordering::SeqCst);
+                    if cancel.is_cancelled() {
                         break;
                     }
                 }
@@ -155,14 +152,15 @@ where
         }
     });
 
-    let failed = failures.into_inner().unwrap();
-    let succeeded = done.load(Ordering::SeqCst).saturating_sub(failed.len());
+    let failed = failures.into_inner().unwrap_or_else(|e| e.into_inner());
+    let (done_total, _) = progress.into_inner().unwrap_or_else(|e| e.into_inner());
+    let succeeded = done_total.saturating_sub(failed.len());
+    let canceled = cancel.is_cancelled() && (done_total < total || !failed.is_empty());
     let outcome = BatchOutcome {
         total,
         succeeded,
         failed,
-        canceled: done.load(Ordering::SeqCst) < total
-            && (canceled.load(Ordering::SeqCst) || cancel.is_cancelled()),
+        canceled,
         elapsed: started.elapsed(),
     };
     emit(BatchEvent::Finished);
@@ -247,5 +245,46 @@ mod tests {
         assert!(outcome.canceled);
         assert!(ran.load(Ordering::SeqCst) < 500);
         assert_eq!(outcome.total, 500);
+    }
+
+    #[test]
+    fn empty_batch_emits_started_and_finished() {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let outcome = run_batch(
+            Vec::<usize>::new(),
+            BatchOptions::default(),
+            CancellationToken::new(),
+            |_, _| Ok(()),
+            move |ev| sink.lock().unwrap().push(ev),
+        );
+        assert_eq!(outcome.total, 0);
+        assert_eq!(outcome.succeeded, 0);
+        assert!(outcome.failed.is_empty());
+        let recorded = events.lock().unwrap();
+        assert!(matches!(recorded.first(), Some(BatchEvent::Started { total: 0 })));
+        assert!(matches!(recorded.last(), Some(BatchEvent::Finished)));
+    }
+
+    #[test]
+    fn progress_events_never_report_failed_exceeding_done() {
+        let violations = Arc::new(AtomicUsize::new(0));
+        let v = Arc::clone(&violations);
+        let outcome = run_batch(
+            (0..80).collect::<Vec<usize>>(),
+            BatchOptions { concurrency: 6, retry_failed: false },
+            CancellationToken::new(),
+            |item, _| if item % 2 == 0 { Err("fail".into()) } else { Ok(()) },
+            move |ev| {
+                if let BatchEvent::Progress { done, failed, total } = ev
+                    && (failed > done || done > total)
+                {
+                    v.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+        );
+        assert_eq!(violations.load(Ordering::SeqCst), 0);
+        assert_eq!(outcome.failed.len(), 40);
+        assert_eq!(outcome.succeeded, 40);
     }
 }

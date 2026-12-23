@@ -15,7 +15,11 @@ use crate::CatalogError;
 use crate::scan::{ScanOutput, ScannedFile};
 
 /// Bumped whenever `SCHEMA_SQL` changes; stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
+
+pub const SEARCH_FIELD_PROPERTIES: i64 = 1;
+pub const SEARCH_FIELD_DIMENSIONS: i64 = 2;
+pub const SEARCH_FIELD_VIDEO: i64 = 4;
 
 const IMAGE_COLUMNS: &str = "id, canonical_path, file_name, file_size, mtime_ns, width, height, \
                              format, orientation, favorite, missing";
@@ -96,6 +100,13 @@ CREATE TABLE IF NOT EXISTS search_metadata (
 );
 "#;
 
+const V6_INDEXES_SQL: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_folder_images_active ON folder_images(folder_id, missing, image_id);
+CREATE INDEX IF NOT EXISTS idx_images_name_nocase ON images(file_name COLLATE NOCASE, id);
+CREATE INDEX IF NOT EXISTS idx_images_size ON images(file_size, id);
+CREATE INDEX IF NOT EXISTS idx_images_format_nocase ON images(format COLLATE NOCASE, id);
+"#;
+
 const CURRENT_METADATA: &str = "image_id = images.id AND search_metadata.file_size = images.file_size
     AND search_metadata.mtime_ns = images.mtime_ns";
 
@@ -159,6 +170,19 @@ impl Catalog {
         Ok(Self { conn, temporary_file_list: false })
     }
 
+    /// Opens a read-only WAL connection so UI/page queries never block behind
+    /// background scan transactions.
+    pub fn open_reader(path: &Path) -> Result<Self, CatalogError> {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        register_functions(&conn)?;
+        conn.pragma_update(None, "query_only", 1i64)?;
+        conn.pragma_update(None, "temp_store", 2i64)?;
+        conn.pragma_update(None, "busy_timeout", 5_000i64)?;
+        Ok(Self { conn, temporary_file_list: false })
+    }
+
     /// In-memory database for tests.
     pub fn open_in_memory() -> Result<Self, CatalogError> {
         let mut conn = Connection::open_in_memory()?;
@@ -207,21 +231,17 @@ impl Catalog {
     }
 
     pub fn touch_folder_scan(&self, folder_id: i64) -> Result<(), CatalogError> {
-        self.conn.execute(
-            "UPDATE folders SET last_scan_at = ?1 WHERE id = ?2",
-            params![now_ms(), folder_id],
-        )?;
+        self.conn
+            .prepare_cached("UPDATE folders SET last_scan_at = ?1 WHERE id = ?2")?
+            .execute(params![now_ms(), folder_id])?;
         Ok(())
     }
 
     pub fn folder_last_scan_age(&self, folder_id: i64) -> Result<Option<std::time::Duration>, CatalogError> {
         let last_scan: Option<i64> = self
             .conn
-            .query_row(
-                "SELECT last_scan_at FROM folders WHERE id = ?1",
-                params![folder_id],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT last_scan_at FROM folders WHERE id = ?1")?
+            .query_row(params![folder_id], |row| row.get(0))
             .optional()?
             .flatten();
         let Some(last_scan) = last_scan else {
@@ -232,10 +252,9 @@ impl Catalog {
     }
 
     pub fn touch_folder_open(&self, folder_id: i64) -> Result<(), CatalogError> {
-        self.conn.execute(
-            "UPDATE folders SET last_opened_at = ?1 WHERE id = ?2",
-            params![now_ms(), folder_id],
-        )?;
+        self.conn
+            .prepare_cached("UPDATE folders SET last_opened_at = ?1 WHERE id = ?2")?
+            .execute(params![now_ms(), folder_id])?;
         Ok(())
     }
 
@@ -308,8 +327,10 @@ impl Catalog {
         let mut existing: HashMap<String, ExistingRow> = HashMap::with_capacity(files.len());
         {
             let mut stmt = tx.prepare(
-                "SELECT id, canonical_path, file_name, file_size, mtime_ns, format, max(missing, (SELECT missing FROM folder_images WHERE folder_id = ?1 AND image_id = images.id)) \
-                 FROM images WHERE id IN (SELECT image_id FROM folder_images WHERE folder_id = ?1)",
+                "SELECT i.id, i.canonical_path, i.file_name, i.file_size, i.mtime_ns, i.format, \
+                 i.missing, fi.missing \
+                 FROM images i JOIN folder_images fi ON fi.image_id = i.id \
+                 WHERE fi.folder_id = ?1",
             )?;
             let rows = stmt.query_map(params![folder_id], |row| {
                 let path: String = row.get(1)?;
@@ -319,7 +340,8 @@ impl Catalog {
                     file_size: row.get(3)?,
                     mtime_ns: row.get(4)?,
                     format: row.get(5)?,
-                    missing: row.get::<_, i64>(6)? != 0,
+                    image_missing: row.get::<_, i64>(6)? != 0,
+                    folder_missing: row.get::<_, i64>(7)? != 0,
                 };
                 Ok((path, state))
             })?;
@@ -383,9 +405,10 @@ impl Catalog {
                 let file_size = i64::try_from(file.size_bytes).unwrap_or(i64::MAX);
                 let format = file.format.as_str();
 
-                let image_id = match existing.get(path) {
+                let (image_id, needs_membership) = match existing.get(path) {
                     Some(current) => {
-                        let changed = current.missing
+                        let changed = current.image_missing
+                            || current.folder_missing
                             || current.file_name != file_name
                             || current.file_size != file_size
                             || current.mtime_ns != file.modified_ns
@@ -400,7 +423,7 @@ impl Catalog {
                             ])?;
                             summary.updated = summary.updated.saturating_add(1);
                         }
-                        current.id
+                        (current.id, current.folder_missing)
                     }
                     None => {
                         let id = insert_stmt.query_row(params![
@@ -413,10 +436,12 @@ impl Catalog {
                             now
                         ], |row| row.get::<_, i64>(0))?;
                         summary.added = summary.added.saturating_add(1);
-                        id
+                        (id, true)
                     }
                 };
-                membership.execute(params![folder_id, image_id])?;
+                if needs_membership {
+                    membership.execute(params![folder_id, image_id])?;
+                }
             }
         }
 
@@ -451,89 +476,126 @@ impl Catalog {
 
     /// Preserve asset identities across successful filesystem renames and moves.
     pub fn remap_path(&mut self, source: &Path, destination: &Path) -> Result<(), CatalogError> {
-        let source_text = path_to_string(source)?;
-        let destination_text = path_to_string(destination)?;
-        if source_text == destination_text {
+        self.remap_paths(&[(source.to_owned(), destination.to_owned())])
+    }
+
+    /// Batch version of [`remap_path`] executing all moves in one transaction
+    /// using index-backed prefix range lookups.
+    pub fn remap_paths(&mut self, moves: &[(PathBuf, PathBuf)]) -> Result<(), CatalogError> {
+        if moves.is_empty() {
             return Ok(());
         }
-        let mut prefix = escape_like(&source_text);
-        prefix.push_str(&escape_like(&std::path::MAIN_SEPARATOR.to_string()));
-        prefix.push('%');
         let tx = self.conn.transaction()?;
-        let paths = |table| -> Result<Vec<(i64, String)>, CatalogError> {
-            let mut stmt = tx.prepare(&format!(
-                "SELECT id, canonical_path FROM {table} WHERE canonical_path = ?1 OR canonical_path LIKE ?2 ESCAPE '\\'"
-            ))?;
-            let rows = stmt.query_map(params![source_text, prefix], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-        };
-        for (id, old) in paths("folders")? {
-            let Ok(relative) = Path::new(&old).strip_prefix(source) else { continue };
-            let new = if relative.as_os_str().is_empty() { destination.to_owned() } else { destination.join(relative) };
-            let new = path_to_string(&new)?;
-            let collision = tx.query_row(
-                "SELECT id FROM folders WHERE canonical_path = ?1 AND id != ?2",
-                params![new, id], |row| row.get::<_, i64>(0),
-            ).optional()?;
-            if let Some(collision) = collision {
-                tx.execute(
-                    "UPDATE folders AS target SET last_opened_at = source.last_opened_at
-                     FROM folders AS source
-                     WHERE target.id = ?1 AND source.id = ?2 AND source.last_opened_at IS NOT NULL
-                       AND (target.last_opened_at IS NULL OR source.last_opened_at > target.last_opened_at)",
-                    params![collision, id],
-                )?;
-                tx.execute(
-                    "INSERT OR IGNORE INTO folder_images (folder_id, image_id, missing)
-                     SELECT ?1, image_id, missing FROM folder_images WHERE folder_id = ?2",
-                    params![collision, id],
-                )?;
-                tx.execute("UPDATE images SET folder_id = ?1 WHERE folder_id = ?2", params![collision, id])?;
-                tx.execute("DELETE FROM folders WHERE id = ?1", [id])?;
+        for (source, destination) in moves {
+            let source_text = path_to_string(source)?;
+            let destination_text = path_to_string(destination)?;
+            if source_text == destination_text {
+                continue;
+            }
+            let (lower, upper) = path_prefix_range(&source_text);
+            let paths = |table| -> Result<Vec<(i64, String)>, CatalogError> {
+                let mut stmt = tx.prepare_cached(&format!(
+                    "SELECT id, canonical_path FROM {table} WHERE canonical_path = ?1 OR (canonical_path >= ?2 AND canonical_path < ?3)"
+                ))?;
+                let rows = stmt.query_map(params![source_text, lower, upper], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            };
+            for (id, old) in paths("folders")? {
+                let Ok(relative) = Path::new(&old).strip_prefix(source) else { continue };
+                let new = if relative.as_os_str().is_empty() { destination.to_owned() } else { destination.join(relative) };
+                let new = path_to_string(&new)?;
+                let collision = tx.prepare_cached(
+                    "SELECT id FROM folders WHERE canonical_path = ?1 AND id != ?2",
+                )?.query_row(params![new, id], |row| row.get::<_, i64>(0)).optional()?;
+                if let Some(collision) = collision {
+                    tx.execute(
+                        "UPDATE folders AS target SET last_opened_at = source.last_opened_at
+                         FROM folders AS source
+                         WHERE target.id = ?1 AND source.id = ?2 AND source.last_opened_at IS NOT NULL
+                           AND (target.last_opened_at IS NULL OR source.last_opened_at > target.last_opened_at)",
+                        params![collision, id],
+                    )?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO folder_images (folder_id, image_id, missing)
+                         SELECT ?1, image_id, missing FROM folder_images WHERE folder_id = ?2",
+                        params![collision, id],
+                    )?;
+                    tx.execute("UPDATE images SET folder_id = ?1 WHERE folder_id = ?2", params![collision, id])?;
+                    tx.execute("DELETE FROM folders WHERE id = ?1", [id])?;
+                } else {
+                    tx.execute("UPDATE folders SET canonical_path = ?1 WHERE id = ?2", params![new, id])?;
+                }
+            }
+            let known_folders: Vec<(i64, PathBuf)> = if self.temporary_file_list {
+                Vec::new()
             } else {
-                tx.execute("UPDATE folders SET canonical_path = ?1 WHERE id = ?2", params![new, id])?;
-            }
-        }
-        for (id, old) in paths("images")? {
-            let Ok(relative) = Path::new(&old).strip_prefix(source) else { continue };
-            let new = if relative.as_os_str().is_empty() { destination.to_owned() } else { destination.join(relative) };
-            let name = new.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-            let format = (Path::new(&old).extension() != new.extension())
-                .then(|| ImageFormat::from_media_path(&new)).flatten()
-                .map(|format| format.as_str().to_owned());
-            let new = path_to_string(&new)?;
-            let collision = tx.query_row(
-                "SELECT id FROM images WHERE canonical_path = ?1 AND id != ?2",
-                params![new, id], |row| row.get::<_, i64>(0),
-            ).optional()?;
-            if let Some(collision) = collision {
-                tx.execute(
-                    "INSERT OR IGNORE INTO folder_images (folder_id, image_id, missing)
-                     SELECT folder_id, ?1, missing FROM folder_images WHERE image_id = ?2",
-                    params![id, collision],
+                let mut stmt = tx.prepare_cached("SELECT id, canonical_path FROM folders")?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, PathBuf::from(row.get::<_, String>(1)?)))
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (id, old) in paths("images")? {
+                let Ok(relative) = Path::new(&old).strip_prefix(source) else { continue };
+                let new_path = if relative.as_os_str().is_empty() { destination.to_owned() } else { destination.join(relative) };
+                let name = new_path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+                let format = (Path::new(&old).extension() != new_path.extension())
+                    .then(|| ImageFormat::from_media_path(&new_path)).flatten()
+                    .map(|format| format.as_str().to_owned());
+                let new = path_to_string(&new_path)?;
+                let collision = tx.prepare_cached(
+                    "SELECT id FROM images WHERE canonical_path = ?1 AND id != ?2",
+                )?.query_row(params![new, id], |row| row.get::<_, i64>(0)).optional()?;
+                if let Some(collision) = collision {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO folder_images (folder_id, image_id, missing)
+                         SELECT folder_id, ?1, missing FROM folder_images WHERE image_id = ?2",
+                        params![id, collision],
+                    )?;
+                    tx.execute("DELETE FROM images WHERE id = ?1", [collision])?;
+                }
+                let best_folder = if self.temporary_file_list {
+                    None
+                } else {
+                    known_folders
+                        .iter()
+                        .filter(|(_, root)| new_path.starts_with(root))
+                        .max_by_key(|(_, root)| root.as_os_str().len())
+                        .map(|(root_id, _)| *root_id)
+                };
+                tx.prepare_cached(
+                    "UPDATE images SET canonical_path = ?1, file_name = ?2, missing = 0,
+                     format = COALESCE(?4, format), folder_id = COALESCE(?5, folder_id) WHERE id = ?3",
+                )?.execute(params![new, name, id, format, best_folder])?;
+                tx.prepare_cached("UPDATE folder_images SET missing = 0 WHERE image_id = ?1")?
+                    .execute([id])?;
+                if self.temporary_file_list { continue; }
+                // Remove memberships for roots that no longer contain the moved asset,
+                // and add memberships for registered roots that now contain it.
+                let mut roots = tx.prepare_cached(
+                    "SELECT folders.id, canonical_path FROM folders
+                     JOIN folder_images ON folder_images.folder_id = folders.id WHERE image_id = ?1",
                 )?;
-                tx.execute("DELETE FROM images WHERE id = ?1", [collision])?;
-            }
-            tx.execute(
-                "UPDATE images SET canonical_path = ?1, file_name = ?2, missing = 0,
-                 format = COALESCE(?4, format) WHERE id = ?3",
-                params![new, name, id, format],
-            )?;
-            tx.execute(
-                "UPDATE folder_images SET missing = 0 WHERE image_id = ?1",
-                [id],
-            )?;
-            if self.temporary_file_list { continue; }
-            // An asset moved outside a root no longer belongs to that root.
-            let mut roots = tx.prepare(
-                "SELECT folders.id, canonical_path FROM folders
-                 JOIN folder_images ON folder_images.folder_id = folders.id WHERE image_id = ?1",
-            )?;
-            let roots = roots.query_map([id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for (root_id, root) in roots {
-                if !Path::new(&new).starts_with(Path::new(&root)) {
-                    tx.execute("DELETE FROM folder_images WHERE folder_id = ?1 AND image_id = ?2", params![root_id, id])?;
+                let existing_roots = roots.query_map([id], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?.collect::<rusqlite::Result<Vec<_>>>()?;
+                drop(roots);
+                for (root_id, root) in existing_roots {
+                    if !new_path.starts_with(Path::new(&root)) {
+                        tx.prepare_cached("DELETE FROM folder_images WHERE folder_id = ?1 AND image_id = ?2")?
+                            .execute(params![root_id, id])?;
+                    }
+                }
+                let mut add_membership = tx.prepare_cached(
+                    "INSERT INTO folder_images (folder_id, image_id, missing) VALUES (?1, ?2, 0)
+                     ON CONFLICT(folder_id, image_id) DO UPDATE SET missing = 0 WHERE missing != 0",
+                )?;
+                for (root_id, root_path) in &known_folders {
+                    if new_path.starts_with(root_path) {
+                        add_membership.execute(params![root_id, id])?;
+                    }
                 }
             }
         }
@@ -563,7 +625,8 @@ impl Catalog {
             SELECT {IMAGE_COLUMNS} FROM images WHERE {predicate} AND id > ?
         ) SELECT {IMAGE_COLUMNS}, needed FROM (
             SELECT {IMAGE_COLUMNS},
-                (CASE WHEN is_video(format) THEN ? ELSE ? END)
+                ((CASE WHEN is_video(format) THEN ? ELSE ? END)
+                    & ~(CASE WHEN NOT is_video(format) AND images.width IS NOT NULL AND images.height IS NOT NULL THEN {SEARCH_FIELD_DIMENSIONS} ELSE 0 END))
                 & ~coalesce((SELECT fields FROM search_metadata WHERE {CURRENT_METADATA}), 0) AS needed
             FROM candidates AS images
         ) WHERE needed != 0 ORDER BY id LIMIT 64");
@@ -574,21 +637,48 @@ impl Catalog {
     }
 
     pub fn save_search_metadata(&self, image: &ImageMeta, fields: i64, data: &SearchMetadata) -> Result<(), CatalogError> {
-        self.conn.execute(&format!(
-            "INSERT INTO search_metadata (image_id, file_size, mtime_ns, fields, tags, note, rating, width, height, duration_ms)
-             SELECT id, file_size, mtime_ns, ?5, ?6, ?7, ?8, ?9, ?10, ?11 FROM images
-             WHERE id = ?1 AND canonical_path = ?2 AND file_size = ?3 AND mtime_ns = ?4
-             ON CONFLICT(image_id) DO UPDATE SET
-             file_size = excluded.file_size, mtime_ns = excluded.mtime_ns, fields = excluded.fields |
-                 CASE WHEN {same_version} THEN search_metadata.fields ELSE 0 END,
-             {columns}",
-            same_version = "search_metadata.file_size = excluded.file_size AND search_metadata.mtime_ns = excluded.mtime_ns",
-            columns = ["tags", "note", "rating", "width", "height", "duration_ms"].into_iter()
-                .map(|col| format!("{col} = coalesce(excluded.{col}, CASE WHEN search_metadata.file_size = excluded.file_size
-                    AND search_metadata.mtime_ns = excluded.mtime_ns THEN search_metadata.{col} END)"))
-                .collect::<Vec<_>>().join(", ")
-        ), params![image.id, image.path.to_string_lossy(), image.size_bytes as i64, image.modified_ns,
-            fields, data.tags, data.note, data.rating, data.width, data.height, data.duration_ms])?;
+        let sql = save_search_metadata_sql();
+        self.conn.prepare_cached(&sql)?.execute(params![
+            image.id,
+            image.path.to_string_lossy(),
+            image.size_bytes as i64,
+            image.modified_ns,
+            fields,
+            data.tags,
+            data.note,
+            data.rating,
+            data.width,
+            data.height,
+            data.duration_ms
+        ])?;
+        Ok(())
+    }
+
+    pub fn save_search_metadata_batch(&mut self, rows: &[(ImageMeta, i64, SearchMetadata)]) -> Result<(), CatalogError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let sql = save_search_metadata_sql();
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(&sql)?;
+            for (image, fields, data) in rows {
+                stmt.execute(params![
+                    image.id,
+                    image.path.to_string_lossy(),
+                    image.size_bytes as i64,
+                    image.modified_ns,
+                    fields,
+                    data.tags,
+                    data.note,
+                    data.rating,
+                    data.width,
+                    data.height,
+                    data.duration_ms
+                ])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -609,7 +699,7 @@ impl Catalog {
         page_params.push(Value::Integer(i64::from(limit)));
         page_params.push(Value::Integer(i64::from(offset)));
 
-        let mut stmt = self.conn.prepare(&sql)?;
+        let mut stmt = self.conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(params_from_iter(page_params.iter()), map_image)?;
         let mut items = Vec::new();
         for row in rows {
@@ -644,26 +734,93 @@ impl Catalog {
     pub fn search_hits(&self, id: i64, filter: &ImageFilter) -> Result<String, CatalogError> {
         let query = SearchQuery::parse(&filter.query);
         let mut lines = Vec::new();
-        for word in &query.keywords {
-            let mut fields = Vec::new();
-            for (label, predicate, mut parameters) in keyword_predicates(&query, word, filter.search_all_text_fields) {
-                parameters.push(Value::Integer(id));
-                let matched = self.conn.prepare_cached(&format!("SELECT EXISTS (SELECT 1 FROM images WHERE ({predicate}) AND id = ?)"))?
-                    .query_row(params_from_iter(parameters), |row| row.get::<_, bool>(0))?;
-                if matched { fields.push(label); }
+        if !query.keywords.is_empty() {
+            let row = self.conn.prepare_cached(
+                "SELECT i.file_name, i.canonical_path, coalesce(m.tags, ''), coalesce(m.note, '')
+                 FROM images i
+                 LEFT JOIN search_metadata m ON m.image_id = i.id AND m.file_size = i.file_size AND m.mtime_ns = i.mtime_ns
+                 WHERE i.id = ?1",
+            )?.query_row(params![id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            }).optional()?;
+            if let Some((file_name, canonical_path, tags, note)) = row {
+                let name_lower = file_name.to_lowercase();
+                let folder_lower = search_folder_name(&canonical_path).to_lowercase();
+                let path_lower = search_path(&canonical_path).to_lowercase();
+                let ext_lower = Path::new(&file_name)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let tags_lower = tags.to_lowercase();
+                let note_lower = note.to_lowercase();
+                for word in &query.keywords {
+                    let word_lower = word.to_lowercase();
+                    let path_needle = search_path(word).to_lowercase();
+                    let mut fields = Vec::new();
+                    for (field, label) in gimage_core::search::TEXT_FIELDS {
+                        if !query.has_field(field, filter.search_all_text_fields) {
+                            continue;
+                        }
+                        let matched = match field {
+                            "name" => name_lower.contains(&word_lower),
+                            "folder" => folder_lower.contains(&word_lower),
+                            "path" => path_lower.contains(&path_needle),
+                            "ext" => ext_lower.contains(&word_lower),
+                            "tag" => tags_lower.contains(&word_lower),
+                            "note" => note_lower.contains(&word_lower),
+                            _ => false,
+                        };
+                        if matched {
+                            fields.push(label);
+                        }
+                    }
+                    if !fields.is_empty() {
+                        lines.push(format!("{word} · {}", fields.join("、")));
+                    }
+                }
             }
-            if !fields.is_empty() { lines.push(format!("{word} · {}", fields.join("、"))); }
         }
-        let conditions: Vec<_> = query.conditions.iter().filter_map(|(range, condition)| {
-            (!matches!(condition, Condition::Fields(_))).then(|| &filter.query[range.clone()])
-        }).collect();
+        let conditions: Vec<_> = query
+            .conditions
+            .iter()
+            .filter(|(_, condition)| !matches!(condition, Condition::Fields(_)))
+            .map(|(range, _)| &filter.query[range.clone()])
+            .collect();
         if !conditions.is_empty() { lines.push(format!("筛选 · {}", conditions.join("　"))); }
         Ok(lines.join("\n"))
     }
 
     pub fn image_at_path(&self, path: &Path) -> Result<Option<ImageMeta>, CatalogError> {
         let sql = format!("SELECT {IMAGE_COLUMNS} FROM images WHERE canonical_path = ?1 AND missing = 0");
-        Ok(self.conn.query_row(&sql, params![path.to_string_lossy()], map_image).optional()?)
+        Ok(self.conn.prepare_cached(&sql)?.query_row(params![path.to_string_lossy()], map_image).optional()?)
+    }
+
+    pub fn image_ids_for_paths(&self, paths: &[PathBuf]) -> Result<HashMap<PathBuf, i64>, CatalogError> {
+        let mut found = HashMap::with_capacity(paths.len());
+        if paths.is_empty() {
+            return Ok(found);
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT canonical_path, id FROM images WHERE canonical_path IN (SELECT value FROM json_each(?1)) AND missing = 0",
+        )?;
+        for chunk in paths.chunks(200) {
+            let names: Vec<_> = chunk.iter().map(|path| path.to_string_lossy()).collect();
+            let json = serde_json::to_string(&names).expect("string lists are JSON serializable");
+            let rows = stmt.query_map(params![json], |row| {
+                Ok((PathBuf::from(row.get::<_, String>(0)?), row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (path, id) = row?;
+                found.insert(path, id);
+            }
+        }
+        Ok(found)
     }
 
     /// Read just the columns needed by conversion, in browser order, without repeated COUNT/OFFSET.
@@ -823,9 +980,10 @@ impl Catalog {
     pub fn update_probe(
         &self, id: i64, path: &Path, version: (u64, SystemTime), info: &ImageInfo,
     ) -> Result<bool, CatalogError> {
-        let updated = self.conn.execute(
+        let updated = self.conn.prepare_cached(
             "UPDATE images SET width = ?1, height = ?2, orientation = ?3, format = ?4,
              missing = 0 WHERE id = ?5 AND canonical_path = ?6 AND file_size = ?7 AND mtime_ns = ?8",
+        )?.execute(
             params![i64::from(info.width), i64::from(info.height), i64::from(info.orientation),
                 info.format.as_str(), id, path_to_string(path)?, i64::try_from(version.0).unwrap_or(i64::MAX),
                 crate::scan::system_time_ns(Some(version.1))],
@@ -833,36 +991,66 @@ impl Catalog {
         Ok(updated != 0)
     }
 
-    pub fn set_favorite(&self, id: i64, favorite: bool) -> Result<(), CatalogError> {
-        self.conn.execute(
-            "UPDATE images SET favorite = ?1 WHERE id = ?2",
-            params![i64::from(favorite), id],
+    /// Update file version and probed dimensions immediately after saving edits in-place.
+    pub fn update_saved_image(
+        &self, id: i64, path: &Path, version: (u64, SystemTime), info: &ImageInfo,
+    ) -> Result<bool, CatalogError> {
+        let updated = self.conn.prepare_cached(
+            "UPDATE images SET file_size = ?1, mtime_ns = ?2, width = ?3, height = ?4,
+             orientation = ?5, format = ?6, missing = 0, indexed_at = ?7
+             WHERE id = ?8 AND canonical_path = ?9",
+        )?.execute(
+            params![
+                i64::try_from(version.0).unwrap_or(i64::MAX),
+                crate::scan::system_time_ns(Some(version.1)),
+                i64::from(info.width),
+                i64::from(info.height),
+                i64::from(info.orientation),
+                info.format.as_str(),
+                now_ms(),
+                id,
+                path_to_string(path)?,
+            ],
         )?;
+        if updated != 0 {
+            self.conn
+                .prepare_cached("UPDATE folder_images SET missing = 0 WHERE image_id = ?1")?
+                .execute(params![id])?;
+        }
+        Ok(updated != 0)
+    }
+
+    pub fn set_favorite(&self, id: i64, favorite: bool) -> Result<(), CatalogError> {
+        self.conn
+            .prepare_cached("UPDATE images SET favorite = ?1 WHERE id = ?2")?
+            .execute(params![i64::from(favorite), id])?;
         Ok(())
     }
 
     pub fn set_missing(&self, id: i64, missing: bool) -> Result<(), CatalogError> {
-        self.conn.execute(
-            "UPDATE images SET missing = ?1 WHERE id = ?2",
-            params![i64::from(missing), id],
-        )?;
+        let flag = i64::from(missing);
+        self.conn
+            .prepare_cached("UPDATE images SET missing = ?1 WHERE id = ?2")?
+            .execute(params![flag, id])?;
+        self.conn
+            .prepare_cached("UPDATE folder_images SET missing = ?1 WHERE image_id = ?2")?
+            .execute(params![flag, id])?;
         Ok(())
     }
 
     pub fn load_edit_session(&self, id: i64) -> Result<EditSession, CatalogError> {
         let row = self
             .conn
-            .query_row(
+            .prepare_cached(
                 "SELECT params_json, version, updated_at FROM edit_sessions WHERE image_id = ?1",
-                params![id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                },
-            )
+            )?
+            .query_row(params![id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
             .optional()?;
         let Some((json, version, updated_at)) = row else {
             return Ok(EditSession::new());
@@ -881,20 +1069,21 @@ impl Catalog {
         revision: u32,
     ) -> Result<(), CatalogError> {
         let json = params.normalized().to_json();
-        self.conn.execute(
+        self.conn.prepare_cached(
             "INSERT INTO edit_sessions (image_id, params_json, version, updated_at) \
              VALUES (?1, ?2, ?3, ?4) \
              ON CONFLICT(image_id) DO UPDATE SET \
                  params_json = excluded.params_json, \
                  version = excluded.version, \
                  updated_at = excluded.updated_at",
-            params![id, json, i64::from(revision), now_ms()],
-        )?;
+        )?.execute(params![id, json, i64::from(revision), now_ms()])?;
         Ok(())
     }
 
     pub fn clear_edit_session(&self, id: i64) -> Result<(), CatalogError> {
-        self.conn.execute("DELETE FROM edit_sessions WHERE image_id = ?1", [id])?;
+        self.conn
+            .prepare_cached("DELETE FROM edit_sessions WHERE image_id = ?1")?
+            .execute([id])?;
         Ok(())
     }
 
@@ -945,7 +1134,8 @@ impl Catalog {
         let sql = format!("SELECT COUNT(*) FROM images WHERE {predicate}");
         let count: i64 = self
             .conn
-            .query_row(&sql, params_from_iter(params.iter()), |row| row.get(0))?;
+            .prepare_cached(&sql)?
+            .query_row(params_from_iter(params.iter()), |row| row.get(0))?;
         Ok(count.max(0) as u64)
     }
 }
@@ -957,10 +1147,43 @@ struct ExistingRow {
     file_size: i64,
     mtime_ns: i64,
     format: String,
-    missing: bool,
+    image_missing: bool,
+    folder_missing: bool,
 }
 
-fn configure(conn: &Connection) -> Result<(), CatalogError> {
+fn path_prefix_range(source: &str) -> (String, String) {
+    let sep = std::path::MAIN_SEPARATOR;
+    let next_sep = char::from_u32(sep as u32 + 1).expect("path separator has a Unicode successor");
+    let mut lower = source.to_owned();
+    if !lower.ends_with(sep) {
+        lower.push(sep);
+    }
+    let mut upper = source.to_owned();
+    if upper.ends_with(sep) {
+        upper.pop();
+    }
+    upper.push(next_sep);
+    (lower, upper)
+}
+
+fn save_search_metadata_sql() -> String {
+    format!(
+        "INSERT INTO search_metadata (image_id, file_size, mtime_ns, fields, tags, note, rating, width, height, duration_ms)
+         SELECT id, file_size, mtime_ns, ?5, ?6, ?7, ?8, ?9, ?10, ?11 FROM images
+         WHERE id = ?1 AND canonical_path = ?2 AND file_size = ?3 AND mtime_ns = ?4
+         ON CONFLICT(image_id) DO UPDATE SET
+         file_size = excluded.file_size, mtime_ns = excluded.mtime_ns, fields = excluded.fields |
+             CASE WHEN {same_version} THEN search_metadata.fields ELSE 0 END,
+         {columns}",
+        same_version = "search_metadata.file_size = excluded.file_size AND search_metadata.mtime_ns = excluded.mtime_ns",
+        columns = ["tags", "note", "rating", "width", "height", "duration_ms"].into_iter()
+            .map(|col| format!("{col} = coalesce(excluded.{col}, CASE WHEN search_metadata.file_size = excluded.file_size
+                AND search_metadata.mtime_ns = excluded.mtime_ns THEN search_metadata.{col} END)"))
+            .collect::<Vec<_>>().join(", ")
+    )
+}
+
+fn register_functions(conn: &Connection) -> Result<(), CatalogError> {
     use rusqlite::functions::FunctionFlags;
     conn.create_scalar_function(
         "file_extension", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
@@ -980,6 +1203,11 @@ fn configure(conn: &Connection) -> Result<(), CatalogError> {
     }
     conn.create_scalar_function("is_video", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |context| Ok(decode_format(&context.get::<String>(0)?).is_video()))?;
+    Ok(())
+}
+
+fn configure(conn: &Connection) -> Result<(), CatalogError> {
+    register_functions(conn)?;
     // WAL keeps reads cheap while the background scanner writes. In-memory
     // databases answer "memory" here, which is fine.
     conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
@@ -992,6 +1220,17 @@ fn configure(conn: &Connection) -> Result<(), CatalogError> {
     Ok(())
 }
 
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, CatalogError> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)?.eq_ignore_ascii_case(column) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn migrate(conn: &mut Connection) -> Result<(), CatalogError> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version > SCHEMA_VERSION {
@@ -1002,18 +1241,30 @@ fn migrate(conn: &mut Connection) -> Result<(), CatalogError> {
     if version == SCHEMA_VERSION {
         return Ok(());
     }
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(CatalogError::Migration(format!(
+            "数据库结构版本 {version} 高于本程序支持的版本 {SCHEMA_VERSION}"
+        )));
+    }
+    if version == SCHEMA_VERSION {
+        return Ok(());
+    }
     tx.execute_batch(SCHEMA_SQL)?;
     if version < 2 {
         tx.execute_batch(FOLDER_MEMBERSHIP_SQL)?;
     }
-    if version < 3 {
+    if version < 3 && !has_column(&tx, "folders", "last_opened_at")? {
         tx.execute_batch("ALTER TABLE folders ADD COLUMN last_opened_at INTEGER;
              UPDATE folders SET last_opened_at = last_scan_at;")?;
     }
     tx.execute_batch(SEARCH_METADATA_SQL)?;
     if version == 4 {
         tx.execute("UPDATE search_metadata SET fields = fields & ~1, rating = NULL", [])?;
+    }
+    if version < 6 {
+        tx.execute_batch(V6_INDEXES_SQL)?;
     }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
@@ -1129,14 +1380,8 @@ fn keyword_predicates(query: &SearchQuery, word: &str, all: bool) -> Vec<(&'stat
         if !query.has_field(field, all) { return None; }
         let value = if field == "path" { search_path(word) } else { word.to_owned() };
         let pattern = Value::Text(format!("%{}%", escape_like(&value.to_lowercase())));
-        let mut args = vec![pattern.clone()];
-        let mut predicate = format!("search_lower({expression}) LIKE ? ESCAPE '\\'");
-        if field == "tag" {
-            predicate.push_str(" OR EXISTS (SELECT 1 FROM image_tags JOIN tags ON tags.id = tag_id
-                WHERE image_id = images.id AND search_lower(tags.name) LIKE ? ESCAPE '\\')");
-            args.push(pattern);
-        }
-        Some((label, format!("({predicate})"), args))
+        let predicate = format!("search_lower({expression}) LIKE ? ESCAPE '\\'");
+        Some((label, format!("({predicate})"), vec![pattern]))
     }).collect()
 }
 
@@ -1203,8 +1448,16 @@ fn filter_predicate(folder_id: i64, filter: &ImageFilter) -> (String, Vec<Value>
     )];
     let mut params = vec![Value::Integer(folder_id)];
     if let Some(depth) = filter.max_directory_depth {
-        let relative = r"ltrim(substr(images.canonical_path, length((SELECT canonical_path FROM folders WHERE id = ?1)) + 1), '/\')";
-        clauses.push(format!("length({relative}) - length(replace(replace({relative}, '/', ''), char(92), '')) <= ?"));
+        #[cfg(windows)]
+        {
+            let relative = r"ltrim(substr(images.canonical_path, length((SELECT canonical_path FROM folders WHERE id = ?1)) + 1), '/\')";
+            clauses.push(format!("length({relative}) - length(replace(replace({relative}, '/', ''), char(92), '')) <= ?"));
+        }
+        #[cfg(not(windows))]
+        {
+            let relative = "ltrim(substr(images.canonical_path, length((SELECT canonical_path FROM folders WHERE id = ?1)) + 1), '/')";
+            clauses.push(format!("length({relative}) - length(replace({relative}, '/', '')) <= ?"));
+        }
         params.push(Value::Integer(i64::from(depth)));
     }
 
@@ -1227,12 +1480,7 @@ fn filter_predicate(folder_id: i64, filter: &ImageFilter) -> (String, Vec<Value>
     let text = filter.query.trim();
     if !text.is_empty() {
         let query = SearchQuery::parse(text);
-        if !filter.search_all_text_fields && query.conditions.is_empty() {
-            clauses.push("search_lower(file_name) LIKE ? ESCAPE '\\'".into());
-            params.push(Value::Text(format!("%{}%", escape_like(&text.to_lowercase()))));
-        } else {
-            append_search(query, filter.search_all_text_fields, &mut clauses, &mut params);
-        }
+        append_search(query, filter.search_all_text_fields, &mut clauses, &mut params);
     }
 
     if !filter.formats.is_empty() {
@@ -2367,5 +2615,106 @@ mod tests {
             .len(),
             3
         );
+    }
+
+    #[test]
+    fn update_saved_image_refreshes_metadata_and_clears_missing() {
+        let (tmp, mut catalog) = new_catalog();
+        let root = tmp.path().join("edit_root");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("photo.png");
+        write_file(&file, 100);
+        let canonical = file.canonicalize().unwrap();
+        let (folder_id, _) = index_folder(&mut catalog, &root);
+        let img = catalog.image_at_path(&canonical).unwrap().unwrap();
+        catalog.set_missing(img.id, true).unwrap();
+
+        let new_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let info = gimage_core::ImageInfo {
+            width: 640,
+            height: 480,
+            orientation: 1,
+            has_alpha: true,
+            format: ImageFormat::Png,
+            animated: false,
+            frames: 1,
+        };
+        assert!(
+            catalog
+                .update_saved_image(img.id, &canonical, (2048, new_time), &info)
+                .unwrap()
+        );
+        let updated = catalog.image_at_path(&canonical).unwrap().unwrap();
+        assert_eq!(updated.size_bytes, 2048);
+        assert_eq!(updated.width, Some(640));
+        assert_eq!(updated.height, Some(480));
+        assert!(!updated.missing);
+        assert_eq!(
+            catalog
+                .count_images(folder_id, &ImageFilter::default())
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn remap_paths_updates_folder_membership_across_directories() {
+        let (tmp, mut catalog) = new_catalog();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let old = a.join("pic.png");
+        write_file(&old, 12);
+        let old_canonical = old.canonicalize().unwrap();
+        let (folder_a, _) = index_folder(&mut catalog, &a);
+        let (folder_b, _) = index_folder(&mut catalog, &b);
+        let id = catalog.image_at_path(&old_canonical).unwrap().unwrap().id;
+        catalog.set_favorite(id, true).unwrap();
+
+        let moved = b.join("moved.png");
+        fs::rename(&old, &moved).unwrap();
+        let moved_canonical = moved.canonicalize().unwrap();
+        catalog
+            .remap_paths(&[(old_canonical, moved_canonical.clone())])
+            .unwrap();
+
+        assert_eq!(
+            catalog
+                .count_images(folder_a, &ImageFilter::default())
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            catalog
+                .count_images(folder_b, &ImageFilter::default())
+                .unwrap(),
+            1
+        );
+        let reloaded = catalog.image_at_path(&moved_canonical).unwrap().unwrap();
+        assert_eq!(reloaded.id, id);
+        assert!(reloaded.favorite);
+    }
+
+    #[test]
+    fn wal_reader_observes_committed_writes_without_blocking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("wal.sqlite3");
+        let mut writer = Catalog::open(&db).unwrap();
+        let reader = Catalog::open_reader(&db).unwrap();
+        let root = tmp.path().join("photos");
+        fs::create_dir_all(&root).unwrap();
+        let shot = root.join("shot.jpg");
+        write_file(&shot, 42);
+        let shot_canonical = shot.canonicalize().unwrap();
+        let (folder_id, _) = index_folder(&mut writer, &root);
+
+        assert_eq!(
+            reader
+                .count_images(folder_id, &ImageFilter::default())
+                .unwrap(),
+            1
+        );
+        assert!(reader.image_at_path(&shot_canonical).unwrap().is_some());
     }
 }

@@ -44,7 +44,7 @@ impl UiState {
     }
 
     pub(super) fn settings_apply(&mut self) {
-        let Some(app) = self.app() else { return };
+        let app = self.app();
         let draft = self
             .settings_window
             .as_ref()
@@ -79,20 +79,22 @@ impl UiState {
         .map(|position| position.clamp(0, 2) as u8);
         settings.explorer_menu_enabled = draft.get_settings_explorer_menu();
         let settings = settings.normalized();
-        let update_explorer_menu =
-            cfg!(windows) && (settings.explorer_menu_enabled || previous.explorer_menu_enabled);
-        if update_explorer_menu {
-            if let Err(error) =
+        let update_explorer_menu = cfg!(windows)
+            && (settings.explorer_menu_enabled != previous.explorer_menu_enabled
+                || (settings.explorer_menu_enabled
+                    && settings.file_menu_positions != previous.file_menu_positions));
+        if update_explorer_menu
+            && let Err(error) =
                 crate::native::explorer_menu(settings.explorer_menu_enabled, settings.file_menu_positions)
-            {
-                tracing::warn!(%error, "could not update Explorer context menu");
-                let _ = crate::native::explorer_menu(
-                    previous.explorer_menu_enabled,
-                    previous.file_menu_positions,
-                );
-                self.toast(format!("无法更新资源管理器菜单：{error}"), true);
-                return;
-            }
+        {
+            tracing::warn!(%error, "could not update Explorer context menu");
+            let _ = crate::native::explorer_menu(
+                previous.explorer_menu_enabled,
+                previous.file_menu_positions,
+            );
+            Self::fill_settings(&draft, &previous);
+            self.update_toast(format!("无法更新资源管理器菜单：{error}"), true);
+            return;
         }
         if let Err(error) = settings.save(&gimage_core::paths::settings_path()) {
             if update_explorer_menu {
@@ -101,9 +103,8 @@ impl UiState {
                     previous.file_menu_positions,
                 );
             }
-            app.set_toast_message(format!("保存设置失败：{error}").into());
-            app.set_toast_error(true);
-            self.toast_until = Some(Instant::now() + Duration::from_secs(5));
+            Self::fill_settings(&draft, &previous);
+            self.update_toast(format!("保存设置失败：{error}"), true);
             return;
         }
         self.core.update_settings(settings.clone());
@@ -124,9 +125,6 @@ impl UiState {
         if settings.disk_cache_mb != previous.disk_cache_mb {
             self.maintain_cache(false);
         }
-        app.set_toast_message("设置已保存".into());
-        app.set_toast_error(false);
-        self.toast_until = Some(Instant::now() + Duration::from_secs(4));
         if !settings.clipboard_path_previews {
             self.clear_clipboard_previews();
         }
@@ -140,12 +138,7 @@ impl UiState {
         } else if settings.effective_scan_depth() != previous.effective_scan_depth() {
             self.query_view();
         }
-        if let Some(window) = &self.settings_window {
-            let _ = window.hide();
-        }
-        let app = self.ui.global::<App>();
-        app.set_confirm_in_settings(false);
-        app.set_toast_in_settings(false);
+        self.sync_settings_window();
     }
 
     fn refresh_settings_stats(&mut self) {
@@ -155,8 +148,7 @@ impl UiState {
             .spawn(move || {
                 let cache = actions::cache_stats_text(&core);
                 let stats = core
-                    .catalog
-                    .lock()
+                    .read_catalog()
                     .db_stats()
                     .map(|stats| {
                         format!(
@@ -296,6 +288,7 @@ impl UiState {
             ($($get:ident => $set:ident),* $(,)?) => { $(settings.$set(source.$get());)* };
         }
         sync!(
+            get_native_window_icon => set_native_window_icon,
             get_libraries => set_libraries,
             get_watch_directories => set_watch_directories,
             get_cache_stats => set_cache_stats,

@@ -4,6 +4,12 @@ use gimage_core::settings::ExternalDropAction;
 use crate::folder_watch::FolderChanges;
 use crate::file_history::{Direction, Entry as FileHistoryEntry, History, Replay};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const MAX_HISTORY_ENTRIES: usize = 64;
+const MAX_TEMPORARY_HISTORY_CATALOGS: usize = 2;
+const MAX_TREE_DEPTH: i32 = 64;
+const MAX_EXPAND_ALL_FOLDERS: usize = 4096;
 
 #[derive(Default)]
 pub(super) struct LibraryState {
@@ -15,7 +21,7 @@ pub(super) struct LibraryState {
     tree_rows: Vec<LibraryRow>,
     tree_model: Rc<VecModel<LibraryRow>>,
     tree_serial: u64,
-    group_serial: u64,
+    group_serial: Arc<AtomicU64>,
     expand_all: bool,
     tree_jobs: Option<crossbeam_channel::Sender<TreeRequest>>,
     tree_changes: FolderChanges,
@@ -46,7 +52,7 @@ struct FolderVisit {
 enum BrowserSource {
     Library,
     Inbox,
-    Temporary(crate::core::FolderSession),
+    Temporary(Box<crate::core::FolderSession>),
 }
 
 impl FolderVisit {
@@ -72,7 +78,33 @@ impl LibraryState {
     fn push_visit(&mut self, visit: FolderVisit) {
         self.history.truncate(self.position + 1);
         self.history.push(visit);
-        self.position = self.history.len() - 1;
+        if self.history.len() > MAX_HISTORY_ENTRIES {
+            let overflow = self.history.len() - MAX_HISTORY_ENTRIES;
+            self.history.drain(..overflow);
+        }
+        // Keep at most a couple of in-memory temporary catalogs alive in history
+        // so repeated drag-and-drop sessions cannot accumulate unbounded RAM.
+        let mut temp_seen = 0usize;
+        let mut removed_before = 0usize;
+        let mut keep = vec![true; self.history.len()];
+        for (index, entry) in self.history.iter().enumerate().rev() {
+            if matches!(entry.source, BrowserSource::Temporary(_)) {
+                temp_seen += 1;
+                if temp_seen > MAX_TEMPORARY_HISTORY_CATALOGS {
+                    keep[index] = false;
+                    removed_before += 1;
+                }
+            }
+        }
+        if removed_before > 0 {
+            let mut idx = 0;
+            self.history.retain(|_| {
+                let retain = keep[idx];
+                idx += 1;
+                retain
+            });
+        }
+        self.position = self.history.len().saturating_sub(1);
     }
 
     fn visit(&mut self, path: &Path, new_root: bool) {
@@ -164,45 +196,79 @@ fn row(
 }
 
 fn push_tree(
-    path: &Path,
-    depth: i32,
+    root: &Path,
     expanded: &HashSet<PathBuf>,
     settings: &Settings,
     paths: &mut Vec<PathBuf>,
     rows: &mut Vec<LibraryRow>,
     cache: &mut TreeCache,
 ) {
-    let open = expanded.contains(path);
-    let node = cache.entry(path.to_owned()).or_default();
-    let mut children = if open {
-        node.children.get_or_insert_with(|| crate::util::child_directories(path, settings.include_hidden)).clone()
-    } else {
-        Vec::new()
-    };
-    let has_children = if open {
-        node.has_children = Some(!children.is_empty());
-        !children.is_empty()
-    } else {
-        *node.has_children.get_or_insert_with(|| crate::util::has_child_directories(path, settings.include_hidden))
-    };
-    paths.push(path.to_owned());
-    rows.push(row(
-        path,
-        depth,
-        open && has_children,
-        has_children,
-        settings,
-    ));
-    crate::util::sort_directories(&mut children, settings.folder_sorts.get(path).copied().unwrap_or_default());
-    for child in children {
-        push_tree(&child, depth + 1, expanded, settings, paths, rows, cache);
+    let mut stack: Vec<(PathBuf, i32)> = vec![(root.to_owned(), 0)];
+    while let Some((path, depth)) = stack.pop() {
+        let open = depth < MAX_TREE_DEPTH && expanded.contains(&path);
+        let node = cache.entry(path.clone()).or_default();
+        let mut children = if open {
+            node.children
+                .get_or_insert_with(|| crate::util::child_directories(&path, settings.include_hidden))
+                .clone()
+        } else {
+            Vec::new()
+        };
+        let has_children = if open {
+            node.has_children = Some(!children.is_empty());
+            !children.is_empty()
+        } else {
+            *node
+                .has_children
+                .get_or_insert_with(|| crate::util::has_child_directories(&path, settings.include_hidden))
+        };
+        rows.push(row(&path, depth, open && has_children, has_children, settings));
+        let sort = settings.folder_sorts.get(&path).copied().unwrap_or_default();
+        paths.push(path);
+        if open && !children.is_empty() {
+            crate::util::sort_directories(&mut children, sort);
+            for child in children.into_iter().rev() {
+                stack.push((child, depth + 1));
+            }
+        }
     }
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches([' ', '.']);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 fn valid_leaf_name(name: &str) -> Result<&str, String> {
     let name = name.trim();
     if name.is_empty()
         || name.ends_with('.')
+        || is_windows_reserved_name(name)
         || name.chars().any(|ch| {
             ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
         })
@@ -276,7 +342,7 @@ impl UiState {
                         paths.push(pin);
                     }
                     for root in roots {
-                        push_tree(&root, 0, &request.expanded, &request.settings, &mut paths, &mut rows, &mut cache);
+                        push_tree(&root, &request.expanded, &request.settings, &mut paths, &mut rows, &mut cache);
                     }
                     let libraries = request.settings.library_roots.iter()
                         .map(|path| row(path, 0, false, false, &request.settings)).collect();
@@ -431,14 +497,13 @@ impl UiState {
         if reveal {
             self.rebuild_library();
         }
-        if let Some(app) = self.app() {
-            if self.core.settings.read().library_roots.iter().any(|root| path.starts_with(root)) {
-                app.set_tree_focus(display_path(path).into());
-            }
-            if let Some(index) = self.library.tree_rows.iter().position(|row| !row.shortcut && row.path == display_path(path)) {
-                app.set_tree_index(index as i32);
-                app.set_tree_reveal_request(app.get_tree_reveal_request().wrapping_add(1));
-            }
+        let app = self.app();
+        if self.core.settings.read().library_roots.iter().any(|root| path.starts_with(root)) {
+            app.set_tree_focus(display_path(path).into());
+        }
+        if let Some(index) = self.library.tree_rows.iter().position(|row| !row.shortcut && row.path == display_path(path)) {
+            app.set_tree_index(index as i32);
+            app.set_tree_reveal_request(app.get_tree_reveal_request().wrapping_add(1));
         }
     }
 
@@ -452,7 +517,11 @@ impl UiState {
     }
 
     pub(super) fn record_temporary_folder(&mut self, session: &crate::core::FolderSession) {
-        self.library.visit_source(&session.path, session.path.clone(), BrowserSource::Temporary(session.clone()));
+        self.library.visit_source(
+            &session.path,
+            session.path.clone(),
+            BrowserSource::Temporary(Box::new(session.clone())),
+        );
     }
 
     pub(super) fn record_inbox_folder(&mut self, path: &Path, root: &Path, position: Option<usize>) {
@@ -501,7 +570,7 @@ impl UiState {
 
     fn show_history_preview(&mut self, path: &Path) {
         let id = self.core.current_session().and_then(|session| {
-            self.core.catalog_for(&session).image_at_path(path).ok().flatten()
+            self.core.read_catalog_for(&session).image_at_path(path).ok().flatten()
         }).filter(|meta| !meta.missing && path.is_file()).map(|meta| meta.id);
         if let Some(id) = id {
             self.open_preview(id);
@@ -560,7 +629,7 @@ impl UiState {
             BrowserSource::Temporary(session) => {
                 self.drop_request = self.drop_request.wrapping_add(1);
                 self.library.position = position;
-                self.show_temporary_browser(session, Vec::new(), false);
+                self.show_temporary_browser(*session, Vec::new(), false);
                 self.reload_view();
                 self.show_current_history_preview();
             }
@@ -595,7 +664,7 @@ impl UiState {
                 }
             }
             "collapse" => {
-                self.library.group_serial = self.library.group_serial.wrapping_add(1);
+                self.library.group_serial.fetch_add(1, Ordering::AcqRel);
                 self.library.expand_all = false;
                 self.library.expanded.clear();
                 self.rebuild_library();
@@ -628,11 +697,7 @@ impl UiState {
                     self.close_browser_preview();
                 }
             }
-            "rename" => {
-                if let Some(app) = self.app() {
-                    app.set_tree_rename(display.into());
-                }
-            }
+            "rename" => self.app().set_tree_rename(display.into()),
             "up" | "down" => {
                 let app = self.ui.global::<App>();
                 let index = usize::try_from(app.get_tree_index()).unwrap_or(0);
@@ -657,7 +722,7 @@ impl UiState {
                 }
             }
             "collapse" => {
-                self.library.group_serial = self.library.group_serial.wrapping_add(1);
+                self.library.group_serial.fetch_add(1, Ordering::AcqRel);
                 self.library.expanded.remove(&path);
                 self.rebuild_library();
             }
@@ -665,7 +730,7 @@ impl UiState {
                 if !self.library.tree_rows.iter().any(|row| row.path == display && row.has_children) {
                     return;
                 }
-                self.library.group_serial = self.library.group_serial.wrapping_add(1);
+                self.library.group_serial.fetch_add(1, Ordering::AcqRel);
                 if action == "toggle" && self.library.expanded.remove(&path) {
                     self.rebuild_library();
                 } else if self.library.expanded.insert(path.clone()) {
@@ -711,12 +776,26 @@ impl UiState {
         self.refresh();
     }
 
-    pub(super) fn remap_library_paths(&mut self, path: &Path, destination: &Path, preserve_inbox: bool) {
-        let remap = |item: &Path| remap_under(item, path, destination);
+    pub(super) fn remap_library_paths_batch(&mut self, moves: &[(PathBuf, PathBuf)], preserve_inbox: bool) {
+        if moves.is_empty() {
+            return;
+        }
+        let remap = |item: &Path| -> Option<PathBuf> {
+            let mut current = item.to_owned();
+            let mut changed = false;
+            for (old, new) in moves {
+                if let Some(mapped) = remap_under(&current, old, new) {
+                    current = mapped;
+                    changed = true;
+                }
+            }
+            changed.then_some(current)
+        };
         for draft in self.drafts.values_mut().chain(std::iter::once(&mut self.edit)) {
             if let Some(new) = remap(&draft.path) { draft.path = new; }
         }
-        if path.parent() == destination.parent() {
+        let has_in_place_rename = moves.iter().any(|(old, new)| old.parent() == new.parent());
+        if has_in_place_rename {
             let app = self.ui.global::<App>();
             let focus = app.get_tree_focus();
             let mut changed = false;
@@ -736,7 +815,8 @@ impl UiState {
                 self.library.tree_model.set_vec(self.library.tree_rows.clone());
             }
         }
-        let mut settings = self.core.settings_snapshot();
+        let previous = self.core.settings_snapshot();
+        let mut settings = previous.clone();
         for root in &mut settings.library_roots {
             if let Some(new) = remap(root) {
                 *root = new;
@@ -795,8 +875,8 @@ impl UiState {
             .map(|(dir, file)| (remap(&dir).unwrap_or(dir), remap(&file).unwrap_or(file)))
             .collect();
         settings.folder_cover_paths.retain(|dir, cover| cover.parent() == Some(dir.as_path()));
-        if settings != self.core.settings_snapshot() {
-            let watch_changed = settings.watch_directories != self.core.settings_snapshot().watch_directories;
+        if settings != previous {
+            let watch_changed = settings.watch_directories != previous.watch_directories;
             if self.save_libraries(settings) && watch_changed {
                 self.configure_inbox();
             }
@@ -938,8 +1018,8 @@ impl UiState {
     }
 
     fn toggle_directory_group(&mut self, path: &Path, all: bool) {
-        self.library.group_serial = self.library.group_serial.wrapping_add(1);
-        let serial = self.library.group_serial;
+        let serial = self.library.group_serial.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let active_serial = Arc::clone(&self.library.group_serial);
         let core = Arc::clone(&self.core);
         let settings = core.settings_snapshot();
         let path = path.to_owned();
@@ -953,14 +1033,22 @@ impl UiState {
             let mut branches = Vec::new();
             let mut visited = HashSet::new();
             while let Some(path) = candidates.pop() {
+                if active_serial.load(Ordering::Acquire) != serial {
+                    return;
+                }
                 if !visited.insert(path.clone()) { continue; }
                 let children = crate::util::child_directories(&path, settings.include_hidden);
                 if !children.is_empty() {
                     branches.push(path);
+                    if branches.len() >= MAX_EXPAND_ALL_FOLDERS {
+                        break;
+                    }
                     if all { candidates.extend(children); }
                 }
             }
-            core.emit(AppEvent::TreeBranchesReady { serial, branches });
+            if active_serial.load(Ordering::Acquire) == serial {
+                core.emit(AppEvent::TreeBranchesReady { serial, branches });
+            }
         });
         if let Err(error) = started {
             self.toast(format!("无法读取子目录：{error}"), true);
@@ -968,7 +1056,7 @@ impl UiState {
     }
 
     pub(super) fn finish_tree_group(&mut self, serial: u64, branches: Vec<PathBuf>) {
-        if serial != self.library.group_serial { return; }
+        if serial != self.library.group_serial.load(Ordering::Acquire) { return; }
         let roots = self.core.settings_snapshot().library_roots;
         let branches = branches.into_iter().filter(|path| roots.iter().any(|root| path.starts_with(root)));
         let branches: Vec<_> = branches.collect();
@@ -1025,14 +1113,13 @@ impl UiState {
             return;
         }
         let name = actions::folder_display_name(Path::new(&path));
-        let app = self.ui.global::<App>();
-        app.set_confirm_title("移出资源库".into());
-        app.set_confirm_body(format!("将「{name}」从资源库列表中移出？\n不会删除磁盘上的任何文件。").into());
-        app.set_confirm_label("移出".into());
-        app.set_confirm_danger(false);
-        app.set_confirm_discard(false);
-        app.set_confirm_open(true);
-        self.pending_confirm = Some(PendingConfirm::RemoveLibrary(path));
+        self.open_confirm(
+            PendingConfirm::RemoveLibrary(path),
+            "移出资源库",
+            format!("将「{name}」从资源库列表中移出？\n不会删除磁盘上的任何文件。"),
+            "移出",
+            false,
+        );
         self.sync_settings_window();
     }
 
@@ -1040,17 +1127,18 @@ impl UiState {
         if paths.is_empty() || self.pending_confirm.is_some() {
             return;
         }
-        let app = self.ui.global::<App>();
-        app.set_confirm_title("移到回收站".into());
         let mut names: Vec<_> = paths.iter().map(|path| file_name_of(path)).collect();
         names.sort();
         let suffix = if names.len() > 3 { " 等" } else { "" };
         let preview = names.iter().take(3).cloned().collect::<Vec<_>>().join("、");
-        app.set_confirm_body(format!("将 {} 个项目移到回收站？\n{preview}{suffix}", paths.len()).into());
-        app.set_confirm_label("移到回收站".into());
-        app.set_confirm_danger(true);
-        app.set_confirm_open(true);
-        self.pending_confirm = Some(PendingConfirm::Recycle(paths));
+        let count = paths.len();
+        self.open_confirm(
+            PendingConfirm::Recycle(paths),
+            "移到回收站",
+            format!("将 {count} 个项目移到回收站？\n{preview}{suffix}"),
+            "移到回收站",
+            true,
+        );
     }
 
     pub(super) fn set_asset_visibility(&mut self, path: PathBuf) {
@@ -1094,7 +1182,7 @@ impl UiState {
             let Some(session) = self.core.current_session() else { return Vec::new(); };
             let mut filter = session.filter.clone();
             filter.include_missing = false;
-            let mut paths = self.core.catalog_for(&session).selected_paths(session.id, &filter, &ids).unwrap_or_else(|error| {
+            let mut paths = self.core.read_catalog_for(&session).selected_paths(session.id, &filter, &ids).unwrap_or_else(|error| {
                 tracing::warn!(%error, "could not resolve selected paths");
                 Vec::new()
             });
@@ -1318,20 +1406,44 @@ impl UiState {
                                 result
                             }
                         };
-                        for (old, new) in &result.moves {
-                            changes.merge(FolderChanges::path(old.clone()));
-                            changes.merge(FolderChanges::path(new.clone()));
-                            let permanent = actions::remap_indexed_path(&core, old, new);
+                        if !result.moves.is_empty() {
+                            for (old, new) in &result.moves {
+                                changes.merge(FolderChanges::path(old.clone()));
+                                changes.merge(FolderChanges::path(new.clone()));
+                            }
+                            let permanent = actions::remap_indexed_paths(&core, &result.moves);
                             let temporary = job.temporary_catalog.as_ref()
-                                .map(|catalog| catalog.lock().remap_path(old, new)).transpose();
+                                .map(|catalog| catalog.lock().remap_paths(&result.moves)).transpose();
                             if let Err(error) = permanent.and(temporary) {
                                 result.error = Some(format!("文件位置已变更，但索引更新失败：{error}"));
                             }
                         }
+                        let replayed_assets = if replay.is_some() && !result.moves.is_empty() {
+                            let watches = core.settings_snapshot().watch_directories;
+                            result
+                                .moves
+                                .iter()
+                                .filter_map(|(_, dest)| {
+                                    let config = watches
+                                        .iter()
+                                        .filter(|config| crate::intake_watch::in_scope(config, dest))
+                                        .max_by_key(|config| config.path.components().count())?;
+                                    let version = crate::intake_watch::ready_version(dest)?;
+                                    Some(crate::intake_watch::Asset {
+                                        path: dest.clone(),
+                                        source: config.path.clone(),
+                                        version,
+                                    })
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                         let entry = created.map(FileHistoryEntry::created)
                             .unwrap_or_else(|| FileHistoryEntry::transfer(action, &result));
                         core.emit(AppEvent::FileOperationFinished {
                             generation: job.generation, result, changes, intake, entry, replay,
+                            replayed_assets,
                         });
                     }
                 });
@@ -1376,15 +1488,16 @@ impl UiState {
         }
         if matches!(self.page, 0 | 1) {
             if let Some(destination) = self.tree_path(target).or_else(|| {
-                let app = self.app()?;
+                let app = self.app();
                 if app.get_folder_path() == target && !target.is_empty() {
                     return self.core.current_session().filter(|session| session.temporary_catalog.is_none()).map(|session| session.path);
                 }
                 if self.browsing_inbox() { return None; }
-                app.get_child_folders()
+                self.browser
+                    .folder_covers
                     .iter()
                     .find(|folder| folder.path == target)
-                    .map(|folder| PathBuf::from(folder.path.as_str()))
+                    .map(|folder| folder.source_path.clone())
             }) {
                 self.transfer_drop(DroppedTransfer { paths, destination, from_inbox }, internal);
                 return;
@@ -1414,8 +1527,18 @@ impl UiState {
 
     fn transfer_drop(&mut self, drop: DroppedTransfer, moving: bool) {
         use crate::util::{StorageKind, storage_kind};
-        let external_to_local = storage_kind(&drop.destination) == StorageKind::Local
-            && drop.paths.iter().any(|source| matches!(storage_kind(source),
+        let mut storage_cache: HashMap<PathBuf, StorageKind> = HashMap::new();
+        let mut kind_of = |path: &Path| -> StorageKind {
+            let key: PathBuf = path
+                .components()
+                .take(2)
+                .collect();
+            *storage_cache
+                .entry(key)
+                .or_insert_with(|| storage_kind(path))
+        };
+        let external_to_local = kind_of(&drop.destination) == StorageKind::Local
+            && drop.paths.iter().any(|source| matches!(kind_of(source),
                 StorageKind::Network | StorageKind::Removable | StorageKind::External));
         if !external_to_local {
             self.execute_drop(drop, moving);
@@ -1467,53 +1590,6 @@ impl UiState {
             }
         }
         self.execute_drop(drop, action == ExternalDropAction::Move);
-    }
-
-    pub(super) fn update_video(&mut self) {
-        if self.page != 1 {
-            self.video = None;
-            self.video_pending = None;
-            return;
-        }
-        let app = self.ui.global::<App>();
-        #[cfg(windows)]
-        if self.video_pending.is_some() && crate::transfer::hwnd(&self.ui).is_none() {
-            return;
-        }
-        #[cfg(target_os = "macos")]
-        if self.video_pending.is_some() && crate::macos::ns_view(self.ui.window()).is_none() {
-            return;
-        }
-        let error = if let Some(path) = self.video_pending.take() {
-            match crate::video::Player::open(self.ui.window(), &path) {
-                Ok(player) => {
-                    self.video = Some(player);
-                    None
-                }
-                Err(error) => {
-                    if path.metadata().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
-                        self.close_browser_preview();
-                        self.refresh();
-                        self.report_open_failure(&path, &error, true);
-                        return;
-                    }
-                    Some(error)
-                }
-            }
-        } else {
-            self.video
-                .as_mut()
-                .and_then(|video| video.update(&app, self.ui.window().scale_factor()).err())
-        };
-        if let Some(error) = error {
-            self.video = None;
-            app.set_preview_loading(false);
-            app.set_video_playing(false);
-            app.set_video_duration(0.0);
-            app.set_video_time(0.0);
-            tracing::warn!(%error, "video preview failed");
-            app.set_video_error("无法播放此视频。可能是格式或编码不受支持，也可能是文件无法读取。".into());
-        }
     }
 }
 
@@ -1654,13 +1730,6 @@ pub(super) fn wire(ui: &MainWindow, queue: ActionQueue) {
             })
         });
     }
-    action!(on_video_command, |command, value| |s: &mut UiState| {
-        if let Some(video) = s.video.as_mut()
-            && let Err(error) = video.command(command.as_str(), value)
-        {
-            s.toast(error, true);
-        }
-    });
 }
 
 #[cfg(test)]
@@ -1683,7 +1752,7 @@ mod tests {
         settings.pinned_folders.insert(z.join("z"));
         let mut paths = Vec::new();
         let mut rows = Vec::new();
-        push_tree(root, 0, &HashSet::from([root.to_owned(), a.clone(), z.clone()]),
+        push_tree(root, &HashSet::from([root.to_owned(), a.clone(), z.clone()]),
             &settings, &mut paths, &mut rows, &mut TreeCache::new());
         assert_eq!(paths, [root.to_owned(), a.clone(), a.join("z"), a.join("a"),
             z.clone(), z.join("a"), z.join("z")]);
@@ -1718,7 +1787,6 @@ mod tests {
         let mut rows = Vec::new();
         push_tree(
             root,
-            0,
             &HashSet::from([root.to_owned()]),
             &Settings::default(),
             &mut paths,

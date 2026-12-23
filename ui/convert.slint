@@ -1,9 +1,10 @@
-import { ComboBox, ListView, ScrollView } from "std-widgets.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
 import { App } from "state.slint";
 import { Theme } from "theme.slint";
 import { Icon } from "icons.slint";
+import { DropdownSelect } from "context.slint";
 import {
-    AppButton, AppSlider, Divider, EmptyHint, IconButton, Segmented,
+    AppButton, AppSlider, Divider, EmptyHint, IconButton, PixelInput, Segmented,
     SlimScrollbar, TextField,
 } from "widgets.slint";
 
@@ -12,40 +13,6 @@ component FieldLabel inherits Text {
     font-size: 13px;
     font-weight: 500;
     vertical-alignment: center;
-}
-
-component PixelInput inherits Rectangle {
-    in-out property <int> value;
-    in property <string> label;
-    height: 30px;
-    min-width: 57px;
-    border-radius: Theme.radius-sm;
-    background: Theme.bg;
-    border-width: 1px;
-    border-color: field.has-focus ? Theme.accent : Theme.border;
-    changed value => { if (!field.has-focus) { field.text = "\{root.value}"; } }
-    field := TextInput {
-        x: 6px;
-        width: parent.width - 12px;
-        height: parent.height;
-        text: "\{root.value}";
-        accessible-label: root.label;
-        color: Theme.text;
-        font-size: 13px;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        input-type: number;
-        single-line: true;
-        edited => {
-            if (self.text.is-float() && self.text.to-float() > 0 && self.text.to-float() <= 20000) {
-                root.value = round(self.text.to-float());
-            }
-        }
-        accepted => { self.text = "\{root.value}"; }
-        changed has-focus => {
-            if (!self.has-focus) { self.text = "\{root.value}"; }
-        }
-    }
 }
 
 export component ConvertPage inherits Rectangle {
@@ -266,16 +233,16 @@ export component ConvertPage inherits Rectangle {
                             changed(index) => { App.convert-rotation = index; }
                         }
                         FieldLabel { text: "尺寸调整"; }
-                        ComboBox {
-                            model: ["原尺寸", "等比缩放", "按宽度", "填充", "裁剪", "拉伸"];
-                            current-index <=> App.convert-resize-mode;
+                        DropdownSelect {
+                            options: ["原尺寸", "等比缩放", "按宽度", "填充", "裁剪", "拉伸"];
+                            current <=> App.convert-resize-mode;
                         }
-                        ComboBox {
-                            model: App.resolution-presets;
-                            current-index: 0;
-                            selected(value) => {
-                                App.convert-preset(self.current-index);
-                                self.current-index = 0;
+                        if App.convert-resize-mode != 0: DropdownSelect {
+                            options: App.resolution-presets;
+                            current: 0;
+                            selected(index) => {
+                                App.convert-preset(index);
+                                self.current = 0;
                             }
                         }
                         if App.convert-resize-mode != 0: HorizontalLayout {
@@ -293,6 +260,7 @@ export component ConvertPage inherits Rectangle {
                                 horizontal-stretch: 1;
                                 icon: "folder";
                                 text: App.convert-directory == "" ? "各图片所在目录" : App.convert-directory;
+                                tip: App.convert-directory == "" ? "输出到各图片所在目录" : App.convert-directory;
                                 clicked => { App.convert-pick-folder(); }
                             }
                             if App.convert-directory != "": IconButton {
@@ -302,9 +270,15 @@ export component ConvertPage inherits Rectangle {
                         }
                         FieldLabel { text: "文件名前缀"; }
                         TextField { text <=> App.convert-prefix; placeholder: "留空时添加 -export 后缀"; }
+                        if App.convert-output-name != "": Text {
+                            text: "输出示例：" + App.convert-output-name;
+                            color: Theme.text-dim;
+                            font-size: 11px;
+                            overflow: elide;
+                        }
                         FieldLabel { text: "同名文件"; }
                         Segmented {
-                            options: ["重命名", "跳过", "覆盖"];
+                            options: ["自动重命名", "跳过", "覆盖"];
                             current: App.convert-policy;
                             changed(index) => { App.convert-policy = index; }
                         }

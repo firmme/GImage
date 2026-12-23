@@ -114,6 +114,11 @@ pub(crate) enum FileIdentity {
         volume: u32,
         index: u64,
     },
+    #[cfg(unix)]
+    Unix {
+        dev: u64,
+        ino: u64,
+    },
     Created(SystemTime),
 }
 
@@ -142,6 +147,16 @@ pub(crate) fn file_identity(path: &Path) -> Option<FileIdentity> {
                     });
                 }
             }
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = path.symlink_metadata() {
+            return Some(FileIdentity::Unix {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            });
         }
     }
     path.symlink_metadata()
@@ -281,6 +296,8 @@ pub(super) struct History {
     redo: Vec<Entry>,
 }
 
+const MAX_HISTORY_ENTRIES: usize = 100;
+
 impl History {
     pub fn description(&self, direction: Direction) -> String {
         let stack = match direction {
@@ -295,14 +312,22 @@ impl History {
             self.redo.clear();
         }
         if !entry.changes.is_empty() {
-            self.undo.push(entry);
+            Self::push_bounded(&mut self.undo, entry);
         }
     }
 
     pub fn restore(&mut self, direction: Direction, entry: Entry) {
         if !entry.changes.is_empty() {
-            self.stack(direction).push(entry);
+            Self::push_bounded(self.stack(direction), entry);
         }
+    }
+
+    fn push_bounded(stack: &mut Vec<Entry>, entry: Entry) {
+        if stack.len() >= MAX_HISTORY_ENTRIES {
+            let excess = stack.len() + 1 - MAX_HISTORY_ENTRIES;
+            stack.drain(0..excess);
+        }
+        stack.push(entry);
     }
 
     pub fn take(&mut self, direction: Direction) -> Option<Entry> {

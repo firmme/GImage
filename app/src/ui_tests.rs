@@ -197,10 +197,13 @@ fn card_size_hover_panel_exposes_thirteen_distinct_card_widths() {
     app.set_folder_path("D:\\Media".into());
     let trigger = ElementHandle::find_by_accessible_label(&window, "视图").next().unwrap();
     let top = trigger.absolute_position();
+    // Hovering alone must not pop open the panel.
     window.window().dispatch_event(WindowEvent::PointerMoved {
         position: LogicalPosition::new(top.x + 10.0, top.y + 10.0),
     });
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
+    assert!(!app.get_card_size_open());
+    trigger.mock_single_click(Button::Left);
     assert!(app.get_card_size_open());
     let slider = ElementHandle::find_by_element_id(&window, "CardSizePanel::slider").next().unwrap();
     let start = slider.absolute_position();
@@ -216,15 +219,6 @@ fn card_size_hover_panel_exposes_thirteen_distinct_card_widths() {
     assert_eq!(sizes[4], 176.);
     assert_eq!(&sizes[9..], &[256., 320., 400., 512.]);
     assert!(sizes.windows(2).all(|pair| pair[0] < pair[1]));
-    window.window().dispatch_event(WindowEvent::PointerMoved {
-        position: LogicalPosition::new(400.0, 350.0),
-    });
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(250));
-    assert!(!app.get_card_size_open());
-    trigger.mock_single_click(Button::Left);
-    assert!(app.get_card_size_pinned());
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
     for label in ["隐藏文件名", "紧凑布局"] {
         let toggle = ElementHandle::find_by_accessible_label(&window, label).next().unwrap();
         let p = toggle.absolute_position();
@@ -326,7 +320,6 @@ fn search_panel_keeps_focusable_filters_open_and_commits_inline_conditions() {
     pump();
     assert!(app.get_search_open());
     assert!(app.get_search_tokens().iter().any(|token| token.syntax == "size:>=1MB"));
-    button("选择星级").mock_single_click(Button::Left);
     button("2 星").mock_single_click(Button::Left);
     pump();
     button("4 星").mock_single_click(Button::Left);
@@ -352,7 +345,7 @@ fn file_menu_tracks_clicks_and_opens_inward_at_window_edges() {
     // The first command is inset below the corner where the menu meets the pointer.
     for (anchor, first_command) in [
         ((380.0, 130.0), (395.0, 149.0)),
-        ((1300.0, 750.0), (1095.0, 498.0)),
+        ((1300.0, 750.0), (1095.0, 469.0)),
     ] {
         *received.borrow_mut() = None;
         let at = LogicalPosition::new(anchor.0, anchor.1);
@@ -465,31 +458,27 @@ fn titlebar_toolbox_opens_on_hover_without_taking_focus_from_search_or_the_menu(
     pointer(&window, Button::Left, search, search);
     let trigger = find("工具箱").unwrap();
     assert!(!app.get_toolbar_menu_open());
+    // Hovering the trigger must not auto-open or steal focus from search.
     move_to(&trigger);
-    assert!(app.get_toolbox_open(), "hovering at {:?} must open the panel", trigger.absolute_position());
+    assert!(!app.get_toolbox_open());
     window.window().dispatch_event(WindowEvent::KeyPressed { text: "a".into() });
     window.window().dispatch_event(WindowEvent::KeyReleased { text: "a".into() });
     assert_eq!(app.get_search_text(), "a", "hovering the toolbox must not steal focus");
+    trigger.mock_single_click(Button::Left);
+    assert!(app.get_toolbox_open());
     let convert = find("批量转换").expect("the open toolbox contains a conversion tile");
     let rename = find("批量重命名").unwrap();
     assert_eq!(convert.absolute_position().y, rename.absolute_position().y);
     assert!(convert.absolute_position().x < rename.absolute_position().x);
-    move_to(&rename);
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(250));
-    assert!(find("批量重命名").is_some());
     let away = LogicalPosition::new(700.0, 200.0);
     window.window().dispatch_event(WindowEvent::PointerMoved { position: away });
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(250));
-    assert!(find("批量重命名").is_none());
-    move_to(&trigger);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
+    assert!(find("批量重命名").is_some(), "click-opened toolbox stays open while moving pointer");
     find("批量重命名").unwrap().mock_single_click(Button::Left);
     assert_eq!(*tool.borrow(), Some("rename"));
+    assert!(!app.get_toolbox_open());
     trigger.mock_single_click(Button::Left);
-    assert!(app.get_toolbox_pinned());
-    window.window().dispatch_event(WindowEvent::PointerMoved { position: away });
-    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
-    assert!(find("批量重命名").is_some());
+    assert!(app.get_toolbox_open());
     trigger.mock_single_click(Button::Left);
     assert!(!app.get_toolbox_open());
     find("功能菜单").unwrap().mock_single_click(Button::Left);
@@ -538,8 +527,10 @@ fn preview_shows_close_on_activity_and_moves_image_actions_into_the_menu() {
             .find(|item| item.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::Button))
     };
     assert!(find("设置").is_none());
-    assert!(find("编辑").is_none());
+    assert!(find("编辑").is_some());
     assert!(find("打印").is_none());
+    find("编辑").unwrap().mock_single_click(Button::Left);
+    assert_eq!(*file_action.borrow(), Some((42, "edit".into())));
     find("功能菜单").unwrap().mock_single_click(Button::Left);
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
     assert!(app.get_toolbar_menu_open());
@@ -642,17 +633,35 @@ fn preview_can_be_closed_with_space_without_clicking_it() {
     let page = Rc::new(RefCell::new(None));
     let observed = Rc::clone(&page);
     app.on_page_requested(move |requested| *observed.borrow_mut() = Some(requested));
-    for video in [false, true] {
-        *page.borrow_mut() = None;
-        app.set_page(0);
-        app.set_preview_video(video);
-        app.set_preview_id(7);
-        app.set_page(1);
-        let w = window.window();
-        w.dispatch_event(WindowEvent::KeyPressed { text: " ".into() });
-        w.dispatch_event(WindowEvent::KeyReleased { text: " ".into() });
-        assert_eq!(*page.borrow(), Some(0));
-    }
+    let video_commands = Rc::new(RefCell::new(Vec::new()));
+    let observed_video = Rc::clone(&video_commands);
+    app.on_video_command(move |cmd, _| observed_video.borrow_mut().push(cmd.to_string()));
+
+    // Image preview closes directly on Space.
+    app.set_page(0);
+    app.set_preview_video(false);
+    app.set_preview_id(7);
+    app.set_page(1);
+    let w = window.window();
+    w.dispatch_event(WindowEvent::KeyPressed { text: " ".into() });
+    w.dispatch_event(WindowEvent::KeyReleased { text: " ".into() });
+    assert_eq!(*page.borrow(), Some(0));
+    assert!(video_commands.borrow().is_empty());
+
+    // Video preview toggles playback on Space and closes on Escape.
+    *page.borrow_mut() = None;
+    app.set_page(0);
+    app.set_preview_video(true);
+    app.set_preview_id(7);
+    app.set_page(1);
+    w.dispatch_event(WindowEvent::KeyPressed { text: " ".into() });
+    w.dispatch_event(WindowEvent::KeyReleased { text: " ".into() });
+    assert_eq!(*page.borrow(), None);
+    assert_eq!(*video_commands.borrow(), vec!["toggle"]);
+
+    w.dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+    w.dispatch_event(WindowEvent::KeyReleased { text: Key::Escape.into() });
+    assert_eq!(*page.borrow(), Some(0));
 }
 
 #[test]
@@ -775,8 +784,6 @@ fn right_click_on_folder_dispatches_directory_actions() {
     let observed = Rc::clone(&command);
     app.on_directory_action(move |path, action| *observed.borrow_mut() = Some((path, action)));
     ElementHandle::find_by_accessible_label(&window, "Destination").next().unwrap().mock_single_click(Button::Right);
-    ElementHandle::find_by_accessible_label(&window, "文件夹操作")
-        .next().unwrap().mock_single_click(Button::Left);
     ElementHandle::find_by_accessible_label(&window, "新建子文件夹").next().unwrap().mock_single_click(Button::Left);
     assert_eq!(*command.borrow(), Some((folder.path.clone(), "new-child".into())));
     ElementHandle::find_by_accessible_label(&window, "Destination").next().unwrap().mock_single_click(Button::Right);
@@ -1694,21 +1701,14 @@ fn toolbox_does_not_overlap_the_native_video_surface() {
         app.set_browser_left_open(sidebar);
         app.set_toolbox_open(false);
         let trigger = ElementHandle::find_by_accessible_label(&window, "工具箱").next().unwrap();
-        let at = trigger.absolute_position();
-        window.window().dispatch_event(WindowEvent::PointerMoved {
-            position: LogicalPosition::new(at.x + 12.0, at.y + 12.0),
-        });
+        trigger.mock_single_click(Button::Left);
         i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(32));
         let tile = ElementHandle::find_by_accessible_label(&window, "批量重命名").next().unwrap();
         let at = tile.absolute_position();
         let size = tile.size();
         assert!(app.get_video_height() > 0.0);
         assert!(at.x + size.width <= app.get_video_x() || at.y + size.height <= app.get_video_y());
-        window.window().dispatch_event(WindowEvent::PointerMoved {
-            position: LogicalPosition::new(700.0, 350.0),
-        });
-        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(32));
-        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(200));
+        trigger.mock_single_click(Button::Left);
     }
 }
 
@@ -2144,7 +2144,7 @@ fn renaming_keeps_the_extension_and_visible_asset_identity() {
     assert!(!warning.is_empty());
     assert_eq!(app.invoke_file_name_error("目录.unknown".into(), false), "");
     app.set_file_rename("素材.unknown".into());
-    assert!(ElementHandle::find_by_element_id(&window, "MainWindow::name-warning").next().is_some());
+    assert!(ElementHandle::find_by_element_id(&window, "FileRenameDialog::name-warning").next().is_some());
     key(Key::Return.into());
     assert_eq!(app.get_file_rename(), "素材.unknown");
     app.set_file_rename("".into());
@@ -2236,7 +2236,7 @@ fn status_bars_keep_current_file_facts_right_of_the_actions() {
     app.set_can_undo(true);
     app.set_edit_original_size("4000 × 3000".into());
     app.set_edit_info("1800 × 2500".into());
-    let editor_status = find("有未保存的更改").unwrap();
+    let editor_status = find("未保存").unwrap();
     assert!(editor_status.absolute_position().x < 30.0);
     let editor_file = find("PNG  ·  原始 4000 × 3000  ·  7.2 MB  ·  编辑后 1800 × 2500").unwrap();
     assert!(editor_file.absolute_position().x > 880.0);
@@ -2417,22 +2417,24 @@ fn settings_window_shows_all_sections_without_advanced_toggle() {
     for macos in [false, true] {
         app.set_macos(macos);
         app.set_windows(!macos);
-        for section in ["外观", "扫描与性能", "资源库", "监控目录", "文件拖拽", "内存与缓存", "数据", "关于"] {
+        for section in ["外观", "扫描与性能", "资源库", "待收录目录", "缓存与数据", "关于"] {
             assert!(find(section).is_some(), "missing {section}");
         }
         assert!(find("高级设置").is_none());
         assert_eq!(find("文件右键菜单").is_some(), !macos);
     }
 
-    find("内存与缓存").unwrap().mock_single_click(Button::Left);
+    find("缓存与数据").unwrap().mock_single_click(Button::Left);
     find("清理缩略图缓存").unwrap().mock_single_click(Button::Left);
     assert!(*cleared.borrow());
 
-    let save = find("保存设置").unwrap();
-    assert!(save.absolute_position().x > 600.0);
-    assert!(save.absolute_position().y > 450.0);
-    save.mock_single_click(Button::Left);
+    find("外观").unwrap().mock_single_click(Button::Left);
+    ElementHandle::find_by_accessible_label(&settings, "减少动画")
+        .find(|el| el.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::Checkbox))
+        .unwrap()
+        .mock_single_click(Button::Left);
     assert!(*applied.borrow());
+    assert!(find("关闭").is_some());
 }
 
 #[test]

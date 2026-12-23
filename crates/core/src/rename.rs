@@ -119,6 +119,7 @@ impl RenameRule {
             .split('.')
             .next()
             .unwrap_or_default()
+            .trim_end_matches(' ')
             .to_ascii_uppercase();
         let reserved = matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
             || (device.len() == 4

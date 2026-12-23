@@ -13,7 +13,10 @@ const MAX_WAIT: Duration = Duration::from_secs(3);
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_POLL_INTERVAL: Duration = Duration::from_secs(120);
 const REMOTE_POLL_INTERVAL: Duration = Duration::from_secs(60);
+const REMOTE_INITIAL_DELAY: Duration = Duration::from_secs(3);
 const REMOTE_MAX_POLL_INTERVAL: Duration = Duration::from_secs(300);
+
+type WakeFn = Arc<dyn Fn() + Send + Sync>;
 
 pub struct FolderWatch {
     path: PathBuf,
@@ -78,7 +81,17 @@ struct PendingChanges {
 }
 
 impl FolderWatch {
+    #[cfg(test)]
     pub fn new(path: &Path, depth: usize, generation: u64) -> notify::Result<Self> {
+        Self::new_with_wake(path, depth, generation, None)
+    }
+
+    pub fn new_with_wake(
+        path: &Path,
+        depth: usize,
+        generation: u64,
+        wake: Option<WakeFn>,
+    ) -> notify::Result<Self> {
         let watch_root = path.to_owned();
         let watched_depth = depth.max(1);
         let pending = Arc::new(Mutex::new(None));
@@ -90,6 +103,7 @@ impl FolderWatch {
         if cfg!(windows) || !remote {
             let changes = Arc::clone(&pending);
             let target = watch_root.clone();
+            let wake_cb = wake.clone();
             match notify::recommended_watcher(move |event: notify::Result<Event>| {
                 let update = match event {
                     Ok(event) if !affects_catalog(&event, &target, watched_depth) => return,
@@ -103,7 +117,7 @@ impl FolderWatch {
                         FolderChanges::all()
                     }
                 };
-                queue_changes(&changes, update);
+                queue_changes(&changes, update, wake_cb.as_ref());
             })
             .and_then(|mut watcher| {
                 watcher.watch(&watch_root, RecursiveMode::Recursive)?;
@@ -117,7 +131,7 @@ impl FolderWatch {
         }
         let poll = if watcher.is_none() {
             Some(
-                start_poll(watch_root, watched_depth, remote, Arc::clone(&pending))
+                start_poll(watch_root, watched_depth, remote, Arc::clone(&pending), wake)
                     .map_err(notify::Error::io)?,
             )
         } else {
@@ -141,6 +155,18 @@ impl FolderWatch {
         self.generation = generation;
     }
 
+    pub fn next_due(&self, generation: u64) -> Option<Instant> {
+        if self.generation != generation {
+            return None;
+        }
+        let pending = self.pending.try_lock()?;
+        pending.as_ref().map(|changes| {
+            let quiet_at = changes.last + QUIET;
+            let max_at = changes.first + MAX_WAIT;
+            quiet_at.min(max_at)
+        })
+    }
+
     pub fn take_due(&self, generation: u64, now: Instant) -> Option<FolderChanges> {
         if self.generation != generation {
             return None;
@@ -156,16 +182,25 @@ impl FolderWatch {
     }
 }
 
-fn queue_changes(pending: &Mutex<Option<PendingChanges>>, changes: FolderChanges) {
+fn queue_changes(
+    pending: &Mutex<Option<PendingChanges>>,
+    changes: FolderChanges,
+    wake: Option<&WakeFn>,
+) {
     let now = Instant::now();
-    let mut pending = pending.lock();
-    let pending = pending.get_or_insert_with(|| PendingChanges {
-        first: now,
-        last: now,
-        changed: FolderChanges::default(),
-    });
-    pending.last = now;
-    pending.changed.merge(changes);
+    {
+        let mut pending = pending.lock();
+        let pending = pending.get_or_insert_with(|| PendingChanges {
+            first: now,
+            last: now,
+            changed: FolderChanges::default(),
+        });
+        pending.last = now;
+        pending.changed.merge(changes);
+    }
+    if let Some(wake) = wake {
+        wake();
+    }
 }
 
 type Snapshot = HashMap<PathBuf, (Option<SystemTime>, u64, bool)>;
@@ -173,10 +208,18 @@ type Snapshot = HashMap<PathBuf, (Option<SystemTime>, u64, bool)>;
 fn snapshot(root: &Path, depth: usize, stop: &crossbeam_channel::Receiver<()>) -> Option<Snapshot> {
     let mut snapshot = HashMap::new();
     let max_files = gimage_catalog::ScanOptions::default().max_files as usize;
-    for entry in walkdir::WalkDir::new(root)
+    let walker = walkdir::WalkDir::new(root)
         .max_depth(depth.saturating_add(1))
-        .sort_by_file_name()
-    {
+        .into_iter()
+        .filter_entry(|entry| {
+            if entry.depth() == 0 || !entry.file_type().is_dir() {
+                return true;
+            }
+            let name = entry.file_name().to_string_lossy();
+            !gimage_core::paths::is_system_junk_dir(&name)
+                && !name.starts_with('.')
+        });
+    for entry in walker {
         if stop.try_recv().is_err_and(|error| error.is_disconnected()) {
             return None;
         }
@@ -237,15 +280,16 @@ fn start_poll(
     depth: usize,
     remote: bool,
     pending: Arc<Mutex<Option<PendingChanges>>>,
+    wake: Option<WakeFn>,
 ) -> std::io::Result<crossbeam_channel::Sender<()>> {
     let (stop, stopped) = crossbeam_channel::bounded::<()>(0);
     std::thread::Builder::new()
         .name("gimage-folder-poll".into())
         .spawn(move || {
-            // For remote shares, wait before the initial baseline snapshot so we
-            // don't double the network I/O alongside the foreground/background scan.
+            // For remote shares, defer the baseline briefly so it does not compete
+            // directly with the initial folder open scan.
             if remote
-                && stopped.recv_timeout(REMOTE_POLL_INTERVAL)
+                && stopped.recv_timeout(REMOTE_INITIAL_DELAY)
                     != Err(crossbeam_channel::RecvTimeoutError::Timeout)
             {
                 return;
@@ -265,11 +309,11 @@ fn start_poll(
                     continue;
                 };
                 if offline {
-                    queue_changes(&pending, FolderChanges::all());
+                    queue_changes(&pending, FolderChanges::all(), wake.as_ref());
                 } else if let Some(previous) = &previous {
                     let changes = poll_changes(previous, &current);
                     if changes.unknown || !changes.paths.is_empty() {
-                        queue_changes(&pending, changes);
+                        queue_changes(&pending, changes, wake.as_ref());
                     }
                 }
                 previous = Some(current);
@@ -305,9 +349,15 @@ fn affects_catalog(event: &Event, root: &Path, depth: usize) -> bool {
             if name.starts_with(".gimage-tmp-") && name.ends_with(".tmp") {
                 return false;
             }
+            if ImageFormat::from_media_path(path).is_some() {
+                return true;
+            }
+            // Ignore plain non-media files even when the OS reports generic
+            // Create(Any) or Modify events in the root directory.
+            if path.is_file() {
+                return false;
+            }
             structural
-                || path.parent() == Some(root)
-                || ImageFormat::from_media_path(path).is_some()
         })
 }
 

@@ -69,12 +69,44 @@ mod windows {
         }
     }
 
+    static MAIN_OWNER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    pub fn set_owner(window: &slint::Window) {
+        if let Some(hwnd) = crate::transfer::window_hwnd(window) {
+            MAIN_OWNER.store(hwnd.0 as usize, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     pub fn owner() -> usize {
-        unsafe { GetForegroundWindow() as usize }
+        let saved = MAIN_OWNER.load(std::sync::atomic::Ordering::Relaxed);
+        if saved != 0 {
+            saved
+        } else {
+            unsafe { GetForegroundWindow() as usize }
+        }
     }
 
     pub fn rename_without_replace(from: &Path, to: &Path) -> std::io::Result<()> {
-        if to.canonicalize().ok().as_deref() == Some(from) {
+        let same_case_only = || -> bool {
+            let (Some(a_name), Some(b_name)) = (from.file_name(), to.file_name()) else {
+                return false;
+            };
+            if a_name == b_name
+                || a_name.to_string_lossy().to_lowercase() != b_name.to_string_lossy().to_lowercase()
+            {
+                return false;
+            }
+            let (Ok(a_parent), Ok(b_parent)) = (
+                from.parent().unwrap_or_else(|| Path::new(".")).canonicalize(),
+                to.parent().unwrap_or_else(|| Path::new(".")).canonicalize(),
+            ) else {
+                return false;
+            };
+            a_parent == b_parent
+                && to.symlink_metadata().is_ok_and(|meta| !meta.file_type().is_symlink())
+                && from.canonicalize().ok() == to.canonicalize().ok()
+        };
+        if same_case_only() {
             return std::fs::rename(from, to);
         }
         let source = wide(from.as_os_str());
@@ -319,9 +351,366 @@ mod windows {
         format!(r"HKCU\{key}：{}", std::io::Error::from_raw_os_error(code as i32))
     }
 
+    thread_local! {
+        static SWATCHES: RefCell<[u32; 16]> = const { RefCell::new([0x00ff_ffff; 16]) };
+    }
+
+    pub fn choose_color(initial: slint::Color) -> Option<slint::Color> {
+        SWATCHES.with(|swatches| {
+            let mut swatches = swatches.borrow_mut();
+            let mut dialog = CHOOSECOLORW {
+                lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+                hwndOwner: owner() as HWND,
+                rgbResult: u32::from_le_bytes([initial.red(), initial.green(), initial.blue(), 0]),
+                lpCustColors: swatches.as_mut_ptr(),
+                Flags: CC_RGBINIT | CC_FULLOPEN,
+                ..Default::default()
+            };
+            (unsafe { ChooseColorW(&mut dialog) } != 0).then(|| {
+                let [r, g, b, _] = dialog.rgbResult.to_le_bytes();
+                slint::Color::from_rgb_u8(r, g, b)
+            })
+        })
+    }
+
+    pub fn open_default(path: &Path) -> Result<(), String> {
+        let _apartment = UiApartment::new().map_err(|error| error.to_string())?;
+        let path = wide(OsStr::new(&crate::util::display_path(path)));
+        let open = wide(OsStr::new("open"));
+        let result = unsafe {
+            ShellExecuteW(owner() as HWND, open.as_ptr(), path.as_ptr(), ptr::null(), ptr::null(), 1)
+        } as isize;
+        if result <= 32 { return Err(format!("无法用默认应用打开（{result}）")); }
+        Ok(())
+    }
+
+    fn cached_property_keys(
+        cache: &'static std::sync::OnceLock<Vec<(&'static str, ::windows::Win32::Foundation::PROPERTYKEY)>>,
+        fields: &[(&'static str, ::windows::core::PCWSTR)],
+    ) -> &'static [(&'static str, ::windows::Win32::Foundation::PROPERTYKEY)] {
+        use ::windows::Win32::{Foundation::PROPERTYKEY, UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName};
+        cache.get_or_init(|| {
+            fields
+                .iter()
+                .copied()
+                .filter_map(|(label, name)| unsafe {
+                    let mut key = PROPERTYKEY::default();
+                    PSGetPropertyKeyFromName(name, &mut key).ok()?;
+                    Some((label, key))
+                })
+                .collect()
+        })
+    }
+
+    pub struct PropertyProbe {
+        _apartment: UiApartment,
+    }
+
+    impl PropertyProbe {
+        pub fn new() -> Option<Self> {
+            UiApartment::new().ok().map(|_apartment| Self { _apartment })
+        }
+
+        pub fn search_properties(
+            &self,
+            path: &Path,
+            metadata: &mut gimage_catalog::SearchMetadata,
+        ) -> bool {
+            use ::windows::core::w;
+            static KEYS: std::sync::OnceLock<Vec<(&'static str, ::windows::Win32::Foundation::PROPERTYKEY)>> =
+                std::sync::OnceLock::new();
+            let keys = cached_property_keys(
+                &KEYS,
+                &[
+                    ("tags", w!("System.Keywords")),
+                    ("stars", w!("System.SimpleRating")),
+                    ("rating", w!("System.Rating")),
+                    ("note", w!("System.Comment")),
+                ],
+            );
+            let Some(values) = read_properties_with_keys(path, keys, true) else {
+                return false;
+            };
+            for value in values {
+                match value.label.as_str() {
+                    "tags" => metadata.tags = Some(value.value.into()),
+                    "note" => metadata.note = Some(value.value.into()),
+                    "stars" => {
+                        metadata.rating = value
+                            .value
+                            .parse::<i64>()
+                            .ok()
+                            .filter(|rating| (1..=5).contains(rating))
+                    }
+                    "rating" if metadata.rating.is_none() => {
+                        metadata.rating = value.value.parse::<i64>().ok().map(|value| match value {
+                            0 => 0,
+                            1..=12 => 1,
+                            13..=37 => 2,
+                            38..=62 => 3,
+                            63..=87 => 4,
+                            _ => 5,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            true
+        }
+    }
+
+    pub fn image_description(path: &Path) -> Vec<crate::ImageDescription> {
+        use ::windows::core::w;
+        static KEYS: std::sync::OnceLock<Vec<(&'static str, ::windows::Win32::Foundation::PROPERTYKEY)>> =
+            std::sync::OnceLock::new();
+        let Ok(_apartment) = UiApartment::new() else {
+            return Vec::new();
+        };
+        let keys = cached_property_keys(
+            &KEYS,
+            &[
+                ("标题", w!("System.Title")),
+                ("主题", w!("System.Subject")),
+                ("标记", w!("System.Keywords")),
+                ("分级", w!("System.Rating")),
+                ("备注", w!("System.Comment")),
+                ("作者", w!("System.Author")),
+                ("版权", w!("System.Copyright")),
+            ],
+        );
+        read_properties_with_keys(path, keys, false).unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub fn search_properties(path: &Path, metadata: &mut gimage_catalog::SearchMetadata) -> bool {
+        PropertyProbe::new().is_some_and(|probe| probe.search_properties(path, metadata))
+    }
+
+    fn read_properties_with_keys(
+        path: &Path,
+        keys: &[(&'static str, ::windows::Win32::Foundation::PROPERTYKEY)],
+        numeric_rating: bool,
+    ) -> Option<Vec<crate::ImageDescription>> {
+        use ::windows::Win32::{
+            System::Com::{
+                CoTaskMemFree,
+                StructuredStorage::{PropVariantClear, PropVariantToUInt32},
+            },
+            UI::Shell::PropertiesSystem::{
+                GPS_DEFAULT, IPropertyStore, PDFF_DEFAULT, PSFormatForDisplayAlloc,
+                SHGetPropertyStoreFromParsingName,
+            },
+        };
+        use ::windows::core::PCWSTR;
+
+        let path = crate::transfer::wide_path(path);
+        let store: IPropertyStore = unsafe {
+            SHGetPropertyStoreFromParsingName(PCWSTR(path.as_ptr()), None, GPS_DEFAULT)
+        }
+        .ok()?;
+        let values = keys
+            .iter()
+            .filter_map(|(label, key)| unsafe {
+                let mut value = store.GetValue(key).ok()?;
+                if numeric_rating && matches!(*label, "rating" | "stars") {
+                    let rating = PropVariantToUInt32(&value);
+                    let _ = PropVariantClear(&mut value);
+                    return Some(crate::ImageDescription {
+                        label: (*label).into(),
+                        value: rating.ok()?.to_string().into(),
+                    });
+                }
+                let formatted = PSFormatForDisplayAlloc(key, &value, PDFF_DEFAULT);
+                let _ = PropVariantClear(&mut value);
+                let formatted = formatted.ok()?;
+                let text = formatted.to_string();
+                CoTaskMemFree(Some(formatted.0.cast()));
+                let text = text.ok()?;
+                let value = text.trim();
+                (!value.is_empty()).then(|| crate::ImageDescription {
+                    label: (*label).into(),
+                    value: value.into(),
+                })
+            })
+            .collect();
+        Some(values)
+    }
+
+    pub fn file_properties(path: &Path) -> Result<(), String> {
+        let _apartment = UiApartment::new().map_err(|error| error.to_string())?;
+        let path = crate::transfer::wide_path(path);
+        let verb = wide(OsStr::new("properties"));
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_INVOKEIDLIST,
+            hwnd: owner() as HWND,
+            lpVerb: verb.as_ptr(),
+            lpFile: path.as_ptr(),
+            nShow: 1,
+            ..Default::default()
+        };
+        if unsafe { ShellExecuteExW(&mut info) } == 0 {
+            return Err(format!("无法打开文件属性：{}", std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
+    pub fn open_with(path: &Path) -> Result<(), String> {
+        let path = wide(OsStr::new(&crate::util::display_path(path)));
+        let info = OPENASINFO {
+            pcszFile: path.as_ptr(),
+            pcszClass: ptr::null(),
+            oaifInFlags: OAIF_EXEC | OAIF_HIDE_REGISTRATION,
+        };
+        let result = unsafe {
+            let init = CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32);
+            let result = SHOpenWithDialog(owner() as HWND, &info);
+            if init >= 0 {
+                CoUninitialize();
+            }
+            result
+        };
+        if result >= 0 || result as u32 == 0x8007_04c7 {
+            Ok(())
+        } else {
+            Err(format!("无法打开应用选择器（{result:#x}）"))
+        }
+    }
+
+    pub fn wallpaper(core: &crate::core::AppCore, image: &RgbaImage) -> Result<bool, String> {
+        let path = core.data_dir.join("wallpaper.bmp");
+        gimage_engine::write_atomic(core.engine.as_ref(), image, ExportFormat::Bmp, 100, &path)
+            .map_err(|error| error.user_message())?;
+        let path = wide(OsStr::new(&crate::util::display_path(&path)));
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_SETDESKWALLPAPER,
+                0,
+                path.as_ptr().cast_mut().cast(),
+                SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+            )
+        };
+        if ok != 0 {
+            Ok(true)
+        } else {
+            Err(format!(
+                "无法设置桌面背景：{}",
+                std::io::Error::last_os_error()
+            ))
+        }
+    }
+
+    pub fn print(image: &RgbaImage, title: &str, owner: usize) -> Result<bool, String> {
+        let _apartment = UiApartment::new().map_err(|error| error.to_string())?;
+        let mut dialog = PRINTDLGW {
+            lStructSize: std::mem::size_of::<PRINTDLGW>() as u32,
+            hwndOwner: owner as HWND,
+            Flags: PD_RETURNDC | PD_NOSELECTION | PD_NOPAGENUMS | PD_USEDEVMODECOPIESANDCOLLATE,
+            nCopies: 1,
+            ..Default::default()
+        };
+        let accepted = unsafe { PrintDlgW(&mut dialog) } != 0;
+        let error = if accepted {
+            0
+        } else {
+            unsafe { CommDlgExtendedError() }
+        };
+        for handle in [dialog.hDevMode, dialog.hDevNames] {
+            if !handle.is_null() {
+                unsafe { GlobalFree(handle) };
+            }
+        }
+        let dc = dialog.hDC;
+        if !accepted || dc.is_null() {
+            if !dc.is_null() {
+                unsafe { DeleteDC(dc) };
+            }
+            return if error == 0 {
+                Ok(false)
+            } else {
+                Err(format!("无法打开打印对话框（{error:#x}）"))
+            };
+        }
+        let result = print_page(dc, image, title);
+        unsafe { DeleteDC(dc) };
+        result.map(|()| true)
+    }
+
+    fn print_page(dc: HDC, image: &RgbaImage, title: &str) -> Result<(), String> {
+        let title = wide(OsStr::new(title));
+        let doc = DOCINFOW {
+            cbSize: std::mem::size_of::<DOCINFOW>() as i32,
+            lpszDocName: title.as_ptr(),
+            ..Default::default()
+        };
+        let (pw, ph) = unsafe {
+            (
+                GetDeviceCaps(dc, HORZRES as i32),
+                GetDeviceCaps(dc, VERTRES as i32),
+            )
+        };
+        if pw <= 0 || ph <= 0 || image.is_empty() {
+            return Err("无法取得打印页面尺寸".into());
+        }
+        let factor = (pw as f64 / image.width as f64).min(ph as f64 / image.height as f64);
+        let (w, h) = (
+            (image.width as f64 * factor) as i32,
+            (image.height as f64 * factor) as i32,
+        );
+        let mut pixels = image.pixels.clone();
+        for p in pixels.as_chunks_mut::<4>().0 {
+            let (r, g, b, a) = (p[0], p[1], p[2], u16::from(p[3]));
+            let over_white = |c| ((u16::from(c) * a + 255 * (255 - a)) / 255) as u8;
+            p.copy_from_slice(&[over_white(b), over_white(g), over_white(r), 0]);
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: image.width as i32,
+                biHeight: -(image.height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        unsafe {
+            if StartDocW(dc, &doc) <= 0 {
+                return Err("无法启动打印任务".into());
+            }
+            if StartPage(dc) > 0 {
+                SetStretchBltMode(dc, HALFTONE);
+                if StretchDIBits(
+                    dc,
+                    (pw - w) / 2,
+                    (ph - h) / 2,
+                    w.max(1),
+                    h.max(1),
+                    0,
+                    0,
+                    image.width as i32,
+                    image.height as i32,
+                    pixels.as_ptr().cast(),
+                    &info,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                ) > 0
+                    && EndPage(dc) > 0
+                    && EndDoc(dc) > 0
+                {
+                    return Ok(());
+                }
+            }
+            AbortDoc(dc);
+        }
+        Err("打印图片失败".into())
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+        use windows_sys::Win32::System::Registry::{RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW};
 
         #[test]
         fn reads_a_real_windows_rating_as_stars() {
@@ -351,7 +740,6 @@ mod windows {
             search_properties(&path, &mut metadata);
             assert_eq!(metadata.rating, Some(4));
         }
-        use windows_sys::Win32::System::Registry::{RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW};
 
         const VERBS: [&str; 5] = ["01Browse", "02Convert", "03Rename", "Tools", "ToolsMenu"];
         const SUBCOMMANDS: &str = r"Software\Classes\GImage.ContextCommands\shell";
@@ -385,9 +773,13 @@ mod windows {
             let mut buffer = [0; 4096];
             let count = read_value(key, name, RRF_RT_REG_SZ, &mut buffer)
                 .unwrap_or_else(|code| panic!("{}", registry_error(key, code)));
-            let units: Vec<_> = buffer[..count].chunks_exact(2)
-                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-                .take_while(|&unit| unit != 0).collect();
+            let units: Vec<_> = buffer[..count]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .take_while(|&unit| unit != 0)
+                .collect();
             String::from_utf16(&units).unwrap()
         }
 
@@ -460,285 +852,6 @@ mod windows {
             println!("Disabled: all registered GImage menu leaves removed");
         }
     }
-
-    thread_local! {
-        static SWATCHES: RefCell<[u32; 16]> = const { RefCell::new([0x00ff_ffff; 16]) };
-    }
-
-    pub fn choose_color(initial: slint::Color) -> Option<slint::Color> {
-        SWATCHES.with(|swatches| {
-            let mut swatches = swatches.borrow_mut();
-            let mut dialog = CHOOSECOLORW {
-                lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
-                hwndOwner: owner() as HWND,
-                rgbResult: u32::from_le_bytes([initial.red(), initial.green(), initial.blue(), 0]),
-                lpCustColors: swatches.as_mut_ptr(),
-                Flags: CC_RGBINIT | CC_FULLOPEN,
-                ..Default::default()
-            };
-            (unsafe { ChooseColorW(&mut dialog) } != 0).then(|| {
-                let [r, g, b, _] = dialog.rgbResult.to_le_bytes();
-                slint::Color::from_rgb_u8(r, g, b)
-            })
-        })
-    }
-
-    pub fn open_default(path: &Path) -> Result<(), String> {
-        let _apartment = UiApartment::new().map_err(|error| error.to_string())?;
-        let path = wide(OsStr::new(&crate::util::display_path(path)));
-        let open = wide(OsStr::new("open"));
-        let result = unsafe {
-            ShellExecuteW(owner() as HWND, open.as_ptr(), path.as_ptr(), ptr::null(), ptr::null(), 1)
-        } as isize;
-        if result <= 32 { return Err(format!("无法用默认应用打开（{result}）")); }
-        Ok(())
-    }
-
-    pub fn image_description(path: &Path) -> Vec<crate::ImageDescription> {
-        use ::windows::core::w;
-        image_properties(path, &[
-            ("标题", w!("System.Title")),
-            ("主题", w!("System.Subject")),
-            ("标记", w!("System.Keywords")),
-            ("分级", w!("System.Rating")),
-            ("备注", w!("System.Comment")),
-            ("作者", w!("System.Author")),
-            ("版权", w!("System.Copyright")),
-        ], false)
-    }
-
-    pub fn search_properties(path: &Path, metadata: &mut gimage_catalog::SearchMetadata) {
-        use ::windows::core::w;
-        for value in image_properties(path, &[
-            ("tags", w!("System.Keywords")),
-            ("stars", w!("System.SimpleRating")),
-            ("rating", w!("System.Rating")),
-            ("note", w!("System.Comment")),
-        ], true) {
-            match value.label.as_str() {
-                "tags" => metadata.tags = Some(value.value.into()),
-                "note" => metadata.note = Some(value.value.into()),
-                "stars" => metadata.rating = value.value.parse::<i64>().ok().filter(|rating| (1..=5).contains(rating)),
-                "rating" if metadata.rating.is_none() => {
-                    metadata.rating = value.value.parse::<i64>().ok().map(|value| match value {
-                        0 => 0, 1..=12 => 1, 13..=37 => 2, 38..=62 => 3, 63..=87 => 4, _ => 5,
-                    });
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn image_properties(path: &Path, fields: &[(&str, ::windows::core::PCWSTR)], numeric_rating: bool) -> Vec<crate::ImageDescription> {
-        use ::windows::Win32::{
-            Foundation::PROPERTYKEY,
-            System::Com::{CoTaskMemFree, StructuredStorage::{PropVariantClear, PropVariantToUInt32}},
-            UI::Shell::PropertiesSystem::{
-                GPS_DEFAULT, IPropertyStore, PDFF_DEFAULT, PSFormatForDisplayAlloc,
-                PSGetPropertyKeyFromName, SHGetPropertyStoreFromParsingName,
-            },
-        };
-        use ::windows::core::PCWSTR;
-
-        let Ok(_apartment) = UiApartment::new() else { return Vec::new() };
-        let path = crate::transfer::wide_path(path);
-        let store: IPropertyStore = match unsafe {
-            SHGetPropertyStoreFromParsingName(PCWSTR(path.as_ptr()), None, GPS_DEFAULT)
-        } {
-            Ok(store) => store,
-            Err(_) => return Vec::new(),
-        };
-        fields.iter().copied().filter_map(|(label, name)| unsafe {
-            let mut key = PROPERTYKEY::default();
-            PSGetPropertyKeyFromName(name, &mut key).ok()?;
-            let mut value = store.GetValue(&key).ok()?;
-            if numeric_rating && matches!(label, "rating" | "stars") {
-                let rating = PropVariantToUInt32(&value);
-                let _ = PropVariantClear(&mut value);
-                return Some(crate::ImageDescription { label: label.into(), value: rating.ok()?.to_string().into() });
-            }
-            let formatted = PSFormatForDisplayAlloc(&key, &value, PDFF_DEFAULT);
-            let _ = PropVariantClear(&mut value);
-            let formatted = formatted.ok()?;
-            let text = formatted.to_string();
-            CoTaskMemFree(Some(formatted.0.cast()));
-            let text = text.ok()?;
-            let value = text.trim();
-            (!value.is_empty()).then(|| crate::ImageDescription {
-                label: label.into(),
-                value: value.into(),
-            })
-        }).collect()
-    }
-
-    pub fn file_properties(path: &Path) -> Result<(), String> {
-        let path = crate::transfer::wide_path(path);
-        let verb = wide(OsStr::new("properties"));
-        let mut info = SHELLEXECUTEINFOW {
-            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_INVOKEIDLIST,
-            hwnd: owner() as HWND,
-            lpVerb: verb.as_ptr(),
-            lpFile: path.as_ptr(),
-            nShow: 1,
-            ..Default::default()
-        };
-        if unsafe { ShellExecuteExW(&mut info) } == 0 {
-            return Err(format!("无法打开文件属性：{}", std::io::Error::last_os_error()));
-        }
-        Ok(())
-    }
-
-    pub fn open_with(path: &Path) -> Result<(), String> {
-        let path = wide(OsStr::new(&crate::util::display_path(path)));
-        let info = OPENASINFO {
-            pcszFile: path.as_ptr(),
-            pcszClass: ptr::null(),
-            oaifInFlags: OAIF_EXEC | OAIF_HIDE_REGISTRATION,
-        };
-        let result = unsafe {
-            let init = CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32);
-            let result = SHOpenWithDialog(owner() as HWND, &info);
-            if init >= 0 {
-                CoUninitialize();
-            }
-            result
-        };
-        if result >= 0 || result as u32 == 0x8007_04c7 {
-            Ok(())
-        } else {
-            Err(format!("无法打开应用选择器（{result:#x}）"))
-        }
-    }
-
-    pub fn wallpaper(core: &crate::core::AppCore, image: &RgbaImage) -> Result<bool, String> {
-        let path = core.data_dir.join("wallpaper.bmp");
-        gimage_engine::write_atomic(core.engine.as_ref(), image, ExportFormat::Bmp, 100, &path)
-            .map_err(|error| error.user_message())?;
-        let path = wide(OsStr::new(&crate::util::display_path(&path)));
-        let ok = unsafe {
-            SystemParametersInfoW(
-                SPI_SETDESKWALLPAPER,
-                0,
-                path.as_ptr().cast_mut().cast(),
-                SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
-            )
-        };
-        if ok != 0 {
-            Ok(true)
-        } else {
-            Err(format!(
-                "无法设置桌面背景：{}",
-                std::io::Error::last_os_error()
-            ))
-        }
-    }
-
-    pub fn print(image: &RgbaImage, title: &str, owner: usize) -> Result<bool, String> {
-        let mut dialog = PRINTDLGW {
-            lStructSize: std::mem::size_of::<PRINTDLGW>() as u32,
-            hwndOwner: owner as HWND,
-            Flags: PD_RETURNDC | PD_NOSELECTION | PD_NOPAGENUMS | PD_USEDEVMODECOPIESANDCOLLATE,
-            nCopies: 1,
-            ..Default::default()
-        };
-        let accepted = unsafe { PrintDlgW(&mut dialog) } != 0;
-        let error = if accepted {
-            0
-        } else {
-            unsafe { CommDlgExtendedError() }
-        };
-        for handle in [dialog.hDevMode, dialog.hDevNames] {
-            if !handle.is_null() {
-                unsafe { GlobalFree(handle) };
-            }
-        }
-        let dc = dialog.hDC;
-        if !accepted || dc.is_null() {
-            if !dc.is_null() {
-                unsafe { DeleteDC(dc) };
-            }
-            return if error == 0 {
-                Ok(false)
-            } else {
-                Err(format!("无法打开打印对话框（{error:#x}）"))
-            };
-        }
-        let result = print_page(dc, image, title);
-        unsafe { DeleteDC(dc) };
-        result.map(|()| true)
-    }
-
-    fn print_page(dc: HDC, image: &RgbaImage, title: &str) -> Result<(), String> {
-        let title = wide(OsStr::new(title));
-        let doc = DOCINFOW {
-            cbSize: std::mem::size_of::<DOCINFOW>() as i32,
-            lpszDocName: title.as_ptr(),
-            ..Default::default()
-        };
-        let (pw, ph) = unsafe {
-            (
-                GetDeviceCaps(dc, HORZRES as i32),
-                GetDeviceCaps(dc, VERTRES as i32),
-            )
-        };
-        if pw <= 0 || ph <= 0 || image.is_empty() {
-            return Err("无法取得打印页面尺寸".into());
-        }
-        let factor = (pw as f64 / image.width as f64).min(ph as f64 / image.height as f64);
-        let (w, h) = (
-            (image.width as f64 * factor) as i32,
-            (image.height as f64 * factor) as i32,
-        );
-        let mut pixels = image.pixels.clone();
-        for p in pixels.chunks_exact_mut(4) {
-            let (r, g, b, a) = (p[0], p[1], p[2], u16::from(p[3]));
-            let over_white = |c| ((u16::from(c) * a + 255 * (255 - a)) / 255) as u8;
-            p.copy_from_slice(&[over_white(b), over_white(g), over_white(r), 0]);
-        }
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: image.width as i32,
-                biHeight: -(image.height as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        unsafe {
-            if StartDocW(dc, &doc) <= 0 {
-                return Err("无法启动打印任务".into());
-            }
-            if StartPage(dc) > 0 {
-                SetStretchBltMode(dc, HALFTONE);
-                if StretchDIBits(
-                    dc,
-                    (pw - w) / 2,
-                    (ph - h) / 2,
-                    w.max(1),
-                    h.max(1),
-                    0,
-                    0,
-                    image.width as i32,
-                    image.height as i32,
-                    pixels.as_ptr().cast(),
-                    &info,
-                    DIB_RGB_COLORS,
-                    SRCCOPY,
-                ) > 0
-                    && EndPage(dc) > 0
-                    && EndDoc(dc) > 0
-                {
-                    return Ok(());
-                }
-            }
-            AbortDoc(dc);
-        }
-        Err("打印图片失败".into())
-    }
 }
 
 #[cfg(windows)]
@@ -748,6 +861,9 @@ pub use windows::*;
 pub use crate::macos::{choose_color, file_associations, file_properties, open_with, print, wallpaper};
 
 #[cfg(not(windows))]
+pub fn set_owner(_: &slint::Window) {}
+
+#[cfg(not(windows))]
 pub fn owner() -> usize {
     0
 }
@@ -755,7 +871,20 @@ pub fn owner() -> usize {
 #[cfg(target_os = "macos")]
 pub fn rename_without_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+
+    if let (Some(a_name), Some(b_name)) = (from.file_name(), to.file_name())
+        && a_name != b_name
+        && a_name.to_string_lossy().to_lowercase() == b_name.to_string_lossy().to_lowercase()
+        && let (Ok(a_meta), Ok(b_meta)) = (from.symlink_metadata(), to.symlink_metadata())
+        && !b_meta.file_type().is_symlink()
+        && a_meta.dev() == b_meta.dev()
+        && a_meta.ino() == b_meta.ino()
+        && from.parent().and_then(|p| p.canonicalize().ok())
+            == to.parent().and_then(|p| p.canonicalize().ok())
+    {
+        return std::fs::rename(from, to);
+    }
 
     let from = CString::new(from.as_os_str().as_bytes())?;
     let to = CString::new(to.as_os_str().as_bytes())?;
@@ -786,7 +915,7 @@ pub fn choose_color(_: slint::Color) -> Option<slint::Color> {
 #[cfg(not(windows))]
 pub fn open_default(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    let command = "open";
+    let command = "/usr/bin/open";
     #[cfg(not(target_os = "macos"))]
     let command = "xdg-open";
     let status = std::process::Command::new(command).arg(path).status()

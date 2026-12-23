@@ -13,8 +13,8 @@ pub(crate) struct ClipboardItem {
 pub(super) struct ClipboardPreview {
     active: bool,
     own_write: Option<u64>,
-    previous: Vec<String>,
-    jobs: Option<crossbeam_channel::Sender<Vec<String>>>,
+    last_change: Option<u64>,
+    jobs: Option<crossbeam_channel::Sender<()>>,
     pending: VecDeque<ClipboardItem>,
 }
 
@@ -31,7 +31,7 @@ fn clipboard_change() -> Option<u64> {
     {
         let sequence =
             unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() };
-        return (sequence != 0).then_some(u64::from(sequence));
+        (sequence != 0).then_some(u64::from(sequence))
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     None
@@ -180,7 +180,8 @@ impl UiState {
 
     pub(super) fn clear_clipboard_previews(&mut self) {
         self.clipboard_preview.pending.clear();
-        self.clipboard_preview.previous.clear();
+        self.clipboard_preview.last_change = None;
+        self.clipboard_preview.jobs = None;
         self.ui
             .global::<App>()
             .set_clipboard_path_message("".into());
@@ -196,13 +197,13 @@ impl UiState {
         }
         self.show_clipboard_path();
         let change = clipboard_change();
-        if self.clipboard_preview.is_own_write(change)
-            || self.core.settings.read().library_roots.is_empty()
-        {
+        if self.clipboard_preview.is_own_write(change) {
+            self.clipboard_preview.last_change = change;
             return;
         }
-        let candidates = read_candidates();
-        if candidates.is_empty() || candidates == self.clipboard_preview.previous {
+        if (change.is_some() && change == self.clipboard_preview.last_change)
+            || self.core.settings.read().library_roots.is_empty()
+        {
             return;
         }
         if self.clipboard_preview.jobs.is_none() {
@@ -211,9 +212,10 @@ impl UiState {
             let spawned = std::thread::Builder::new()
                 .name("gimage-clipboard-preview".into())
                 .spawn(move || {
+                    let mut previous = Vec::new();
                     let mut seen = HashSet::new();
                     let mut resolved = HashSet::new();
-                    while let Ok(candidates) = receive.recv() {
+                    while receive.recv().is_ok() {
                         let roots = {
                             let settings = core.settings.read();
                             if !settings.clipboard_path_previews {
@@ -221,6 +223,14 @@ impl UiState {
                             }
                             settings.library_roots.clone()
                         };
+                        if roots.is_empty() {
+                            continue;
+                        }
+                        let candidates = read_candidates();
+                        if candidates.is_empty() || candidates == previous {
+                            continue;
+                        }
+                        previous = candidates.clone();
                         if seen.len() >= MAX_PATHS * 8 {
                             seen.clear();
                             resolved.clear();
@@ -246,10 +256,10 @@ impl UiState {
             }
         }
         if let Some(jobs) = &self.clipboard_preview.jobs {
-            match jobs.try_send(candidates.clone()) {
-                Ok(()) => self.clipboard_preview.previous = candidates,
-                Err(crossbeam_channel::TrySendError::Full(_)) => {}
-                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+            match jobs.try_send(()) {
+                Ok(()) => self.clipboard_preview.last_change = change,
+                Err(crossbeam_channel::TrySendError::Full(())) => {}
+                Err(crossbeam_channel::TrySendError::Disconnected(())) => {
                     self.clipboard_preview.jobs = None;
                 }
             }

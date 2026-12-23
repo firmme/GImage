@@ -17,7 +17,9 @@ use crate::util::FileVersion;
 const STABLE_FOR: Duration = Duration::from_secs(2);
 const HEALTH_INTERVAL: Duration = Duration::from_secs(5);
 const RESCAN_INTERVAL: Duration = Duration::from_secs(60);
+const MAX_REMOTE_RESCAN_INTERVAL: Duration = Duration::from_secs(300);
 const MAX_DIRTY_PATHS: usize = 2048;
+const MAX_WATCH_FILES: usize = 50_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Asset {
@@ -52,22 +54,27 @@ enum Dirty {
 
 struct Root {
     config: WatchDirectory,
+    remote: bool,
     watcher: Option<RecommendedWatcher>,
     dirty: Arc<Mutex<Dirty>>,
     files: BTreeMap<PathBuf, FileVersion>,
     folders: BTreeSet<PathBuf>,
     status: WatchStatus,
+    next_poll: Instant,
 }
 
 impl Root {
     fn new(config: WatchDirectory) -> Self {
+        let remote = crate::util::is_remote_directory(&config.path);
         Self {
             config,
+            remote,
             watcher: None,
             dirty: Arc::default(),
             files: BTreeMap::new(),
             folders: BTreeSet::new(),
             status: WatchStatus::Scanning,
+            next_poll: Instant::now(),
         }
     }
 
@@ -99,20 +106,28 @@ impl Root {
                 let _ = wake.try_send(());
             }) {
                 Ok(watcher) => watcher,
-                Err(_) => return,
+                Err(error) => {
+                    tracing::warn!(%error, path = %self.config.path.display(), "could not create intake watcher");
+                    return;
+                }
             };
         let mode = if self.config.recursive {
             RecursiveMode::Recursive
         } else {
             RecursiveMode::NonRecursive
         };
-        if watcher.watch(&self.config.path, mode).is_ok() {
-            self.watcher = Some(watcher);
+        match watcher.watch(&self.config.path, mode) {
+            Ok(()) => self.watcher = Some(watcher),
+            Err(error) => {
+                tracing::warn!(%error, path = %self.config.path.display(), "could not watch intake directory; using polling");
+            }
         }
     }
 
-    fn refresh(&mut self, wake: &Sender<()>, check: bool, full: bool) -> bool {
+    fn refresh(&mut self, wake: &Sender<()>, check: bool, now: Instant, include_hidden: bool) -> bool {
         let dirty = std::mem::take(&mut *self.dirty.lock());
+        let needs_poll = (self.status != WatchStatus::Watching || self.remote) && now >= self.next_poll;
+        let full = self.status == WatchStatus::Scanning || needs_poll;
         if !check && !full && matches!(dirty, Dirty::None) {
             return false;
         }
@@ -121,6 +136,7 @@ impl Root {
             self.files.clear();
             self.folders.clear();
             self.status = WatchStatus::Unavailable;
+            self.next_poll = now + HEALTH_INTERVAL;
             return true;
         }
         let restart = matches!(dirty, Dirty::All);
@@ -137,24 +153,33 @@ impl Root {
             if !fs::symlink_metadata(&self.config.path).is_ok_and(|metadata| regular(&metadata)) {
                 self.watcher = None;
                 self.files.clear();
-            self.folders.clear();
+                self.folders.clear();
                 self.status = WatchStatus::Unavailable;
+                self.next_poll = now + HEALTH_INTERVAL;
                 return true;
             }
             self.folders.clear();
-            complete = scan(&self.config, &self.config.path, &mut files, &mut self.folders);
+            let started = Instant::now();
+            complete = scan(&self.config, &self.config.path, include_hidden, &mut files, &mut self.folders);
             self.files = files;
+            let elapsed = started.elapsed();
+            let interval = if self.remote {
+                RESCAN_INTERVAL
+                    .max(elapsed.saturating_mul(10))
+                    .min(MAX_REMOTE_RESCAN_INTERVAL)
+            } else {
+                RESCAN_INTERVAL.max(elapsed.saturating_mul(10))
+            };
+            self.next_poll = Instant::now() + interval;
         } else if let Dirty::Paths(paths) = dirty {
             for path in paths {
                 if !in_scope(&self.config, &path) {
                     continue;
                 }
                 remove_below(&mut self.files, &path);
-                if self.folders.contains(&path) {
-                    self.folders.retain(|folder| !folder.starts_with(&path));
-                }
+                remove_folders_below(&mut self.folders, &path);
                 if within_regular_tree(&self.config, &path) {
-                    complete &= scan(&self.config, &path, &mut self.files, &mut self.folders);
+                    complete &= scan(&self.config, &path, include_hidden, &mut self.files, &mut self.folders);
                 }
             }
         } else {
@@ -176,14 +201,50 @@ pub fn in_scope(config: &WatchDirectory, path: &Path) -> bool {
         .is_ok_and(|relative| config.recursive || relative.components().count() <= 1)
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+fn path_starts_with_ci(candidate: &Path, prefix: &Path) -> bool {
+    let mut candidate_parts = candidate.components();
+    for expected in prefix.components() {
+        let Some(actual) = candidate_parts.next() else {
+            return false;
+        };
+        if actual.as_os_str().to_string_lossy().to_lowercase()
+            != expected.as_os_str().to_string_lossy().to_lowercase()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn remove_below(files: &mut BTreeMap<PathBuf, FileVersion>, path: &Path) {
-    let removed: Vec<_> = files
-        .range(path.to_owned()..)
-        .take_while(|(file, _)| file.starts_with(path))
-        .map(|(file, _)| file.clone())
-        .collect();
-    for file in removed {
-        files.remove(&file);
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        files.retain(|file, _| !path_starts_with_ci(file, path));
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let removed: Vec<_> = files
+            .range(path.to_owned()..)
+            .take_while(|(file, _)| file.starts_with(path))
+            .map(|(file, _)| file.clone())
+            .collect();
+        for file in removed {
+            files.remove(&file);
+        }
+    }
+}
+
+fn remove_folders_below(folders: &mut BTreeSet<PathBuf>, path: &Path) {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        folders.retain(|folder| !path_starts_with_ci(folder, path));
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        if folders.contains(path) {
+            folders.retain(|folder| !folder.starts_with(path));
+        }
     }
 }
 
@@ -198,13 +259,6 @@ pub fn target_overlaps(config: &WatchDirectory, target: &Path) -> bool {
 }
 
 fn regular(metadata: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
-            return false;
-        }
-    }
     !metadata.file_type().is_symlink()
 }
 
@@ -234,13 +288,38 @@ pub fn ready_version(path: &Path) -> Option<FileVersion> {
     Some(version)
 }
 
-fn allowed(entry: &DirEntry) -> bool {
-    !entry.file_type().is_symlink()
-        && (!entry.file_type().is_dir()
-            || entry.metadata().is_ok_and(|metadata| regular(&metadata)))
+fn allowed(entry: &DirEntry, include_hidden: bool) -> bool {
+    if entry.file_type().is_symlink() {
+        return false;
+    }
+    if entry.depth() == 0 {
+        return true;
+    }
+    let name = entry.file_name().to_string_lossy();
+    if entry.file_type().is_dir() {
+        if gimage_core::paths::is_system_junk_dir(&name) {
+            return false;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            return false;
+        };
+        if !regular(&metadata) {
+            return false;
+        }
+        if !include_hidden && gimage_core::paths::is_hidden_entry(&name, Some(&metadata)) {
+            return false;
+        }
+    }
+    true
 }
 
-fn scan(config: &WatchDirectory, path: &Path, files: &mut BTreeMap<PathBuf, FileVersion>, folders: &mut BTreeSet<PathBuf>) -> bool {
+fn scan(
+    config: &WatchDirectory,
+    path: &Path,
+    include_hidden: bool,
+    files: &mut BTreeMap<PathBuf, FileVersion>,
+    folders: &mut BTreeSet<PathBuf>,
+) -> bool {
     let mut complete = true;
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) if regular(&metadata) => metadata,
@@ -248,6 +327,16 @@ fn scan(config: &WatchDirectory, path: &Path, files: &mut BTreeMap<PathBuf, File
         Err(error) => return error.kind() == std::io::ErrorKind::NotFound,
     };
     if metadata.is_file() {
+        if !include_hidden
+            && path.file_name().is_some_and(|name| {
+                gimage_core::paths::is_hidden_entry(&name.to_string_lossy(), Some(&metadata))
+            })
+        {
+            return true;
+        }
+        if files.len() >= MAX_WATCH_FILES {
+            return false;
+        }
         if let Some(version) = asset_version(path) {
             files.insert(path.to_owned(), version);
         }
@@ -262,13 +351,34 @@ fn scan(config: &WatchDirectory, path: &Path, files: &mut BTreeMap<PathBuf, File
         .follow_root_links(false)
         .max_depth(max_depth)
         .into_iter()
-        .filter_entry(allowed)
+        .filter_entry(move |entry| allowed(entry, include_hidden))
     {
         match entry {
             Ok(entry) if entry.file_type().is_file() => {
-                let path = entry.into_path();
-                if let Some(version) = asset_version(&path) {
-                    files.insert(path, version);
+                if files.len() >= MAX_WATCH_FILES {
+                    complete = false;
+                    break;
+                }
+                let name = entry.file_name().to_string_lossy();
+                if !include_hidden && name.starts_with('.') {
+                    continue;
+                }
+                let path = entry.path();
+                if ImageFormat::from_media_path(path).is_none() {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    complete = false;
+                    continue;
+                };
+                if !regular(&meta)
+                    || meta.len() == 0
+                    || (!include_hidden && gimage_core::paths::is_hidden_entry(&name, Some(&meta)))
+                {
+                    continue;
+                }
+                if let Ok(modified) = meta.modified() {
+                    files.insert(entry.into_path(), (meta.len(), modified));
                 }
             }
             Ok(entry) if entry.file_type().is_dir() && (config.recursive || entry.path() == config.path) => {
@@ -293,25 +403,27 @@ struct Inventory {
 }
 
 impl Inventory {
-    fn reconcile(&mut self, roots: &[Root], now: Instant) {
-        let mut sources = HashMap::<&Path, (&Path, FileVersion)>::new();
-        for root in roots {
+    fn reconcile(&mut self, roots: &mut [Root], now: Instant) {
+        let mut sources = HashMap::<PathBuf, (PathBuf, FileVersion)>::new();
+        for root in roots.iter() {
             for (path, &version) in &root.files {
                 let source = root.config.path.as_path();
-                let item = sources.entry(path).or_insert((source, version));
-                if source.starts_with(item.0) {
-                    *item = (source, version);
+                let item = sources
+                    .entry(path.clone())
+                    .or_insert_with(|| (source.to_owned(), version));
+                if source.starts_with(&item.0) {
+                    *item = (source.to_owned(), version);
                 }
             }
         }
-        self.observations
-            .retain(|path, _| sources.contains_key(path.as_path()));
+        self.observations.retain(|path, _| sources.contains_key(path));
         self.assets.clear();
         self.next_check = None;
+        let mut updated_versions: Vec<(PathBuf, FileVersion)> = Vec::new();
         for (path, (source, version)) in sources {
             let observation = self
                 .observations
-                .entry(path.to_owned())
+                .entry(path.clone())
                 .or_insert((version, now, false));
             if observation.0 != version {
                 *observation = (version, now, false);
@@ -319,19 +431,47 @@ impl Inventory {
             let due = observation.1 + STABLE_FOR;
             if now < due {
                 self.next_check = Some(self.next_check.map_or(due, |previous| previous.min(due)));
-            } else if observation.2 || ready_version(path) == Some(version) {
-                observation.2 = true;
+            } else if observation.2 {
                 self.assets.push(Asset {
-                    path: path.to_owned(),
-                    source: source.to_owned(),
+                    path,
+                    source,
                     version,
                 });
             } else {
-                observation.1 = now;
-                self.next_check = Some(
-                    self.next_check
-                        .map_or(now + STABLE_FOR, |due| due.min(now + STABLE_FOR)),
-                );
+                match ready_version(&path) {
+                    Some(actual) if actual == version => {
+                        observation.2 = true;
+                        self.assets.push(Asset {
+                            path,
+                            source,
+                            version,
+                        });
+                    }
+                    Some(actual) => {
+                        // The file continued changing after the initial event; adopt
+                        // the newer version immediately instead of stalling until a rescan.
+                        *observation = (actual, now, false);
+                        updated_versions.push((path, actual));
+                        self.next_check = Some(
+                            self.next_check
+                                .map_or(now + STABLE_FOR, |due| due.min(now + STABLE_FOR)),
+                        );
+                    }
+                    None => {
+                        observation.1 = now;
+                        self.next_check = Some(
+                            self.next_check
+                                .map_or(now + STABLE_FOR, |due| due.min(now + STABLE_FOR)),
+                        );
+                    }
+                }
+            }
+        }
+        for (path, version) in updated_versions {
+            for root in roots.iter_mut() {
+                if let Some(entry) = root.files.get_mut(&path) {
+                    *entry = version;
+                }
             }
         }
         self.assets.sort_unstable_by(|a, b| {
@@ -346,6 +486,7 @@ impl Inventory {
 pub struct Configure {
     pub revision: u64,
     pub directories: Vec<WatchDirectory>,
+    pub include_hidden: bool,
 }
 
 pub fn start(core: Arc<AppCore>) -> std::io::Result<Sender<Configure>> {
@@ -363,57 +504,108 @@ pub fn start(core: Arc<AppCore>) -> std::io::Result<Sender<Configure>> {
 fn run(commands: &Receiver<Configure>, publish: impl Fn(u64, WatchSnapshot)) {
     let (wake, changed) = bounded(1);
     let mut roots: Vec<Root> = Vec::new();
+    let mut include_hidden = false;
     let mut inventory = Inventory::default();
-    let mut published = None;
+    let mut published: Option<WatchSnapshot> = None;
     let mut revision = 0;
     let mut health = Instant::now();
-    let mut rescan = health + RESCAN_INTERVAL;
     let mut update = health;
     loop {
         let mut reconfigured = false;
-        crossbeam_channel::select! {
-            recv(commands) -> command => {
-                let Ok(mut command) = command else { return };
+        if roots.is_empty() {
+            // Sleep completely until watch directories are configured.
+            let Ok(mut command) = commands.recv() else { return };
+            while let Ok(latest) = commands.try_recv() { command = latest; }
+            include_hidden = command.include_hidden;
+            roots = command.directories.into_iter().map(Root::new).collect();
+            revision = command.revision;
+            reconfigured = true;
+            published = None;
+        } else {
+            let now = Instant::now();
+            let mut next_wake = health;
+            if let Some(due) = inventory.next_check {
+                next_wake = next_wake.min(due);
+            }
+            for root in &roots {
+                if root.status != WatchStatus::Watching || root.remote {
+                    next_wake = next_wake.min(root.next_poll);
+                }
+            }
+            let wait = next_wake.saturating_duration_since(now).max(Duration::from_millis(50));
+            crossbeam_channel::select! {
+                recv(commands) -> command => {
+                    let Ok(mut command) = command else { return };
+                    while let Ok(latest) = commands.try_recv() { command = latest; }
+                    let hidden_changed = include_hidden != command.include_hidden;
+                    include_hidden = command.include_hidden;
+                    roots = command.directories.into_iter().map(|config| {
+                        if hidden_changed {
+                            Root::new(config)
+                        } else {
+                            roots.iter().position(|root| root.config == config)
+                                .map(|index| roots.swap_remove(index)).unwrap_or_else(|| Root::new(config))
+                        }
+                    }).collect();
+                    revision = command.revision;
+                    reconfigured = true;
+                    published = None;
+                }
+                recv(changed) -> _ => {}
+                default(wait) => {}
+            }
+        }
+        let now = Instant::now();
+        if !reconfigured && now < update {
+            let remaining = update.saturating_duration_since(now);
+            if let Ok(mut command) = commands.recv_timeout(remaining) {
                 while let Ok(latest) = commands.try_recv() { command = latest; }
+                let hidden_changed = include_hidden != command.include_hidden;
+                include_hidden = command.include_hidden;
                 roots = command.directories.into_iter().map(|config| {
-                    roots.iter().position(|root| root.config == config)
-                        .map(|index| roots.swap_remove(index)).unwrap_or_else(|| Root::new(config))
+                    if hidden_changed {
+                        Root::new(config)
+                    } else {
+                        roots.iter().position(|root| root.config == config)
+                            .map(|index| roots.swap_remove(index)).unwrap_or_else(|| Root::new(config))
+                    }
                 }).collect();
                 revision = command.revision;
                 reconfigured = true;
                 published = None;
             }
-            recv(changed) -> _ => {}
-            default(Duration::from_millis(250)) => {}
         }
         let now = Instant::now();
-        if !reconfigured && now < update {
-            continue;
-        }
         update = now + Duration::from_millis(250);
-        let full = now >= rescan;
         let check = now >= health;
-        if full {
-            rescan = now + RESCAN_INTERVAL;
-        }
         if check {
             health = now + HEALTH_INTERVAL;
         }
         let mut updated = reconfigured;
         for root in &mut roots {
-            updated |= root.refresh(&wake, check, full || root.status == WatchStatus::Scanning);
+            updated |= root.refresh(&wake, check, now, include_hidden);
         }
         if updated || inventory.next_check.is_some_and(|due| now >= due) {
-            inventory.reconcile(&roots, Instant::now());
-            let snapshot = WatchSnapshot {
-                directories: roots
-                    .iter()
-                    .map(|root| (root.config.clone(), root.status))
-                    .collect(),
-                assets: inventory.assets.clone(),
-                folders: roots.iter().flat_map(|root| root.folders.iter().cloned()).collect(),
-            };
-            if published.as_ref() != Some(&snapshot) {
+            inventory.reconcile(&mut roots, Instant::now());
+            let directories: Vec<_> = roots
+                .iter()
+                .map(|root| (root.config.clone(), root.status))
+                .collect();
+            let folders: BTreeSet<PathBuf> = roots
+                .iter()
+                .flat_map(|root| root.folders.iter().cloned())
+                .collect();
+            let unchanged = published.as_ref().is_some_and(|prev| {
+                prev.directories == directories
+                    && prev.assets == inventory.assets
+                    && prev.folders == folders
+            });
+            if !unchanged {
+                let snapshot = WatchSnapshot {
+                    directories,
+                    assets: inventory.assets.clone(),
+                    folders,
+                };
                 published = Some(snapshot.clone());
                 publish(revision, snapshot);
             }
@@ -443,21 +635,21 @@ mod tests {
 
         let flat = directory(base.clone(), false);
         let mut files = BTreeMap::new();
-        assert!(scan(&flat, &base, &mut files, &mut BTreeSet::new()));
+        assert!(scan(&flat, &base, false, &mut files, &mut BTreeSet::new()));
         assert_eq!(files.keys().collect::<Vec<_>>(), [&photo]);
         assert!(target_overlaps(&flat, &base));
         assert!(!target_overlaps(&flat, &child));
 
         let mut outer = Root::new(directory(base.clone(), true));
-        assert!(scan(&outer.config, &base, &mut outer.files, &mut outer.folders));
+        assert!(scan(&outer.config, &base, false, &mut outer.files, &mut outer.folders));
         let mut inner = Root::new(directory(child.clone(), true));
-        assert!(scan(&inner.config, &child, &mut inner.files, &mut inner.folders));
-        let roots = [outer, inner];
+        assert!(scan(&inner.config, &child, false, &mut inner.files, &mut inner.folders));
+        let mut roots = [outer, inner];
         let mut inventory = Inventory::default();
         let now = Instant::now();
-        inventory.reconcile(&roots, now);
+        inventory.reconcile(&mut roots, now);
         assert!(inventory.assets.is_empty());
-        inventory.reconcile(&roots, now + STABLE_FOR);
+        inventory.reconcile(&mut roots, now + STABLE_FOR);
         assert_eq!(inventory.assets.len(), 2);
         assert_eq!(
             inventory
@@ -477,19 +669,19 @@ mod tests {
         let file = base.join("partial.mp4");
         let mut root = Root::new(directory(base.clone(), false));
         fs::write(&file, b"first bytes").unwrap();
-        assert!(scan(&root.config, &base, &mut root.files, &mut root.folders));
+        assert!(scan(&root.config, &base, false, &mut root.files, &mut root.folders));
         let mut inventory = Inventory::default();
         let now = Instant::now();
-        inventory.reconcile(std::slice::from_ref(&root), now);
+        inventory.reconcile(std::slice::from_mut(&mut root), now);
         fs::write(&file, b"first bytes and more").unwrap();
-        assert!(scan(&root.config, &file, &mut root.files, &mut root.folders));
-        inventory.reconcile(std::slice::from_ref(&root), now + STABLE_FOR);
+        assert!(scan(&root.config, &file, false, &mut root.files, &mut root.folders));
+        inventory.reconcile(std::slice::from_mut(&mut root), now + STABLE_FOR);
         assert!(inventory.assets.is_empty());
-        inventory.reconcile(std::slice::from_ref(&root), now + 2 * STABLE_FOR);
+        inventory.reconcile(std::slice::from_mut(&mut root), now + 2 * STABLE_FOR);
         assert_eq!(inventory.assets.len(), 1);
         fs::remove_file(&file).unwrap();
         remove_below(&mut root.files, &file);
-        inventory.reconcile(&[root], now + 3 * STABLE_FOR);
+        inventory.reconcile(&mut [root], now + 3 * STABLE_FOR);
         assert!(inventory.assets.is_empty());
     }
 
@@ -512,6 +704,7 @@ mod tests {
             .send(Configure {
                 revision: 1,
                 directories: vec![directory(root.clone(), true)],
+                include_hidden: false,
             })
             .unwrap();
         let wait_for = |matches: &dyn Fn(&WatchSnapshot) -> bool| {

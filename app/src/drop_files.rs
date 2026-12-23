@@ -74,7 +74,9 @@ impl GridGeometry {
             return None;
         }
         if let Some(tiles) = &self.placements {
-            return tiles.iter().find(|p| x >= p.x && x < p.x + p.w && y >= p.y && y < p.y + p.h)
+            return tiles
+                .iter()
+                .find(|p| p.slot >= 0 && x >= p.x && x < p.x + p.w && y >= p.y && y < p.y + p.h)
                 .map(|p| p.slot as usize);
         }
         let column = (x / (self.card + self.gap)) as usize;
@@ -101,6 +103,9 @@ impl GridGeometry {
     fn intersecting(&self, [left, top, right, bottom]: [f32; 4]) -> Vec<usize> {
         if let Some(tiles) = &self.placements {
             let mut slots: Vec<_> = tiles.iter().filter(|p| {
+                if p.slot < 0 {
+                    return false;
+                }
                 let x = self.x + p.x;
                 let y = self.y + self.scroll + p.y;
                 x < right && x + p.w > left && y < bottom && y + p.h > top
@@ -267,12 +272,12 @@ impl DragInput {
                 if self.session.take().is_some() { clear_drop(&window.global::<App>()); }
             }
             WindowEvent::KeyboardInput { event, .. }
-                if event.state == ElementState::Pressed && event.logical_key == Key::Named(NamedKey::Escape) =>
+                if event.state == ElementState::Pressed
+                    && event.logical_key == Key::Named(NamedKey::Escape)
+                    && self.session.take().is_some() =>
             {
-                if self.session.take().is_some() {
-                    clear_drop(&window.global::<App>());
-                    return true;
-                }
+                clear_drop(&window.global::<App>());
+                return true;
             }
             _ => {}
         }
@@ -382,7 +387,9 @@ impl NavigationInput {
             }
             #[cfg(any(windows, target_os = "macos"))]
             WindowEvent::MouseWheel { delta, phase, .. } => {
-                use slint::winit_030::winit::event::{MouseScrollDelta, TouchPhase};
+                use slint::winit_030::winit::event::MouseScrollDelta;
+                #[cfg(target_os = "macos")]
+                use slint::winit_030::winit::event::TouchPhase;
                 #[cfg(target_os = "macos")]
                 match phase {
                     TouchPhase::Started => {
@@ -486,6 +493,9 @@ pub fn wire(window: &MainWindow, queue: ActionQueue) -> Rc<RefCell<DragInput>> {
                 return EventResult::PreventDefault;
             }
         }
+        if matches!(event, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
+            super::wake_ui_action();
+        }
         if let WindowEvent::Focused(active) = *event {
             push(&queue, move |state| state.clipboard_window_focus(active));
         }
@@ -522,7 +532,9 @@ pub fn wire(window: &MainWindow, queue: ActionQueue) -> Rc<RefCell<DragInput>> {
                     window.global::<App>().set_drop_moving(false);
                     update_drop_target(&window, None);
                 }
-                WindowEvent::HoveredFileCancelled => {
+                WindowEvent::HoveredFileCancelled
+                | WindowEvent::Focused(false)
+                | WindowEvent::CursorLeft { .. } => {
                     hover.stop();
                     let app = window.global::<App>();
                     app.set_drop_highlight("".into());
@@ -601,7 +613,11 @@ fn drop_target_at(app: &App<'_>, point: Option<(f32, f32)>, dragged: Option<(&[P
                 && y < app.get_tree_bottom()
         })
         .and_then(|(_, y)| {
-            let index = ((y - app.get_tree_top() - app.get_tree_scroll()) / 30.0).floor() as usize;
+            let offset = y - app.get_tree_top() - app.get_tree_scroll();
+            if offset < 0.0 {
+                return None;
+            }
+            let index = (offset / 30.0).floor() as usize;
             app.get_library_tree().row_data(index).filter(|row| row.available)
                 .map(|row| (index as i32, row.path))
         });
@@ -610,7 +626,7 @@ fn drop_target_at(app: &App<'_>, point: Option<(f32, f32)>, dragged: Option<(&[P
             point.and_then(|(x, y)| {
                 if !app.get_inbox_path().is_empty() { return None; }
                 if app.get_file_grid_prefix() > 0 {
-                    let grid = GridGeometry::from_app(&app).filter(|grid| grid.contains((x, y)))?;
+                    let grid = GridGeometry::from_app(app).filter(|grid| grid.contains((x, y)))?;
                     let index = grid.slot_at((x, y)).filter(|index| *index < grid.folder_count)?;
                     return app.get_child_folders().row_data(index).map(|folder| folder.path);
                 }
@@ -669,13 +685,19 @@ fn drop_target_at(app: &App<'_>, point: Option<(f32, f32)>, dragged: Option<(&[P
 }
 
 fn valid_internal_target(paths: &[PathBuf], target: &str) -> bool {
-    let target = std::path::Path::new(target);
+    let normalize = |raw: &str| -> PathBuf {
+        if cfg!(any(windows, target_os = "macos")) {
+            PathBuf::from(raw.to_lowercase())
+        } else {
+            PathBuf::from(raw)
+        }
+    };
+    let target = normalize(target);
     let mut will_move = false;
     for path in paths {
-        let display = display_path(path);
-        let source = std::path::Path::new(&display);
-        if target.starts_with(source) { return false; }
-        will_move |= source.parent() != Some(target);
+        let source = normalize(&display_path(path));
+        if target.starts_with(&source) { return false; }
+        will_move |= source.parent() != Some(target.as_path());
     }
     will_move
 }
@@ -780,19 +802,27 @@ pub(crate) fn collect_paths(
                 PathFilter::Media => ImageFormat::from_media_path(&path).is_some(),
             }
         {
-            match path.canonicalize() {
-                Ok(path) if seen.insert(path.clone()) => {
-                    if files.len() == MAX_FILES {
-                        return Err("拖入文件超过 20 万个，请分批添加。".into());
+            // When `level > 0`, the parent directory was already canonicalized and
+            // `metadata` came from `symlink_metadata()` (`is_file()` implies non-symlink),
+            // so `path` is already canonical and needs no extra syscall.
+            let resolved = if level > 0 {
+                path
+            } else {
+                match path.canonicalize() {
+                    Ok(canonical) => canonical,
+                    Err(error) => {
+                        failed.get_or_insert_with(|| {
+                            format!("无法读取 {}：{error}", display_path(&path))
+                        });
+                        continue;
                     }
-                    files.push(path);
                 }
-                Ok(_) => {}
-                Err(error) => {
-                    failed.get_or_insert_with(|| {
-                        format!("无法读取 {}：{error}", display_path(&path))
-                    });
+            };
+            if seen.insert(resolved.clone()) {
+                if files.len() == MAX_FILES {
+                    return Err("拖入文件超过 20 万个，请分批添加。".into());
                 }
+                files.push(resolved);
             }
         }
     }
@@ -970,7 +1000,6 @@ impl UiState {
         let app = self.ui.global::<App>();
         app.set_preview_id(-1);
         app.set_temporary_browser(true);
-        app.set_child_folders(ModelRc::default());
         app.set_file_grid_prefix(0);
         app.set_selected_child_folder("".into());
         app.set_child_folder_scope("".into());
@@ -978,6 +1007,7 @@ impl UiState {
         app.set_child_assets_collapsed(false);
         app.set_folder_name(if inbox { file_name_of(&path).into() } else { "临时文件列表".into() });
         app.set_folder_path("".into());
+        self.inbox.current_path = inbox.then(|| path.clone());
         app.set_inbox_path(if inbox { display_path(&path).into() } else { "".into() });
         app.set_directory_stats(Default::default());
         app.set_directory_types(ModelRc::default());

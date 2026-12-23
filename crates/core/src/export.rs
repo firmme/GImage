@@ -119,7 +119,12 @@ impl ExportOptions {
         let mut out = self.clone();
         out.quality = out.quality.clamp(1, 100);
         if let Some(resize) = out.resize {
-            out.resize = if resize.max_width == 0 || resize.max_height == 0 { None } else { Some(resize) };
+            let valid = if out.resize_mode == ResizeMode::FitWidth {
+                resize.max_width > 0
+            } else {
+                resize.max_width > 0 && resize.max_height > 0
+            };
+            out.resize = valid.then_some(resize);
         }
         out
     }

@@ -43,7 +43,7 @@ pub fn export_image(
 pub fn export_image_checked(
     engine: &dyn ImageEngine,
     request: &ExportRequest,
-    check: impl FnOnce(&Path) -> Result<(), EngineError>,
+    mut check: impl FnMut(&Path) -> Result<(), EngineError>,
 ) -> Result<ExportStatus, EngineError> {
     let options = request.options.normalized();
 
@@ -58,8 +58,7 @@ pub fn export_image_checked(
         .map_err(|message| EngineError::encode(&destination, message))?;
 
     let (temp, bytes) = stage_export(engine, &image, options.format, options.quality, &destination)?;
-    check(&destination)?;
-    commit_export(temp, bytes, request, destination, options.output)
+    commit_export(temp, bytes, request, destination, options.output, &mut check)
 }
 
 fn commit_export(
@@ -68,9 +67,11 @@ fn commit_export(
     request: &ExportRequest,
     mut destination: PathBuf,
     policy: OutputPolicy,
+    check: &mut impl FnMut(&Path) -> Result<(), EngineError>,
 ) -> Result<ExportStatus, EngineError> {
     for _ in 0..64 {
         ensure_not_source(&request.source, &destination)?;
+        check(&destination)?;
         let commit = match policy {
             OutputPolicy::Overwrite => fs::rename(temp.path(), &destination),
             _ => publish_without_replace(temp.path(), &destination),
@@ -84,7 +85,15 @@ fn commit_export(
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => match policy {
                 OutputPolicy::SkipExisting => return Ok(ExportStatus::Skipped),
-                OutputPolicy::AutoRename => destination = unique_destination(&request.destination),
+                OutputPolicy::AutoRename => {
+                    let Some(next) = try_unique_destination(&request.destination) else {
+                        return Err(EngineError::io(
+                            &destination,
+                            io::Error::new(io::ErrorKind::AlreadyExists, "无法找到可用的导出文件名"),
+                        ));
+                    };
+                    destination = next;
+                }
                 OutputPolicy::Overwrite => return Err(EngineError::io(&destination, error)),
             },
             Err(error) => return Err(EngineError::io(&destination, error)),
@@ -110,12 +119,35 @@ fn publish_without_replace(source: &Path, target: &Path) -> io::Result<()> {
     let source = wide_path(source)?;
     let target = wide_path(target)?;
     unsafe { MoveFileW(PCWSTR(source.as_ptr()), PCWSTR(target.as_ptr())) }
-        .map_err(|error| io::Error::from_raw_os_error((error.code().0 & 0xffff) as i32))
+        .map_err(|error| io::Error::from_raw_os_error(error.code().0 & 0xffff))
 }
 
 #[cfg(not(windows))]
 fn publish_without_replace(source: &Path, target: &Path) -> io::Result<()> {
-    fs::hard_link(source, target)
+    match fs::hard_link(source, target) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
+            ) || matches!(error.raw_os_error(), Some(1 | 18 | 45 | 95)) =>
+        {
+            // exFAT / FAT32 / SMB mounts may reject hard links; reserve the target with O_EXCL
+            // and copy the already-encoded temp file into place.
+            let mut dest = OpenOptions::new().write(true).create_new(true).open(target)?;
+            let copy_result = (|| -> io::Result<()> {
+                let mut src = fs::File::open(source)?;
+                io::copy(&mut src, &mut dest)?;
+                dest.sync_all()
+            })();
+            if copy_result.is_err() {
+                drop(dest);
+                let _ = fs::remove_file(target);
+            }
+            copy_result
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub fn transform_export(image: RgbaImage, options: &ExportOptions, preview_edge: Option<u32>) -> Result<RgbaImage, &'static str> {
@@ -125,7 +157,7 @@ pub fn transform_export(image: RgbaImage, options: &ExportOptions, preview_edge:
     };
     let mode = options.resize_mode;
     let (width, height) = (image.width, image.height);
-    if width == 0 || height == 0 || size.max_width == 0 || size.max_height == 0 {
+    if width == 0 || height == 0 || size.max_width == 0 || (mode != ResizeMode::FitWidth && size.max_height == 0) {
         return Err("图片或目标尺寸无效");
     }
 
@@ -189,16 +221,13 @@ fn contain_size(width: u32, height: u32, bound_width: u32, bound_height: u32) ->
 
 /// First free sibling path: `name (2).ext`, `name (3).ext`, ...
 ///
-/// Paths that do not exist are returned unchanged. Paths without a file name
-/// (for example a root directory) are also returned unchanged because no safe
-/// sibling name can be derived from them.
-pub fn unique_destination(path: &Path) -> PathBuf {
+/// Returns `None` if no free sibling name can be derived (missing file name or
+/// exhaustion).
+pub fn try_unique_destination(path: &Path) -> Option<PathBuf> {
     if !path.exists() {
-        return path.to_path_buf();
+        return Some(path.to_path_buf());
     }
-    let Some(file_name) = path.file_name() else {
-        return path.to_path_buf();
-    };
+    let file_name = path.file_name()?;
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
     let stem = path
         .file_stem()
@@ -206,7 +235,7 @@ pub fn unique_destination(path: &Path) -> PathBuf {
         .unwrap_or_else(|| file_name.to_os_string());
     let extension = path.extension().map(OsString::from);
 
-    for index in 2u64.. {
+    for index in 2u64..=1_000_000 {
         let mut candidate_name = stem.clone();
         candidate_name.push(format!(" ({index})"));
         if let Some(extension) = &extension {
@@ -215,14 +244,19 @@ pub fn unique_destination(path: &Path) -> PathBuf {
         }
         let candidate = parent.join(&candidate_name);
         if !candidate.exists() {
-            return candidate;
-        }
-        // Extremely defensive: never spin forever on a hostile directory.
-        if index >= 1_000_000 {
-            break;
+            return Some(candidate);
         }
     }
-    path.to_path_buf()
+    None
+}
+
+/// First free sibling path: `name (2).ext`, `name (3).ext`, ...
+///
+/// Paths that do not exist are returned unchanged. Paths without a file name
+/// (for example a root directory) are also returned unchanged because no safe
+/// sibling name can be derived from them.
+pub fn unique_destination(path: &Path) -> PathBuf {
+    try_unique_destination(path).unwrap_or_else(|| path.to_path_buf())
 }
 
 /// Destination chosen by an output policy; `None` means "skip this file".
@@ -384,10 +418,8 @@ fn absolute_normalized(path: &Path) -> Option<PathBuf> {
 fn paths_equal(first: &Path, second: &Path) -> bool {
     #[cfg(windows)]
     {
-        first
-            .as_os_str()
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&second.as_os_str().to_string_lossy())
+        first.as_os_str().to_string_lossy().to_lowercase()
+            == second.as_os_str().to_string_lossy().to_lowercase()
     }
     #[cfg(not(windows))]
     {
@@ -429,9 +461,10 @@ mod tests {
             fs::write(second.path(), b"second").unwrap();
 
             // Both jobs chose the same free destination before encoding.
-            assert!(matches!(commit_export(first, 5, &request, requested.clone(), policy).unwrap(),
+            let mut allow = |_: &Path| Ok(());
+            assert!(matches!(commit_export(first, 5, &request, requested.clone(), policy, &mut allow).unwrap(),
                 ExportStatus::Written(_)));
-            let later = commit_export(second, 6, &request, requested.clone(), policy).unwrap();
+            let later = commit_export(second, 6, &request, requested.clone(), policy, &mut allow).unwrap();
             assert_eq!(fs::read(requested).unwrap(), b"first");
             match (policy, later) {
                 (OutputPolicy::SkipExisting, ExportStatus::Skipped) => {}

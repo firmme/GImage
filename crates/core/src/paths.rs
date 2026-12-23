@@ -2,27 +2,33 @@ use std::path::{Path, PathBuf};
 
 pub const APP_NAME: &str = "GImage";
 
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Roaming profile data: settings, database index.
 pub fn app_data_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            return PathBuf::from(appdata).join(APP_NAME);
+        if let Some(appdata) = env_path("APPDATA") {
+            return appdata.join(APP_NAME);
         }
     }
     #[cfg(target_os = "macos")]
     {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join("Library").join("Application Support").join(APP_NAME);
+        if let Some(home) = env_path("HOME") {
+            return home.join("Library").join("Application Support").join(APP_NAME);
         }
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-            return PathBuf::from(xdg).join(APP_NAME);
+        if let Some(xdg) = env_path("XDG_DATA_HOME") {
+            return xdg.join(APP_NAME);
         }
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(".local").join("share").join(APP_NAME);
+        if let Some(home) = env_path("HOME") {
+            return home.join(".local").join("share").join(APP_NAME);
         }
     }
     PathBuf::from(".").join(APP_NAME)
@@ -32,23 +38,23 @@ pub fn app_data_dir() -> PathBuf {
 pub fn local_data_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            return PathBuf::from(local).join(APP_NAME);
+        if let Some(local) = env_path("LOCALAPPDATA") {
+            return local.join(APP_NAME);
         }
     }
     #[cfg(target_os = "macos")]
     {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join("Library").join("Caches").join(APP_NAME);
+        if let Some(home) = env_path("HOME") {
+            return home.join("Library").join("Caches").join(APP_NAME);
         }
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
-            return PathBuf::from(xdg).join(APP_NAME);
+        if let Some(xdg) = env_path("XDG_CACHE_HOME") {
+            return xdg.join(APP_NAME);
         }
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(".cache").join(APP_NAME);
+        if let Some(home) = env_path("HOME") {
+            return home.join(".cache").join(APP_NAME);
         }
     }
     app_data_dir().join("cache")
@@ -75,6 +81,23 @@ pub fn ensure_dir(path: &Path) -> std::io::Result<()> {
         return Ok(());
     }
     std::fs::create_dir_all(path)
+}
+
+/// Volume/system bookkeeping directories that never contain user media.
+const SYSTEM_JUNK_DIRS: &[&str] = &[
+    "$RECYCLE.BIN",
+    "System Volume Information",
+    "$WinREAgent",
+    "$SysReset",
+    "Config.Msi",
+];
+
+/// Returns `true` if a directory name is an OS/volume bookkeeping directory that
+/// should be excluded from scans, watchers, and folder listings.
+pub fn is_system_junk_dir(name: &str) -> bool {
+    SYSTEM_JUNK_DIRS
+        .iter()
+        .any(|junk| name.eq_ignore_ascii_case(junk))
 }
 
 /// Returns `true` if a file or directory is hidden: either its name starts

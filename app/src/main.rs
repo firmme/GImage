@@ -50,6 +50,7 @@ fn init_logging() {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    util::init_local_offset();
     #[cfg(target_os = "macos")]
     if let Some(result) = updater::apply_from_args() {
         return result.map_err(Into::into);
@@ -73,11 +74,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     paths::ensure_dir(&paths::log_dir())?;
 
     let db_path = paths::catalog_db_path();
-    let catalog = match Catalog::open(&db_path) {
-        Ok(catalog) => catalog,
+    let (catalog, catalog_reader) = match Catalog::open(&db_path) {
+        Ok(catalog) => {
+            let reader = Catalog::open_reader(&db_path)
+                .map_err(|error| tracing::warn!(%error, "could not open read-only catalog connection"))
+                .ok();
+            (catalog, reader)
+        }
         Err(error) => {
             tracing::error!(%error, "failed to open catalog, using in-memory index");
-            Catalog::open_in_memory()?
+            (Catalog::open_in_memory()?, None)
         }
     };
 
@@ -88,10 +94,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         paths::thumbnail_cache_dir(),
         settings.thumbnail_memory_bytes(),
     )?);
-    if let Ok(freed) = cache.set_disk_budget(settings.disk_cache_bytes()) {
-        if freed > 0 {
-            tracing::info!(freed, "pruned thumbnail cache");
-        }
+    {
+        let cache = Arc::clone(&cache);
+        let disk_budget = settings.disk_cache_bytes();
+        let _ = std::thread::Builder::new()
+            .name("gimage-cache-prune".into())
+            .spawn(move || {
+                if let Ok(freed) = cache.set_disk_budget(disk_budget)
+                    && freed > 0
+                {
+                    tracing::info!(freed, "pruned thumbnail cache");
+                }
+            });
     }
 
     let (event_tx, event_rx) = crossbeam_channel::unbounded::<events::AppEvent>();
@@ -100,7 +114,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (render_tx, render_rx) = crossbeam_channel::unbounded();
     let (probe_tx, probe_rx) = crossbeam_channel::unbounded::<(i64, std::path::PathBuf)>();
 
-    let core = Arc::new(AppCore::new(
+    let mut core = AppCore::new(
         engine,
         cache,
         catalog,
@@ -111,10 +125,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         render_tx,
         probe_tx,
         paths::app_data_dir(),
-    ));
+    );
+    if let Some(reader) = catalog_reader {
+        core = core.with_catalog_reader(reader);
+    }
+    let core = Arc::new(core);
     core.restore_interrupted_tasks();
 
     let ui = MainWindow::new()?;
+    native::set_owner(ui.window());
     {
         let app = ui.global::<App>();
         app.set_browser_left_width(f32::from(settings.browser_sidebar_widths[0]));
@@ -196,17 +215,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Callbacks enqueue actions (Slint can invoke them re-entrantly during model
     // updates); background workers send AppEvents. Both trigger a coalesced
-    // event-loop wakeup so updates apply immediately instead of waiting for the
-    // periodic timer, while the timer still drives time-based checks.
+    // event-loop wakeup, and a single-shot deadline timer sleeps completely
+    // whenever there are no active animations, debounces, or playback timers.
     thread_local! {
         static UI_PUMP: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
     }
+    let timer = Rc::new(slint::Timer::default());
     let pump: Rc<dyn Fn()> = {
         let core = Arc::clone(&core);
         let state = Rc::clone(&state);
         let queue = Rc::clone(&queue);
         let window = ui.as_weak();
         let drag_input = Rc::clone(&drag_input);
+        let timer = Rc::clone(&timer);
         Rc::new(move || {
             if state.try_borrow_mut().is_err() {
                 return;
@@ -219,7 +240,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 action(&mut state.borrow_mut());
                 ran_ui_action = true;
             }
-            let (drag, from_inbox) = {
+            let (drag, from_inbox, next_delay) = {
                 let mut state = state.borrow_mut();
                 state.tick();
                 #[cfg(target_os = "macos")]
@@ -228,7 +249,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     state.handle_macos_menu_actions();
                 }
                 if ran_ui_action { state.sync_settings_window(); }
-                state.take_drag_paths()
+                let (drag, from_inbox) = state.take_drag_paths();
+                let next_delay = state.next_tick_delay(std::time::Instant::now());
+                (drag, from_inbox, next_delay)
             };
             if let Some(ui) = window.upgrade() {
                 let outside_drag = {
@@ -252,6 +275,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if !queue.borrow().is_empty() || core.has_pending_events() {
                 core.wake_ui();
             }
+            if let Some(delay) = next_delay {
+                timer.start(
+                    slint::TimerMode::SingleShot,
+                    delay.max(Duration::from_millis(4)),
+                    move || {
+                        UI_PUMP.with(|cell| {
+                            let pump = cell.borrow().clone();
+                            if let Some(pump) = pump {
+                                pump();
+                            }
+                        });
+                    },
+                );
+            } else {
+                timer.stop();
+            }
         })
     };
     UI_PUMP.with(|cell| *cell.borrow_mut() = Some(Rc::clone(&pump)));
@@ -270,15 +309,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let core = Arc::clone(&core);
         ui::set_action_waker(Some(Arc::new(move || core.wake_ui())));
     }
-    let timer = slint::Timer::default();
-    {
-        let pump = Rc::clone(&pump);
-        timer.start(
-            slint::TimerMode::Repeated,
-            Duration::from_millis(16),
-            move || pump(),
-        );
-    }
+    pump();
 
     if let Some(warning) = settings_warning {
         core.toast(format!("设置读取失败，已使用默认值：{warning}"), true);

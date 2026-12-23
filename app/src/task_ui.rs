@@ -176,11 +176,10 @@ impl UiState {
                 sum += task.progress;
             }
         }
-        if let Some(app) = self.app() {
-            app.set_active_tasks(active);
-            app.set_task_progress(if known > 0 { sum / known as f32 } else { -1.0 });
-            app.set_task_spinning(active > known);
-        }
+        let app = self.app();
+        app.set_active_tasks(active);
+        app.set_task_progress(if known > 0 { sum / known as f32 } else { -1.0 });
+        app.set_task_spinning(active > known);
     }
 
     pub(super) fn cancel_task(&mut self, id: i64) {
@@ -201,13 +200,13 @@ impl UiState {
             _ => return,
         };
         if overwrite {
-            self.pending_confirm = Some(PendingConfirm::RetryOverwrite(id));
-            let app = self.ui.global::<App>();
-            app.set_confirm_title("继续覆盖同名文件？".into());
-            app.set_confirm_body("仅处理失败和未执行的项目。目标已变更的文件会保留。".into());
-            app.set_confirm_label("确认覆盖".into());
-            app.set_confirm_danger(true);
-            app.set_confirm_open(true);
+            self.open_confirm(
+                PendingConfirm::RetryOverwrite(id),
+                "继续覆盖同名文件？",
+                "仅处理失败和未执行的项目。目标已变更的文件会保留。",
+                "确认覆盖",
+                true,
+            );
         } else {
             self.run_retry(id);
         }
