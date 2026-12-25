@@ -2026,6 +2026,46 @@ fn folder_cards_offer_drag_and_sub_assets_splitter_resizes() {
     assert_eq!(app.get_media_grid_bottom() - app.get_media_grid_top(), browser_height);
     ElementHandle::find_by_accessible_label(&window, "展开子素材").next().unwrap().mock_single_click(Button::Left);
     assert!(!app.get_child_assets_collapsed());
+
+    ElementHandle::find_by_accessible_label(&window, "收起目录").next().unwrap().mock_single_click(Button::Left);
+    assert!(app.get_child_folders_collapsed());
+    assert_eq!(window.window().size(), size);
+    assert_eq!(app.get_media_grid_bottom() - app.get_media_grid_top(), browser_height);
+    ElementHandle::find_by_accessible_label(&window, "展开目录").next().unwrap().mock_single_click(Button::Left);
+    assert!(!app.get_child_folders_collapsed());
+}
+
+#[test]
+fn preview_reopen_resets_zoom_according_to_user_setting() {
+    let window = window();
+    let app = window.global::<App>();
+    app.set_dpi_scale(2.0);
+    app.set_preview_id(7);
+    app.set_preview_w(1600);
+    app.set_preview_h(1200);
+    app.set_preview_source_w(1600);
+    app.set_preview_source_h(1200);
+    app.set_preview_canvas_w(800.0);
+    app.set_preview_canvas_h(600.0);
+    app.set_page(1);
+
+    // Zoom in manually, then reopen with "适应窗口" (0).
+    app.invoke_preview_set_percent(250.0);
+    assert!(!app.get_preview_fit_mode());
+    app.set_settings_preview_zoom(0);
+    app.invoke_preview_reset_zoom();
+    assert!(app.get_preview_fit_mode());
+    assert_eq!(app.get_preview_pan_x(), 0.0);
+    assert_eq!(app.get_preview_pan_y(), 0.0);
+
+    // Zoom in manually, then reopen with "1:1" (1).
+    app.invoke_preview_set_percent(250.0);
+    app.set_settings_preview_zoom(1);
+    app.invoke_preview_reset_zoom();
+    assert!(!app.get_preview_fit_mode());
+    assert!((app.get_preview_zoom() * app.get_dpi_scale() - 1.0).abs() < 1e-4);
+    assert_eq!(app.get_preview_pan_x(), 0.0);
+    assert_eq!(app.get_preview_pan_y(), 0.0);
 }
 
 #[test]

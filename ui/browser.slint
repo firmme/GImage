@@ -930,16 +930,17 @@ export component BrowserPage inherits Rectangle {
                         }
                     }
 
-                    if !App.search-active && App.child-folders.length > 0 && App.file-grid-prefix == 0: FolderPane {
+                    if !App.search-active && App.child-folders.length > 0 && App.file-grid-prefix == 0 && !(App.show-descendants && App.child-folders-collapsed): FolderPane {
                         folder-context-requested(folder, x, y) => { root.show-folder-menu(folder, x, y); }
                     }
-                    if !App.search-active && App.show-descendants && App.child-folders.length > 0: SectionResize {
+                    if !App.search-active && App.show-descendants && App.child-folders.length > 0 && !App.child-folders-collapsed: SectionResize {
                         label: "调整子文件夹区域高度";
                         content-height: App.child-height;
                         resized(value) => { App.child-pane-height = clamp(value, 64px, max(64px, App.window-height * 0.7)); }
                     }
                     if !App.search-active && App.show-descendants: HorizontalLayout {
                         height: 30px;
+                        spacing: 4px;
                         SectionTitle { text: "子素材"; }
                         Rectangle { horizontal-stretch: 1; }
                         if App.child-folder-scope != "": AppButton {
@@ -947,6 +948,15 @@ export component BrowserPage inherits Rectangle {
                             ghost: true;
                             text: "显示全部";
                             clicked => { App.select-child-folder(""); }
+                        }
+                        if App.child-folders.length > 0 && App.file-grid-prefix == 0: AppButton {
+                            height: 24px;
+                            compact: true;
+                            ghost: true;
+                            icon: App.child-folders-collapsed ? "chevron-down" : "chevron-up";
+                            text: App.child-folders-collapsed ? "展开目录" : "收起目录";
+                            tip: App.child-folders-collapsed ? "展开目录" : "收起目录";
+                            clicked => { App.child-folders-collapsed = !App.child-folders-collapsed; }
                         }
                         if App.child-folder-scope == "": IconButton {
                             side: 26px;

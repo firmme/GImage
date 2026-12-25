@@ -276,6 +276,7 @@ static void open_urls(__unused id delegate, __unused SEL command, __unused NSApp
 
 static __weak NSWindow *browserWindow;
 static unsigned navigationMask;
+static NSEvent *lastLeftMouseEvent;
 
 void gi_navigation(void *view, unsigned mask) {
     browserWindow = ((__bridge NSView *)view).window;
@@ -408,6 +409,16 @@ void gi_register_file_open(void) {
     menu_target = [GIMenuTarget new];
     menu_target.pending = [NSMutableArray new];
     attach_file_open(NSApp);
+    [NSEvent addLocalMonitorForEventsMatchingMask:
+        NSEventMaskLeftMouseDown | NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp
+        handler:^NSEvent *(NSEvent *event) {
+            if (event.type == NSEventTypeLeftMouseUp) {
+                lastLeftMouseEvent = nil;
+            } else {
+                lastLeftMouseEvent = event;
+            }
+            return event;
+        }];
     // Winit merges touch and momentum phases. Inspect them separately so a
     // single flick cannot consume two history entries.
     __block CGFloat dx = 0, dy = 0;
@@ -546,11 +557,17 @@ bool gi_wallpaper(const unsigned char *pixels, int width, int height, const char
     }
 }
 
+bool gi_left_mouse_pressed(void) {
+    return (NSEvent.pressedMouseButtons & 1) != 0;
+}
+
 @interface GIDragSource : NSObject <NSDraggingSource>
 @end
 @implementation GIDragSource
 - (NSDragOperation)draggingSession:(NSDraggingSession *)session sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
-    return context == NSDraggingContextOutsideApplication ? NSDragOperationCopy : NSDragOperationNone;
+    return context == NSDraggingContextOutsideApplication
+        ? (NSDragOperationCopy | NSDragOperationLink | NSDragOperationGeneric)
+        : NSDragOperationNone;
 }
 @end
 bool gi_drag(void *native, const char *const *paths, size_t count) {
@@ -560,27 +577,45 @@ bool gi_drag(void *native, const char *const *paths, size_t count) {
         if (!(NSEvent.pressedMouseButtons & 1)) return false;
         NSWindow *window = view.window;
         if (!window) return false;
-        NSPoint location = [window mouseLocationOutsideOfEventStream];
-        NSEvent *event = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged location:location
-            modifierFlags:NSEvent.modifierFlags timestamp:NSProcessInfo.processInfo.systemUptime
-            windowNumber:window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1];
+        NSEvent *current = NSApp.currentEvent;
+        NSEvent *event = nil;
+        if (current && current.window == window &&
+            (current.type == NSEventTypeLeftMouseDragged || current.type == NSEventTypeLeftMouseDown)) {
+            event = current;
+        } else if (lastLeftMouseEvent && lastLeftMouseEvent.window == window) {
+            event = lastLeftMouseEvent;
+        } else {
+            NSPoint location = [window mouseLocationOutsideOfEventStream];
+            event = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged location:location
+                modifierFlags:NSEvent.modifierFlags timestamp:NSProcessInfo.processInfo.systemUptime
+                windowNumber:window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1];
+        }
         if (!event) return false;
         NSMutableArray<NSDraggingItem *> *items = [NSMutableArray new];
-        NSPoint point = [view convertPoint:location fromView:nil];
+        NSPoint point = [view convertPoint:event.locationInWindow fromView:nil];
+        NSFileManager *fm = NSFileManager.defaultManager;
         for (size_t i = 0; i < count; ++i) {
             if (!paths[i]) continue;
-            NSURL *file = url(paths[i]);
+            NSString *nsPath = [fm stringWithFileSystemRepresentation:paths[i] length:strlen(paths[i])];
+            BOOL isDir = NO;
+            if (nsPath) [fm fileExistsAtPath:nsPath isDirectory:&isDir];
+            NSURL *file = [NSURL fileURLWithFileSystemRepresentation:paths[i] isDirectory:isDir relativeToURL:nil];
             if (!file) continue;
             NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:file];
             if (!item) continue;
-            [item setDraggingFrame:NSMakeRect(point.x - 20, point.y - 20, 40, 40)
-                contents:[NSWorkspace.sharedWorkspace iconForFile:file.path]];
+            NSImage *icon = [NSWorkspace.sharedWorkspace iconForFile:file.path];
+            [item setDraggingFrame:NSMakeRect(point.x - 20, point.y - 20, 40, 40) contents:icon];
             [items addObject:item];
         }
         if (items.count == 0) return false;
         static GIDragSource *source;
         if (!source) source = [GIDragSource new];
-        return [view beginDraggingSessionWithItems:items event:event source:source] != nil;
+        NSDraggingSession *session = [view beginDraggingSessionWithItems:items event:event source:source];
+        if (session) {
+            lastLeftMouseEvent = nil;
+            return true;
+        }
+        return false;
     }
 }
 

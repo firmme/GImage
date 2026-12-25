@@ -45,6 +45,7 @@ impl GridGeometry {
     }
 
     fn folder_pane(app: &App<'_>) -> Option<Self> {
+        if app.get_show_descendants() && app.get_child_folders_collapsed() { return None; }
         let geometry = Self {
             gap: app.get_card_gap(),
             placements: None,
@@ -125,11 +126,35 @@ impl GridGeometry {
     }
 }
 
-#[derive(Default)]
 struct BoxInput {
-    cursor: (f32, f32),
+    cursor: Option<(f32, f32)>,
     start: Option<(GridGeometry, (f32, f32), i32)>,
     mode: i32,
+    focused: bool,
+    focused_at: Option<std::time::Instant>,
+}
+
+impl Default for BoxInput {
+    fn default() -> Self {
+        Self {
+            cursor: None,
+            start: None,
+            mode: 0,
+            focused: true,
+            focused_at: None,
+        }
+    }
+}
+
+fn primary_button_still_held() -> bool {
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        return crate::macos::left_mouse_pressed();
+    }
+    #[cfg(not(all(target_os = "macos", not(test))))]
+    {
+        true
+    }
 }
 
 impl BoxInput {
@@ -164,21 +189,35 @@ impl BoxInput {
                     0
                 };
             }
-            WindowEvent::Focused(false) | WindowEvent::KeyboardInput { .. }
-                if app.get_page() != 0 =>
-            {
+            WindowEvent::KeyboardInput { .. } if app.get_page() != 0 => {
                 self.start = None;
                 app.set_box_visible(false);
             }
-            WindowEvent::Focused(false) => {
+            WindowEvent::Focused(active) => {
+                self.focused = *active;
                 self.start = None;
                 app.set_box_visible(false);
+                if *active {
+                    self.focused_at = Some(std::time::Instant::now());
+                } else {
+                    self.cursor = None;
+                    self.focused_at = None;
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.cursor = None;
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let position = position.to_logical::<f32>(scale);
-                self.cursor = (position.x, position.y);
+                let point = (position.x, position.y);
+                self.cursor = Some(point);
+                if self.start.is_some() && !primary_button_still_held() {
+                    self.start = None;
+                    app.set_box_visible(false);
+                    return false;
+                }
                 if let Some((grid, anchor, _)) = &self.start {
-                    let [x, y, right, bottom] = grid.box_rect(*anchor, self.cursor);
+                    let [x, y, right, bottom] = grid.box_rect(*anchor, point);
                     app.set_box_x(x);
                     app.set_box_y(y);
                     app.set_box_width(right - x);
@@ -192,12 +231,18 @@ impl BoxInput {
                 button: MouseButton::Left,
                 ..
             } => {
+                let just_focused = self
+                    .focused_at
+                    .is_some_and(|at| at.elapsed() < Duration::from_millis(120));
                 if !overlay_open
+                    && self.focused
+                    && !just_focused
+                    && let Some(cursor) = self.cursor
                     && let Some(grid) = [GridGeometry::folder_pane(&app), GridGeometry::from_app(&app)]
-                        .into_iter().flatten().find(|grid| grid.contains(self.cursor))
-                    && !grid.card_at(self.cursor)
+                        .into_iter().flatten().find(|grid| grid.contains(cursor))
+                    && !grid.card_at(cursor)
                 {
-                    self.start = Some((grid, self.cursor, self.mode));
+                    self.start = Some((grid, cursor, self.mode));
                     app.set_focus_grid(app.get_focus_grid().wrapping_add(1));
                     return true;
                 }
@@ -209,7 +254,8 @@ impl BoxInput {
             } => {
                 if let Some((grid, anchor, mode)) = self.start.take() {
                     app.set_box_visible(false);
-                    let indices = grid.intersecting(grid.box_rect(anchor, self.cursor));
+                    let end = self.cursor.unwrap_or(anchor);
+                    let indices = grid.intersecting(grid.box_rect(anchor, end));
                     let folders = grid.count == 0;
                     push(queue, move |state| state.select_browser_box(indices, SelectionMode::frame(mode), folders));
                     return true;
@@ -247,11 +293,17 @@ impl DragInput {
                 self.outside = position.x < 0.0 || position.y < 0.0 || position.x >= size.width || position.y >= size.height;
                 self.cursor = (!self.outside).then_some((position.x, position.y));
                 self.update(window);
+                if self.outside && self.pressed && self.session.is_some() {
+                    super::wake_ui_action();
+                }
             }
             WindowEvent::CursorLeft { .. } => {
                 self.outside = true;
                 self.cursor = None;
                 self.update(window);
+                if self.pressed && self.session.is_some() {
+                    super::wake_ui_action();
+                }
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
                 self.pressed = true;
@@ -629,6 +681,9 @@ fn drop_target_at(app: &App<'_>, point: Option<(f32, f32)>, dragged: Option<(&[P
                     let index = grid.slot_at((x, y)).filter(|index| *index < grid.folder_count)?;
                     return app.get_child_folders().row_data(index).map(|folder| folder.path);
                 }
+                if app.get_show_descendants() && app.get_child_folders_collapsed() {
+                    return None;
+                }
                 if x < app.get_child_left()
                     || x >= app.get_child_left() + app.get_child_width()
                     || y < app.get_child_top()
@@ -1003,6 +1058,7 @@ impl UiState {
         app.set_child_folder_scope("".into());
         app.set_show_descendants(false);
         app.set_child_assets_collapsed(false);
+        app.set_child_folders_collapsed(false);
         app.set_folder_name(if inbox { file_name_of(&path).into() } else { "临时文件列表".into() });
         app.set_folder_path("".into());
         self.inbox.current_path = inbox.then(|| path.clone());
@@ -1160,7 +1216,7 @@ mod tests {
         let mut click = |at| {
             window.window().dispatch_event(UiEvent::PointerMoved { position: at });
             place_grid_gap(at);
-            box_input.cursor = (at.x, at.y);
+            box_input.cursor = Some((at.x, at.y));
             assert!(!box_input.handle(&window, 1.0, &press(ElementState::Pressed), &queue));
             window.window().dispatch_event(UiEvent::PointerPressed { position: at, button: PointerEventButton::Left });
             i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
@@ -1247,5 +1303,45 @@ mod tests {
         assert_eq!(mixed.slot_at((110.0, 85.0)), Some(0));
         assert_eq!(mixed.slot_at((330.0, 85.0)), Some(2));
         assert_eq!(mixed.intersecting([105.0, 83.0, 415.0, 110.0]), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn box_selection_does_not_trigger_on_focus_activation_click() {
+        use slint::winit_030::winit::dpi::PhysicalPosition;
+        use slint::winit_030::winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
+        i_slint_backend_testing::init_no_event_loop();
+        let window = MainWindow::new().unwrap();
+        let app = window.global::<App>();
+        app.set_page(0);
+        app.set_loaded_images(1);
+        app.set_file_grid_x(100.0);
+        app.set_file_grid_y(80.0);
+        app.set_file_grid_width(400.0);
+        app.set_file_grid_height(300.0);
+        app.set_file_card_width(100.0);
+        app.set_file_row_height(100.0);
+        let queue = Default::default();
+        let mut box_input = BoxInput::default();
+        let move_to = |x, y| WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: PhysicalPosition::new(x, y),
+        };
+        let press = WindowEvent::MouseInput {
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+            device_id: DeviceId::dummy(),
+        };
+
+        // Cursor was in empty grid space before losing focus.
+        box_input.handle(&window, 1.0, &move_to(350.0, 200.0), &queue);
+        box_input.handle(&window, 1.0, &WindowEvent::Focused(false), &queue);
+
+        // Clicking back into GImage from another foreground app must not enter marquee mode.
+        assert!(!box_input.handle(&window, 1.0, &press, &queue));
+        box_input.handle(&window, 1.0, &WindowEvent::Focused(true), &queue);
+        box_input.handle(&window, 1.0, &move_to(350.0, 200.0), &queue);
+        assert!(!box_input.handle(&window, 1.0, &press, &queue));
+        box_input.handle(&window, 1.0, &move_to(420.0, 260.0), &queue);
+        assert!(!app.get_box_visible());
     }
 }

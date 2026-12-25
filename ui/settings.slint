@@ -304,6 +304,17 @@ component SettingsPage inherits Rectangle {
                                     }
                                 }
                                 SettingRow {
+                                    label: "默认预览缩放";
+                                    Segmented {
+                                        options: ["适应窗口", "1:1"];
+                                        current: App.settings-preview-zoom;
+                                        changed(i) => {
+                                            App.settings-preview-zoom = i;
+                                            App.settings-apply();
+                                        }
+                                    }
+                                }
+                                SettingRow {
                                     label: "减少动画";
                                     AppToggle {
                                         label: "减少动画";

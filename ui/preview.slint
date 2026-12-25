@@ -247,7 +247,7 @@ export component PreviewPage inherits Rectangle {
     }
     changed canvas-w => { App.preview-canvas-w = root.canvas-w; }
     changed canvas-h => { App.preview-canvas-h = root.canvas-h; }
-    changed image-key => { App.preview-fit-image(); }
+    changed image-key => { App.preview-reset-zoom(); }
     changed immersive => {
         if (root.immersive) { root.reveal-chrome(false); }
         else { chrome-timeout.stop(); }

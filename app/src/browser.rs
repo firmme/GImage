@@ -1010,7 +1010,9 @@ impl UiState {
             return;
         }
         let app = self.ui.global::<App>();
-        if !app.get_search_active() && app.get_file_grid_prefix() == 0
+        if !app.get_search_active()
+            && app.get_file_grid_prefix() == 0
+            && !(app.get_show_descendants() && app.get_child_folders_collapsed())
             && (self.focused_folder().is_some() || self.browser.entries.is_empty() || app.get_child_assets_collapsed())
         {
             let folders = self.browser.folder_covers.iter().map(|folder| folder.path.clone()).collect();
@@ -1186,7 +1188,9 @@ impl UiState {
         if !self.grid_selection_available() { return; }
         let app = self.ui.global::<App>();
         let mixed = app.get_file_grid_prefix() > 0;
-        let folders_visible = !app.get_search_active() && !self.browser.folder_covers.is_empty();
+        let folders_visible = !app.get_search_active()
+            && !self.browser.folder_covers.is_empty()
+            && !(app.get_show_descendants() && app.get_child_folders_collapsed());
         let files_visible = !self.browser.entries.is_empty()
             && (!app.get_show_descendants() || !app.get_child_assets_collapsed());
         let current = self.focused_item();
@@ -1338,6 +1342,7 @@ impl UiState {
         app.set_preview_h(0);
         app.set_exif_open(false);
         app.set_preview_id(id as i32);
+        app.invoke_preview_reset_zoom();
         app.set_preview_image(slint::Image::default());
         app.set_preview_loading(true);
         app.set_preview_video(video);
@@ -1955,6 +1960,7 @@ impl UiState {
         app.set_search_loading(app.get_search_active() && self.core.current_session().is_some());
         if app.get_search_active() {
             app.set_child_assets_collapsed(false);
+            app.set_child_folders_collapsed(false);
         }
         self.clear_browser_selection();
         self.browser.pending_reload = Some(Instant::now() + Duration::from_millis(320));

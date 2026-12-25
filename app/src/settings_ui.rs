@@ -8,6 +8,7 @@ impl UiState {
         app.set_settings_mem_mb(settings.memory_cache_mb as i32);
         app.set_settings_disk_mb(settings.disk_cache_mb as i32);
         app.set_settings_external_drop(settings.external_drop_action.index());
+        app.set_settings_preview_zoom(settings.preview_zoom_mode.index());
         app.set_settings_recursive(settings.recursive_scan);
         app.set_settings_hidden(settings.include_hidden);
         app.set_settings_low_power(settings.low_power);
@@ -66,6 +67,8 @@ impl UiState {
         settings.disk_cache_mb = draft.get_settings_disk_mb().max(32) as u32;
         settings.external_drop_action =
             gimage_core::settings::ExternalDropAction::from_index(draft.get_settings_external_drop());
+        settings.preview_zoom_mode =
+            gimage_core::settings::PreviewZoomMode::from_index(draft.get_settings_preview_zoom());
         settings.recursive_scan = draft.get_settings_recursive();
         settings.include_hidden = draft.get_settings_hidden();
         settings.low_power = draft.get_settings_low_power();
@@ -115,6 +118,7 @@ impl UiState {
         app.set_context_convert(convert);
         app.set_context_rename(rename);
         app.set_settings_external_drop(settings.external_drop_action.index());
+        app.set_settings_preview_zoom(settings.preview_zoom_mode.index());
         app.set_settings_clipboard_path_previews(settings.clipboard_path_previews);
         app.set_scan_depth_limit(i32::from(settings.effective_scan_depth()));
         theme.set_dark(matches!(settings.theme, gimage_core::Theme::Dark));

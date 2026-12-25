@@ -22,6 +22,8 @@ unsafe extern "C" {
     fn gi_take_menu_actions(append: unsafe extern "C" fn(*mut c_void, i32), ctx: *mut c_void);
     fn gi_print(pixels: *const u8, width: i32, height: i32, title: *const c_char) -> i32;
     fn gi_wallpaper(pixels: *const u8, width: i32, height: i32, path: *const c_char) -> bool;
+    #[cfg_attr(test, allow(dead_code))]
+    fn gi_left_mouse_pressed() -> bool;
     fn gi_drag(view: *mut c_void, paths: *const *const c_char, len: usize) -> bool;
     fn gi_video_open(view: *mut c_void, path: *const c_char) -> *mut c_void;
     fn gi_mount_smb(
@@ -203,6 +205,11 @@ fn dimensions(image: &RgbaImage) -> Result<(i32, i32), String> {
     let width = i32::try_from(image.width).map_err(|error| error.to_string())?;
     let height = i32::try_from(image.height).map_err(|error| error.to_string())?;
     Ok((width, height))
+}
+
+#[cfg_attr(test, allow(dead_code))]
+pub fn left_mouse_pressed() -> bool {
+    unsafe { gi_left_mouse_pressed() }
 }
 
 pub fn drag(window: &slint::Window, paths: &[PathBuf]) -> Result<(), String> {

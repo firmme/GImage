@@ -518,6 +518,7 @@ impl UiState {
             app.set_child_folder_scope("".into());
             app.set_show_descendants(false);
             app.set_child_assets_collapsed(false);
+            app.set_child_folders_collapsed(false);
             app.set_temporary_browser(false);
             app.set_inbox_path("".into());
             app.set_scan_in_place(false);

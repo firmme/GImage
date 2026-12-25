@@ -288,6 +288,7 @@ export global App {
     in-out property <[LibraryRow]> libraries: [];
     in-out property <[LibraryRow]> library-tree: [];
     in-out property <int> settings-external-drop: 0;
+    in-out property <int> settings-preview-zoom: 0;
     in-out property <bool> transfer-open: false;
     in-out property <string> transfer-destination: "";
     in-out property <int> transfer-count: 0;
@@ -330,6 +331,7 @@ export global App {
     in-out property <[string]> inbox-move-tree: [];
     callback inbox-folder-move-choice(int);
     in-out property <bool> child-assets-collapsed: false;
+    in-out property <bool> child-folders-collapsed: false;
     in-out property <length> child-pane-height: 0px;
     in-out property <bool> drop-browser-area: false;
     in-out property <bool> drop-active: false;
@@ -422,6 +424,16 @@ export global App {
         self.preview-fit-mode = true;
         self.preview-pan-x = 0px;
         self.preview-pan-y = 0px;
+    }
+    public function preview-reset-zoom() {
+        if (self.settings-preview-zoom == 1) {
+            self.preview-fixed-scale = 1 / self.dpi-scale;
+            self.preview-fit-mode = false;
+            self.preview-pan-x = 0px;
+            self.preview-pan-y = 0px;
+        } else {
+            self.preview-fit-image();
+        }
     }
     public function preview-zoom-at(next-scale: float, mx: length, my: length) {
         if (self.preview-video || self.preview-w <= 0) { return; }
