@@ -149,6 +149,13 @@ pub enum AppEvent {
         id: i64,
         image: slint::SharedPixelBuffer<slint::Rgba8Pixel>,
     },
+    PreviewTilesReady {
+        seq: u64,
+        id: i64,
+        width: u32,
+        height: u32,
+        tiles: Vec<crate::preview_buffer::PreviewPixelTile>,
+    },
     RenderFailed {
         seq: u64,
         kind: RenderKind,

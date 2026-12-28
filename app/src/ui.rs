@@ -1067,6 +1067,7 @@ impl UiState {
                     if id >= 0 { self.show_search_hits(id); }
                     self.restore_navigation_preview(generation);
                 }
+                if self.browser.loaded > offset { self.advance_keyboard_end(generation); } else { self.browser.pending_keyboard_end = None; }
             }
             AppEvent::PageFailed { generation, error } => {
                 if generation != self.generation {
@@ -1077,6 +1078,7 @@ impl UiState {
                 }
                 self.browser.loading_more = false;
                 self.app().set_loading_more(false);
+                self.browser.pending_keyboard_end = None;
                 self.toast(format!("加载图片失败：{error}"), true);
             }
             AppEvent::ThumbnailCacheHit => self.request_visible_thumbnails(),
@@ -1174,6 +1176,7 @@ impl UiState {
                         self.browser.preview.width = width;
                         self.browser.preview.height = height;
                         let app = self.app();
+                        app.set_preview_tiles(slint::ModelRc::default());
                         app.set_preview_image(slint::Image::from_rgba8(image));
                         app.set_preview_w(width as i32);
                         app.set_preview_h(height as i32);
@@ -1195,6 +1198,27 @@ impl UiState {
                         app.set_edit_loading(false);
                     }
                 }
+            }
+            AppEvent::PreviewTilesReady { seq, id, width, height, tiles } => {
+                if self.page != 1 || seq != self.browser.preview.seq || self.animated_preview.active() {
+                    return;
+                }
+                self.browser.preview.width = width;
+                self.browser.preview.height = height;
+                let app = self.app();
+                let tiles = tiles.into_iter().map(|tile| crate::PreviewTile {
+                    x: tile.x as i32, y: tile.y as i32,
+                    w: tile.image.width() as i32,
+                    h: tile.image.height() as i32,
+                    pixels: slint::Image::from_rgba8(tile.image),
+                }).collect::<Vec<_>>();
+                app.set_preview_w(width as i32);
+                app.set_preview_h(height as i32);
+                app.set_preview_tiles(slint::ModelRc::new(Rc::new(VecModel::from(tiles))));
+                app.set_preview_image(slint::Image::default());
+                app.set_preview_loading(false);
+                app.set_preview_id(id as i32);
+                self.core.preview_buffer.prefetch();
             }
             AppEvent::OpenFileFailed { generation, path, error, missing } => {
                 if missing && generation == self.generation && self.page == 0 {
@@ -1585,6 +1609,18 @@ impl UiState {
         }
     }
 
+    pub(super) fn file_copy_path_text(&self, id: i64, path: &std::path::Path) -> Option<String> {
+        // A browser context action on a marked item applies to the whole
+        // selection. Preview/editor and a clicked unmarked item remain single-file.
+        if self.page == 0 && self.browser.marked.contains(&id)
+            && self.browser.marked.len() + self.browser.marked_folders.len() > 1
+        {
+            let paths = self.selection_paths_with_missing(Some(id), true);
+            return (!paths.is_empty()).then(|| copied_paths_text(&paths));
+        }
+        Some(display_path(path))
+    }
+
     fn file_action(&mut self, id: i64, action: &str) {
         let Some(meta) = actions::image_meta_for(&self.core, id) else {
             return;
@@ -1645,7 +1681,11 @@ impl UiState {
                     self.toast(error, true);
                 }
             }
-            "copy-path" => self.copy_text(display_path(&meta.path)),
+            "copy-path" => {
+                if let Some(text) = self.file_copy_path_text(id, &meta.path) {
+                    self.copy_text(text);
+                }
+            }
             "copy-name" => self.copy_text(file_name_of(&meta.path)),
             "copy-file" | "cut-file" => {
                 let cut = action == "cut-file";
@@ -1823,6 +1863,10 @@ pub fn wire(ui: &MainWindow, queue: ActionQueue) {
     simple!(on_redo, |s| s.redo());
     simple!(on_prev_image, |s| s.navigate(-1));
     simple!(on_next_image, |s| s.navigate(1));
+    {
+        let queue = Rc::clone(&queue);
+        app.on_preview_edge(move |end| push(&queue, move |s| s.preview_edge(end)));
+    }
     simple!(on_open_export, |s| s.open_export_copy());
     simple!(on_clear_all_filters, |s| s.clear_all_filters());
     simple!(on_open_batch_export, |s| s.set_page(5));

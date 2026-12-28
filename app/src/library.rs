@@ -698,30 +698,35 @@ impl UiState {
                 }
             }
             "rename" => self.app().set_tree_rename(display.into()),
-            "up" | "down" => {
+            "up" | "down" | "home" | "end" | "page-up" | "page-down" => {
                 let app = self.ui.global::<App>();
                 let index = usize::try_from(app.get_tree_index()).unwrap_or(0);
-                let next = if action == "up" {
-                    index.checked_sub(1)
-                } else {
-                    index.checked_add(1)
+                let rows = &self.library.tree_rows;
+                let Some(last) = rows.len().checked_sub(1) else { return; };
+                let page = app.get_tree_visible_rows().max(1) as usize;
+                let backward = matches!(action, "up" | "page-up" | "home");
+                let target = match action {
+                    "home" => 0, "end" => last,
+                    "page-up" => index.saturating_sub(page),
+                    "page-down" => index.saturating_add(page).min(last),
+                    "up" => index.saturating_sub(1),
+                    _ => index.saturating_add(1).min(last),
                 };
-                if let Some(next) = next {
-                    let candidate = if action == "up" {
-                        self.library.tree_rows.get(..=next)
-                            .and_then(|rows| rows.iter().rposition(|row| row.available))
-                    } else {
-                        self.library.tree_rows.get(next..)
-                            .and_then(|rows| rows.iter().position(|row| row.available)).map(|offset| next + offset)
-                    };
-                    if let Some(index) = candidate {
-                        app.set_tree_index(index as i32);
-                        app.set_tree_focus(self.library.tree_rows[index].path.clone());
-                        app.set_tree_reveal_request(app.get_tree_reveal_request().wrapping_add(1));
-                    }
+                let candidate = if action == "home" {
+                    rows.iter().position(|row| row.available)
+                } else if action == "end" {
+                    rows.iter().rposition(|row| row.available)
+                } else if backward {
+                    rows.get(..=target).and_then(|rows| rows.iter().rposition(|row| row.available))
+                } else {
+                    rows.get(target..).and_then(|rows| rows.iter().position(|row| row.available)).map(|offset| target + offset)
+                };
+                if let Some(index) = candidate {
+                    app.set_tree_index(index as i32);
+                    app.set_tree_focus(rows[index].path.clone());
+                    app.set_tree_reveal_request(app.get_tree_reveal_request().wrapping_add(1));
                 }
-            }
-            "collapse" => {
+            }            "collapse" => {
                 self.library.group_serial.fetch_add(1, Ordering::AcqRel);
                 self.library.expanded.remove(&path);
                 self.rebuild_library();
@@ -1166,6 +1171,10 @@ impl UiState {
     }
 
     pub(super) fn selection_paths(&self, id: Option<i64>) -> Vec<PathBuf> {
+        self.selection_paths_with_missing(id, false)
+    }
+
+    pub(super) fn selection_paths_with_missing(&self, id: Option<i64>, include_missing: bool) -> Vec<PathBuf> {
         if self.browser.query_pending || self.browser.pending_reload.is_some() {
             return Vec::new();
         }
@@ -1179,7 +1188,7 @@ impl UiState {
         if self.page == 0 {
             let Some(session) = self.core.current_session() else { return Vec::new(); };
             let mut filter = session.filter.clone();
-            filter.include_missing = false;
+            filter.include_missing = include_missing;
             let mut paths = self.core.read_catalog_for(&session).selected_paths(session.id, &filter, &ids).unwrap_or_else(|error| {
                 tracing::warn!(%error, "could not resolve selected paths");
                 Vec::new()
@@ -1195,7 +1204,7 @@ impl UiState {
         }
         ids.into_iter()
             .filter_map(|id| actions::image_meta_for(&self.core, id))
-            .filter(|meta| !meta.missing)
+            .filter(|meta| include_missing || !meta.missing)
             .map(|meta| meta.path)
             .collect()
     }
@@ -1224,6 +1233,12 @@ impl UiState {
                 }
             }
             "step" | "extend" => self.step_browser_grid(delta, key == "extend"),
+            "home" | "end" => self.jump_browser_edge(key == "end", delta != 0),
+            "page-up" | "page-down" => self.page_browser_grid(key == "page-down", delta != 0),
+            "copy-path" => {
+                let paths = self.selection_paths_with_missing(None, true);
+                if !paths.is_empty() { self.copy_text(copied_paths_text(&paths)); }
+            }
             "copy" | "cut" => {
                 let cut = key == "cut";
                 let paths = self.selection_paths(None);

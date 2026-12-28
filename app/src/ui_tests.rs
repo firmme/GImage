@@ -1557,6 +1557,82 @@ fn preview_zoom_field_accepts_manual_input_wheel_and_fit_menu() {
 }
 
 #[test]
+fn copying_paths_from_multiselection_keeps_one_full_path_per_line() {
+    let temp = tempfile::tempdir().unwrap();
+    let names = ["a file.png", "b-\u{76f8}\u{518c}.png", "unselected.png"];
+    for name in names {
+        std::fs::write(temp.path().join(name), b"fixture").unwrap();
+    }
+    let scan = scan_folder(temp.path(), &ScanOptions::default(), &CancellationToken::new(), |_| {}).unwrap();
+    let mut catalog = Catalog::open_in_memory().unwrap();
+    let folder_id = catalog.upsert_folder(temp.path()).unwrap();
+    catalog.sync_scan(folder_id, &scan).unwrap();
+    let page = catalog.images_page(folder_id, &Default::default(), &Default::default(), 0, 10).unwrap();
+    let asset = |name: &str| page.items.iter().find(|item| item.file_name == name).unwrap().clone();
+    let first = asset(names[0]);
+    let second = asset(names[1]);
+    let other = asset(names[2]);
+    let (events, event_rx) = crossbeam_channel::unbounded();
+    let (thumbs, _thumb_rx) = crossbeam_channel::unbounded();
+    let (renders, _render_rx) = crossbeam_channel::unbounded();
+    let (probes, _probe_rx) = crossbeam_channel::unbounded();
+    let core = Arc::new(AppCore::new(
+        Arc::new(RustImageEngine::new(EngineOptions::default())),
+        Arc::new(ThumbnailCache::new(temp.path().join("thumbs"), 1024 * 1024).unwrap()),
+        catalog, Settings::default(), events, event_rx, thumbs, renders, probes, temp.path().to_path_buf(),
+    ));
+    core.set_session(Some(crate::core::FolderSession {
+        id: folder_id, generation: 0, path: temp.path().to_path_buf(), sort: Default::default(),
+        filter: Default::default(), total: page.total, temporary_catalog: None,
+    }));
+    let window = window();
+    let app = window.global::<App>();
+    let mut state = ui::UiState::new(Arc::clone(&core), &window);
+    let queue: ui::ActionQueue = Rc::new(RefCell::new(Default::default()));
+    ui::wire(&window, Rc::clone(&queue));
+    core.emit(crate::events::AppEvent::PageReady {
+        generation: 0, offset: 0, total: page.total, items: page.items,
+    });
+    state.tick();
+    let pump = |state: &mut ui::UiState| {
+        loop {
+            let Some(action) = queue.borrow_mut().pop_front() else { break };
+            action(state);
+        }
+        state.tick();
+    };
+    app.invoke_cell_clicked(first.id as i32, 0);
+    pump(&mut state);
+    assert_eq!(state.file_copy_path_text(first.id, &first.path), Some(crate::util::display_path(&first.path)));
+    app.invoke_cell_clicked(second.id as i32, 1);
+    pump(&mut state);
+    assert_eq!(app.get_marked_count(), 2);
+    let mut expected = [crate::util::display_path(&first.path), crate::util::display_path(&second.path)];
+    expected.sort();
+    let text = state.file_copy_path_text(first.id, &first.path).unwrap();
+    assert_eq!(text, expected.join("\n"));
+    assert_eq!(text.lines().count(), 2);
+    assert_eq!(state.file_copy_path_text(second.id, &second.path).unwrap(), text);
+    assert_eq!(state.file_copy_path_text(other.id, &other.path), Some(crate::util::display_path(&other.path)));
+    app.invoke_clear_marked();
+    pump(&mut state);
+    assert_eq!(state.file_copy_path_text(first.id, &first.path), Some(crate::util::display_path(&first.path)));
+    let key = |text: slint::SharedString| {
+        window.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        window.window().dispatch_event(WindowEvent::KeyReleased { text });
+    };
+    // Exercise shortcuts via the real window FocusScope, not just handlers.
+    app.set_focus_grid(app.get_focus_grid() + 1);
+    key(Key::Home.into()); pump(&mut state);
+    assert_eq!(app.get_selected_id(), first.id as i32);
+    key(Key::End.into()); pump(&mut state);
+    assert_eq!(app.get_selected_id(), other.id as i32);
+    key(Key::PageUp.into()); pump(&mut state);
+    assert_eq!(app.get_selected_id(), first.id as i32);
+    key(Key::PageDown.into()); pump(&mut state);
+    assert_eq!(app.get_selected_id(), other.id as i32);
+}
+#[test]
 fn filtering_invalidates_old_selection_before_delete() {
     use slint::private_unstable_api::re_exports::{WindowInner, WindowKind};
     let temp = tempfile::tempdir().unwrap();

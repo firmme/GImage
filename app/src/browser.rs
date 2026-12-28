@@ -136,6 +136,7 @@ pub(super) struct BrowserState {
     pub(super) total: u64,
     pub(super) loaded: u32,
     pub(super) loading_more: bool,
+    pub(super) pending_keyboard_end: Option<(u64, bool)>,
     pub(super) columns: usize,
     rows_columns: usize,
     rows_folders: usize,
@@ -182,6 +183,7 @@ impl BrowserState {
             total: 0,
             loaded: 0,
             loading_more: false,
+            pending_keyboard_end: None,
             columns: 4,
             rows_columns: 4,
             rows_folders: 0,
@@ -947,6 +949,7 @@ impl UiState {
     }
 
     pub(super) fn clear_browser_selection(&mut self) {
+        self.browser.pending_keyboard_end = None;
         self.set_marked(HashSet::new());
         self.browser.selection_anchor = None;
         self.clear_selection();
@@ -1154,6 +1157,7 @@ impl UiState {
     }
 
     fn select_grid_item(&mut self, item: GridItem, mode: SelectionMode, folder_pane: bool) {
+        self.browser.pending_keyboard_end = None;
         if !self.grid_selection_available() { return; }
         match mode {
             SelectionMode::Toggle => {
@@ -1185,6 +1189,7 @@ impl UiState {
     }
 
     pub(super) fn step_browser_grid(&mut self, delta: i32, range: bool) {
+        self.browser.pending_keyboard_end = None;
         if !self.grid_selection_available() { return; }
         let app = self.ui.global::<App>();
         let mixed = app.get_file_grid_prefix() > 0;
@@ -1242,6 +1247,59 @@ impl UiState {
         if !folder_pane && target + columns >= mixed_grid_count { self.load_more(); }
     }
 
+    pub(super) fn page_browser_grid(&mut self, forward: bool, range: bool) {
+        let app = self.app();
+        let folder_pane = app.get_file_grid_prefix() == 0 && self.focused_folder().is_some();
+        let (height, row, columns) = if folder_pane {
+            (app.get_child_height(), app.get_child_row_height(), app.get_child_columns().max(1))
+        } else {
+            (app.get_file_grid_height(), app.get_file_row_height(), self.browser.columns.max(1) as i32)
+        };
+        let rows = (height / row.max(1.0)).floor().max(1.0) as i32;
+        let count = rows.saturating_mul(columns).max(1);
+        self.step_browser_grid(if forward { count } else { -count }, range);
+    }
+
+    pub(super) fn jump_browser_edge(&mut self, end: bool, range: bool) {
+        self.browser.pending_keyboard_end = None;
+        if !self.grid_selection_available() { return; }
+        let app = self.app();
+        let folder_pane = app.get_file_grid_prefix() == 0
+            && (self.focused_folder().is_some() || self.browser.entries.is_empty())
+            && !self.browser.folder_covers.is_empty();
+        if end && !folder_pane && (self.browser.loaded as u64) < self.browser.total {
+            // End targets the final result; load pages using the existing
+            // background pipeline. Other navigation cancels the request.
+            self.browser.pending_keyboard_end = Some((self.generation, range));
+            self.load_more();
+            return;
+        }
+        let count = if folder_pane { self.browser.folder_covers.len() }
+            else { self.browser.entries.len() + self.grid_folder_count(false) };
+        let Some(last) = count.checked_sub(1) else { return };
+        let target = if end { last } else { 0 };
+        if let Some(item) = self.grid_item(target, folder_pane) {
+            self.select_grid_item(item, if range { SelectionMode::Range } else { SelectionMode::Replace }, folder_pane);
+            let app = self.app();
+            if folder_pane {
+                app.set_reveal_grid_index(-1);
+                app.set_reveal_folder_index(target as i32);
+            } else {
+                app.set_reveal_folder_index(-1);
+                app.set_reveal_grid_index(target as i32);
+                self.browser.flow.reveal(&app, target);
+            }
+        }
+    }
+
+    pub(super) fn advance_keyboard_end(&mut self, generation: u64) {
+        if let Some((expected, range)) = self.browser.pending_keyboard_end.take() {
+            if generation == expected && self.page == 0 {
+                self.jump_browser_edge(true, range);
+            }
+        }
+    }
+
     pub(super) fn set_preview_window(&self, id: i64, path: PathBuf) {
         let mut neighbors = Vec::new();
         if let Some(session) = self.core.current_session().filter(|session| session.id > 0) {
@@ -1266,6 +1324,7 @@ impl UiState {
         let app = self.app();
         app.set_preview_video(false);
         app.set_video_play_overlay(false);
+        app.set_preview_tiles(slint::ModelRc::default());
         app.set_preview_image(slint::Image::default());
     }
 
@@ -1343,6 +1402,7 @@ impl UiState {
         app.set_exif_open(false);
         app.set_preview_id(id as i32);
         app.invoke_preview_reset_zoom();
+        app.set_preview_tiles(slint::ModelRc::default());
         app.set_preview_image(slint::Image::default());
         app.set_preview_loading(true);
         app.set_preview_video(video);
@@ -1485,6 +1545,7 @@ impl UiState {
             app.set_preview_loading(false);
             self.core.preview_buffer.prefetch();
         }
+        self.app().set_preview_tiles(slint::ModelRc::default());
         self.app().set_preview_image(slint::Image::from_rgba8(image));
     }
 
@@ -1585,6 +1646,20 @@ impl UiState {
         }
     }
 
+    pub(super) fn preview_edge(&mut self, end: bool) {
+        if self.page != 1 { return; }
+        let Some(session) = self.core.current_session() else { return; };
+        let target = {
+            let catalog = self.core.read_catalog_for(&session);
+            let offset = if end { self.browser.total.saturating_sub(1).min(u32::MAX as u64) as u32 } else { 0 };
+            catalog.images_page(session.id, &session.sort, &session.filter, offset, 1)
+                .ok().and_then(|page| page.items.into_iter().next())
+        };
+        if let Some(meta) = target && meta.id != self.browser.preview.id {
+            self.open_preview(meta.id);
+        }
+    }
+
     pub(super) fn navigate(&mut self, delta: i32) {
         let Some(session) = self.core.current_session() else {
             return;
@@ -1605,6 +1680,7 @@ impl UiState {
     }
 
     pub(super) fn select_child_folder(&mut self, display: &str) {
+        self.browser.pending_keyboard_end = None;
         if self.page != 0 {
             return;
         }
@@ -1761,6 +1837,7 @@ impl UiState {
             watch.rebind_generation(generation);
         }
         self.generation = generation;
+        self.browser.pending_keyboard_end = None;
         self.browser.query_pending = true;
         app.set_search_loading(app.get_search_active());
         self.browser.loading_more = false;
@@ -1776,6 +1853,7 @@ impl UiState {
         self.browser.flow = Default::default();
         self.browser.entries.clear();
         self.browser.entry_by_id.clear();
+        self.browser.pending_keyboard_end = None;
         self.browser.loaded = 0;
         self.browser.total = 0;
         self.browser.loading_more = false;

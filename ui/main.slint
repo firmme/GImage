@@ -1,6 +1,6 @@
 import { Icon } from "icons.slint";
 import { Theme } from "theme.slint";
-import { App, ChildFolder, ConvertRow, FolderRow, FormatChip, GridRow, ImageCell, InboxFolderRow, LibraryRow, RenameRow, TaskRow } from "state.slint";
+import { App, ChildFolder, ConvertRow, FolderRow, FormatChip, GridRow, ImageCell, InboxFolderRow, LibraryRow, PreviewTile, RenameRow, TaskRow } from "state.slint";
 import { BrowserPage, BrowserStatusBar } from "browser.slint";
 import { PreviewStatusBar } from "preview.slint";
 import { EditorPage, EditorStatusBar } from "editor.slint";
@@ -147,6 +147,30 @@ export component MainWindow inherits Window {
                 if (App.fullscreen) { root.toggle-fullscreen(); }
                 App.page-requested(0);
                 return accept;
+            }
+            if (App.page <= 1 && event.modifiers.control && event.modifiers.shift
+                && (event.text == "c" || event.text == "C")) {
+                if (App.page == 0) { App.browser-key("copy-path", 0); }
+                else if (App.preview-id >= 0) { App.file-action(App.preview-id, "copy-path"); }
+                return accept;
+            }
+            if (App.page == 1 && !event.modifiers.control && !event.modifiers.alt) {
+                if (event.text == Key.Home || event.text == Key.End) { App.preview-edge(event.text == Key.End); return accept; }
+                if (event.text == Key.PageUp) { App.prev-image(); return accept; }
+                if (event.text == Key.PageDown) { App.next-image(); return accept; }
+                if (!App.preview-video) {
+                    if (event.text == "+" || event.text == "=") { App.preview-set-percent(App.preview-zoom * App.dpi-scale * 125); return accept; }
+                    if (event.text == "-") { App.preview-set-percent(App.preview-zoom * App.dpi-scale * 80); return accept; }
+                    if (event.text == "0") { App.preview-fit-image(); return accept; }
+                    if (event.text == "1") { App.preview-actual-size(); return accept; }
+                }
+            }
+            if (App.page == 0 && !event.modifiers.control && !event.modifiers.alt) {
+                let extend = event.modifiers.shift ? 1 : 0;
+                if (event.text == Key.Home) { App.browser-key("home", extend); return accept; }
+                if (event.text == Key.End) { App.browser-key("end", extend); return accept; }
+                if (event.text == Key.PageUp) { App.browser-key("page-up", extend); return accept; }
+                if (event.text == Key.PageDown) { App.browser-key("page-down", extend); return accept; }
             }
             if (App.page <= 1) {
                 if (event.modifiers.alt) {
@@ -385,5 +409,5 @@ export component MainWindow inherits Window {
     }
 }
 
-export { App, ChildFolder, ImageCell, GridRow, TaskRow, FolderRow, InboxFolderRow, LibraryRow, FormatChip, ConvertRow, RenameRow }
+export { App, ChildFolder, ImageCell, GridRow, TaskRow, FolderRow, InboxFolderRow, LibraryRow, FormatChip, ConvertRow, RenameRow, PreviewTile }
 export { Theme }

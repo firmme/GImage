@@ -505,6 +505,7 @@ export component LibrarySidebar inherits Rectangle {
                 if (shortcut && (event.text == "/" || event.text == Key.Delete || event.text == Key.F2 || event.text == Key.LeftArrow || event.text == Key.RightArrow)) { return accept; }
                 if (event.text == "/") { App.directory-action(App.tree-focus, event.modifiers.control ? "siblings" : "expand-all"); return accept; }
                 if (event.modifiers.control) {
+                    if (event.modifiers.shift && (event.text == "c" || event.text == "C")) { App.directory-action(App.tree-focus, "copy-path"); return accept; }
                     if (shortcut && event.text != Key.Return) { return accept; }
                     if (App.macos && event.text == Key.Backspace) {
                         if (library-root) { App.remove-library(App.tree-focus); }
@@ -523,6 +524,10 @@ export component LibrarySidebar inherits Rectangle {
                     else { App.directory-action(App.tree-focus, "recycle"); }
                     return accept;
                 }
+                if (event.text == Key.Home) { App.tree-action(App.tree-focus, "home"); return accept; }
+                if (event.text == Key.End) { App.tree-action(App.tree-focus, "end"); return accept; }
+                if (event.text == Key.PageUp) { App.tree-action(App.tree-focus, "page-up"); return accept; }
+                if (event.text == Key.PageDown) { App.tree-action(App.tree-focus, "page-down"); return accept; }
                 if (event.text == Key.F6) { return reject; }
                 if (event.text == Key.LeftArrow) { App.tree-action(App.tree-focus, "collapse"); return accept; }
                 if (event.text == Key.RightArrow) { App.tree-action(App.tree-focus, "expand"); return accept; }
@@ -540,6 +545,7 @@ export component LibrarySidebar inherits Rectangle {
                 }
             }
             tree := ListView {
+                changed visible-height => { App.tree-visible-rows = max(1, floor(self.visible-height / 30px)); }
                 property <int> active-index: App.tree-index;
                 property <int> reveal-request: App.tree-reveal-request;
                 function reveal-active() {

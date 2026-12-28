@@ -207,6 +207,20 @@ pub fn spawn_render_worker(core: Arc<AppCore>, rx: Receiver<Option<RenderRequest
                 }
                 match result {
                     Ok(image) => {
+                        if request.kind == RenderKind::Preview {
+                            let tiles = crate::preview_buffer::preview_tiles(&image);
+                            if !tiles.is_empty() {
+                                let (width, height) = (image.width(), image.height());
+                                drop(image);
+                                // A newer image may have been chosen while cutting tiles.
+                                if request.seq == core.render_seq.load(std::sync::atomic::Ordering::SeqCst) {
+                                    core.emit(AppEvent::PreviewTilesReady {
+                                        seq: request.seq, id: request.id, width, height, tiles,
+                                    });
+                                }
+                                continue;
+                            }
+                        }
                         core.emit(AppEvent::RenderReady {
                             seq: request.seq,
                             kind: request.kind,

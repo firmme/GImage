@@ -131,6 +131,14 @@ pub fn display_path(path: &Path) -> String {
     }
 }
 
+/// Clipboard text for multiple files: one complete, display-normalized path per line.
+pub fn copied_paths_text(paths: &[PathBuf]) -> String {
+    let mut lines: Vec<_> = paths.iter().map(|path| display_path(path)).collect();
+    lines.sort_unstable();
+    lines.dedup();
+    lines.join("\n")
+}
+
 #[cfg(windows)]
 pub fn smb_path(address: &str) -> Option<PathBuf> {
     let address = address.trim();

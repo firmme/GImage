@@ -293,13 +293,31 @@ export component PreviewPage inherits Rectangle {
                 height: max(0px, canvas.height - self.y - 70px);
             }
 
-            if !App.preview-video && App.preview-w > 0: Image {
+            if !App.preview-video && App.preview-w > 0 && App.preview-tiles.length == 0: Image {
                 source: App.preview-image;
                 x: (canvas.width - self.width) / 2 + App.preview-pan-x;
                 y: (canvas.height - self.height) / 2 + App.preview-pan-y;
                 width: root.source-w * App.preview-zoom * 1px;
                 height: root.source-h * App.preview-zoom * 1px;
                 image-fit: fill;
+            }
+
+            // Position each original-pixel tile in the same full-image
+            // coordinate system. Offscreen tiles stay invisible, so the
+            // renderer uploads only tiles intersecting the current viewport.
+            for tile in App.preview-tiles: Image {
+                x: (canvas.width - root.img-w) / 2 + App.preview-pan-x
+                    + root.img-w * tile.x / max(1, App.preview-w);
+                y: (canvas.height - root.img-h) / 2 + App.preview-pan-y
+                    + root.img-h * tile.y / max(1, App.preview-h);
+                width: root.img-w * (tile.x + tile.w) / max(1, App.preview-w)
+                    - root.img-w * tile.x / max(1, App.preview-w);
+                height: root.img-h * (tile.y + tile.h) / max(1, App.preview-h)
+                    - root.img-h * tile.y / max(1, App.preview-h);
+                source: tile.pixels;
+                image-fit: fill;
+                visible: !App.preview-video && self.x + self.width > 0px && self.y + self.height > 0px
+                    && self.x < canvas.width && self.y < canvas.height;
             }
 
             if App.preview-loading: Text {

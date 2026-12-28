@@ -18,6 +18,14 @@ export struct ImageCell {
     hidden: bool,
 }
 
+export struct PreviewTile {
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    pixels: image,
+}
+
 export struct Placement {
     slot: int,
     row: int,
@@ -248,6 +256,7 @@ export global App {
     in-out property <int> focus-grid: 0;
     in-out property <bool> tree-keyboard-active: false;
     in-out property <int> tree-index: -1;
+    in-out property <int> tree-visible-rows: 10;
     in-out property <int> tree-reveal-request: 0;
     in-out property <int> tree-restore-request: 0;
     in-out property <length> tree-restore-top: 0px;
@@ -392,6 +401,7 @@ export global App {
     in-out property <length> video-height: 0px;
     callback video-command(string, float);
     in-out property <image> preview-image;
+    in-out property <[PreviewTile]> preview-tiles;
     in-out property <int> preview-w: 0;
     in-out property <int> preview-h: 0;
     in-out property <int> preview-source-w: 0;
@@ -659,6 +669,7 @@ export global App {
     callback choose-mark-color();
     callback prev-image();
     callback next-image();
+    callback preview-edge(bool);
 
     callback edit-param-changed(string, float);
     callback rotate-cw();

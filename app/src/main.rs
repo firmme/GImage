@@ -156,12 +156,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let weak = ui.as_weak();
+        #[cfg(windows)]
+        let restore_maximized = std::cell::Cell::new(false);
         ui.on_toggle_fullscreen(move || {
             if let Some(ui) = weak.upgrade() {
                 let fullscreen = !ui.window().is_fullscreen();
-                ui.window().set_fullscreen(fullscreen);
-                native::set_window_shadow(ui.window(), !fullscreen);
                 let app = ui.global::<App>();
+                #[cfg(windows)]
+                {
+                    if fullscreen {
+                        // Winit retains the maximized flag and saved work-area
+                        // placement when entering borderless fullscreen. Restore
+                        // before applying the fullscreen window style, then
+                        // restore the previous state after exiting.
+                        let was_maximized = ui.window().is_maximized();
+                        restore_maximized.set(was_maximized);
+                        if was_maximized {
+                            ui.window().set_maximized(false);
+                            ui.set_window_maximized(false);
+                        }
+                        native::set_window_shadow(ui.window(), false);
+                        ui.window().set_fullscreen(true);
+                    } else {
+                        ui.window().set_fullscreen(false);
+                        native::set_window_shadow(ui.window(), true);
+                        if restore_maximized.replace(false) {
+                            ui.window().set_maximized(true);
+                            ui.set_window_maximized(true);
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    ui.window().set_fullscreen(fullscreen);
+                    native::set_window_shadow(ui.window(), !fullscreen);
+                }
                 app.set_fullscreen(fullscreen);
                 app.set_preview_chrome(true);
             }
