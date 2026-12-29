@@ -306,6 +306,9 @@ export component LibrarySidebar inherits Rectangle {
         shared-recent-menu.show-at-pointer(x, y);
     }
 
+    property <length> tree-left: tree.absolute-position.x;
+    property <length> tree-right: tree-left + max(0px, tree.visible-width
+        - (App.library-tree.length * 30px > tree.visible-height + 1px ? 8px : 0px));
     property <length> tree-top: tree.absolute-position.y;
     property <length> tree-bottom: tree-top + (App.library-collapsed ? 0px : tree.visible-height);
     property <length> tree-scroll: tree.content-y;
@@ -314,7 +317,11 @@ export component LibrarySidebar inherits Rectangle {
         App.tree-bottom = root.tree-bottom;
         App.tree-scroll = root.tree-scroll;
         App.tree-width = root.width;
+        App.tree-left = root.tree-left;
+        App.tree-right = root.tree-right;
     }
+    changed tree-left => { root.report-tree-geometry(); }
+    changed tree-right => { root.report-tree-geometry(); }
     changed tree-top => { root.report-tree-geometry(); }
     changed tree-bottom => { root.report-tree-geometry(); }
     changed tree-scroll => { root.report-tree-geometry(); }

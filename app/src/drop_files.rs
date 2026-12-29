@@ -312,7 +312,7 @@ impl DragInput {
                 self.pressed = false;
                 if let Some(drag) = self.session.take() {
                     let app = window.global::<App>();
-                    let target = drop_target_at(&app, self.cursor, Some((&drag.paths, drag.from_inbox)));
+                    let target = drop_target_at(&app, self.cursor.filter(|_| !overlay_open(window)), Some((&drag.paths, drag.from_inbox)));
                     clear_drop(&app);
                     if !target.is_empty() {
                         push(queue, move |state| state.drop_on_library_from(drag.paths, target.as_str(), true, drag.from_inbox));
@@ -357,7 +357,7 @@ impl DragInput {
         let Some(drag) = &self.session else { return; };
         let app = window.global::<App>();
         app.set_drop_moving(true);
-        let target = drop_target_at(&app, self.cursor, Some((&drag.paths, drag.from_inbox)));
+        let target = drop_target_at(&app, self.cursor.filter(|_| !overlay_open(window)), Some((&drag.paths, drag.from_inbox)));
         let valid = !target.is_empty();
         app.set_drop_valid(valid);
         app.set_drop_active(self.cursor.is_some());
@@ -636,7 +636,7 @@ fn update_drop_target(window: &MainWindow, dragged: Option<(&[PathBuf], bool)>) 
         .and_then(|hwnd| crate::transfer::cursor_in_client(hwnd, window.window().scale_factor()));
     #[cfg(target_os = "macos")]
     let point = crate::macos::drop_point(window.window());
-    drop_target_at(&app, point, dragged)
+    drop_target_at(&app, point.filter(|_| dragged.is_none() || !overlay_open(window)), dragged)
 }
 
 fn drop_target_at(app: &App<'_>, point: Option<(f32, f32)>, dragged: Option<(&[PathBuf], bool)>) -> slint::SharedString {
@@ -644,8 +644,10 @@ fn drop_target_at(app: &App<'_>, point: Option<(f32, f32)>, dragged: Option<(&[P
     let tree_target = point
         .filter(|&(x, y)| {
             app.get_browser_left_open()
-                && x >= 0.0
-                && x < app.get_tree_width()
+                && !app.get_fullscreen()
+                && !app.get_library_collapsed()
+                && x >= app.get_tree_left()
+                && x < app.get_tree_right()
                 && y >= app.get_tree_top()
                 && y < app.get_tree_bottom()
         })
@@ -661,41 +663,16 @@ fn drop_target_at(app: &App<'_>, point: Option<(f32, f32)>, dragged: Option<(&[P
     let tree_index = tree_target.as_ref().map_or(-1, |(index, _)| *index);
     let target = tree_target.map(|(_, path)| path).or_else(|| {
             point.and_then(|(x, y)| {
-                if !app.get_inbox_path().is_empty() { return None; }
+                if !app.get_inbox_path().is_empty() || app.get_search_active() { return None; }
                 if app.get_file_grid_prefix() > 0 {
                     let grid = GridGeometry::from_app(app).filter(|grid| grid.contains((x, y)))?;
                     let index = grid.slot_at((x, y)).filter(|index| *index < grid.folder_count)?;
                     return app.get_child_folders().row_data(index).map(|folder| folder.path);
                 }
-                if app.get_show_descendants() && app.get_child_folders_collapsed() {
-                    return None;
-                }
-                if x < app.get_child_left()
-                    || x >= app.get_child_left() + app.get_child_width()
-                    || y < app.get_child_top()
-                    || y >= app.get_child_top() + app.get_child_height()
-                {
-                    return None;
-                }
-                let width = app.get_child_card_width();
-                let height = app.get_child_row_height();
-                if width <= 0.0 || height <= 8.0 {
-                    return None;
-                }
-                let x = x - app.get_child_left();
-                let y = y - app.get_child_top() - app.get_child_scroll();
-                if y < 0.0 || x % (width + app.get_card_gap()) >= width || y % height >= height - app.get_card_gap() {
-                    return None;
-                }
-                let column = (x / (width + app.get_card_gap())) as usize;
-                let row = (y / height) as usize;
-                let columns = app.get_child_columns().max(1) as usize;
-                if column >= columns {
-                    return None;
-                }
-                app.get_child_folders()
-                    .row_data(row * columns + column)
-                    .map(|folder| folder.path)
+                // Only the visible folder pane's actual card rectangles qualify.
+                let grid = GridGeometry::folder_pane(app).filter(|grid| grid.contains((x, y)))?;
+                let index = grid.slot_at((x, y))?;
+                app.get_child_folders().row_data(index).map(|folder| folder.path)
             })
         })
         .unwrap_or_default();
@@ -703,7 +680,12 @@ fn drop_target_at(app: &App<'_>, point: Option<(f32, f32)>, dragged: Option<(&[P
         x >= app.get_media_grid_left() && x < app.get_media_grid_right()
             && y >= app.get_media_grid_top() && y < app.get_media_grid_bottom()
     });
-    let browser_target = target.is_empty() && over_grid && !app.get_folder_path().is_empty();
+    // Importing a file from another application onto a collection is still
+    // useful. Internal drags must end over an explicit directory row/card:
+    // a recursive collection includes files whose parent is not the current
+    // directory, so dropping onto its background would silently flatten it.
+    let browser_target = dragged.is_none() && target.is_empty()
+        && over_grid && !app.get_folder_path().is_empty();
     let target = if browser_target { app.get_folder_path() } else { target };
     let valid = !target.is_empty() && dragged.is_none_or(|(paths, inbox)| {
         valid_internal_target(paths, target.as_str()) && (!inbox || !app.get_watch_directories().iter().any(|watch| {
@@ -1169,6 +1151,105 @@ mod tests {
         assert_eq!(queue.borrow().len(), 1);
         assert!(!app.get_drop_active());
         assert!(app.get_drop_highlight().is_empty());
+    }
+
+    #[test]
+    fn descendant_assets_require_an_explicit_folder_drop() {
+        use slint::winit_030::winit::dpi::PhysicalPosition;
+        i_slint_backend_testing::init_no_event_loop();
+        let window = MainWindow::new().unwrap();
+        window.window().set_size(PhysicalSize::new(1360, 860));
+        window.show().unwrap();
+        let app = window.global::<App>();
+        app.set_folder_path("D:/Media".into());
+        app.set_show_descendants(true);
+        app.set_library_tree(ModelRc::new(VecModel::from(vec![
+            crate::LibraryRow { path: "D:/Media".into(), name: "Media".into(), available: true, ..Default::default() },
+            crate::LibraryRow { path: "D:/Destination".into(), name: "Destination".into(), available: true, ..Default::default() },
+        ])));
+        app.set_grid_rows(ModelRc::new(VecModel::from(vec![GridRow {
+            cells: ModelRc::new(VecModel::from(vec![ImageCell {
+                id: 42, name: "source.png".into(), ..Default::default()
+            }])),
+        }])));
+        app.set_loaded_images(1);
+        slint::platform::update_timers_and_animations();
+        let grid = (
+            (app.get_media_grid_left() + app.get_media_grid_right()) / 2.0,
+            (app.get_media_grid_top() + app.get_media_grid_bottom()) / 2.0,
+        );
+        assert!(app.get_media_grid_right() > app.get_media_grid_left());
+        assert!(app.get_media_grid_bottom() > app.get_media_grid_top());
+        let destination = ElementHandle::find_by_accessible_label(&window, "Destination").next().unwrap().absolute_position();
+        let tree = (destination.x + 40.0, destination.y + 15.0);
+        let queue = Default::default();
+        let mut drag = DragInput::default();
+        let position = |(x, y): (f32, f32)| WindowEvent::CursorMoved {
+            position: PhysicalPosition::new(f64::from(x), f64::from(y)), device_id: DeviceId::dummy()
+        };
+        let mouse = |state| WindowEvent::MouseInput {
+            state, button: MouseButton::Left, device_id: DeviceId::dummy()
+        };
+        let sources = vec!["D:/Media/Child/source.png".into(), "D:/Media/Other/other.png".into()];
+        drag.handle(&window, 1.0, &position(grid), &queue);
+        drag.handle(&window, 1.0, &mouse(ElementState::Pressed), &queue);
+        drag.begin(&window, sources.clone(), false);
+        // The current collection contains descendants, but its background is
+        // not a folder drop target. Previously this selected D:/Media.
+        assert!(!app.get_drop_valid(), "grid background must not target the parent collection");
+        assert!(!app.get_drop_browser_area());
+        let padding = (app.get_tree_left() - 1.0, tree.1);
+        drag.handle(&window, 1.0, &position(padding), &queue);
+        assert!(!app.get_drop_valid(), "sidebar padding is not a directory");
+        drag.handle(&window, 1.0, &position(tree), &queue);
+        assert_eq!(app.get_drop_highlight(), "D:/Destination");
+        drag.handle(&window, 1.0, &position(grid), &queue);
+        assert!(!app.get_drop_valid());
+        assert!(app.get_drop_highlight().is_empty());
+        drag.handle(&window, 1.0, &mouse(ElementState::Released), &queue);
+        assert!(queue.borrow().is_empty(), "release after leaving a folder must not enqueue a move");
+        // External imports retain the existing current-folder drop behavior.
+        assert_eq!(super::drop_target_at(&app, Some(grid), None), "D:/Media");
+        // An explicitly targeted directory is still accepted.
+        drag.handle(&window, 1.0, &position(grid), &queue);
+        drag.handle(&window, 1.0, &mouse(ElementState::Pressed), &queue);
+        drag.begin(&window, sources, false);
+        drag.handle(&window, 1.0, &position(tree), &queue);
+        assert!(app.get_drop_valid());
+        drag.handle(&window, 1.0, &mouse(ElementState::Released), &queue);
+        assert_eq!(queue.borrow().len(), 1);
+    }
+
+    #[test]
+    fn only_visible_folder_cards_accept_internal_drops() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = MainWindow::new().unwrap();
+        window.window().set_size(PhysicalSize::new(1360, 860));
+        window.show().unwrap();
+        let app = window.global::<App>();
+        app.set_folder_path("D:/Media".into());
+        app.set_show_descendants(true);
+        app.set_child_folders(ModelRc::new(VecModel::from(vec![
+            crate::ChildFolder { name: "Destination".into(), path: "D:/Media/Destination".into(), ..Default::default() },
+            crate::ChildFolder { name: "Other".into(), path: "D:/Media/Other".into(), ..Default::default() },
+        ])));
+        slint::platform::update_timers_and_animations();
+        let card = ElementHandle::find_by_accessible_label(&window, "Destination").next().unwrap();
+        let at = card.absolute_position();
+        let size = card.size();
+        let source = vec!["D:/Media/Child/source.png".into()];
+        let center = (at.x + size.width / 2.0, at.y + size.height / 2.0);
+        let gap = (at.x + size.width + app.get_card_gap() / 2.0, center.1);
+        let target = |point| super::drop_target_at(&app, Some(point), Some((&source, false)));
+        assert_eq!(target(center), "D:/Media/Destination");
+        assert_eq!(app.get_drop_highlight(), "D:/Media/Destination");
+        assert!(target(gap).is_empty(), "gap between cards must not target a folder");
+        assert!(app.get_drop_highlight().is_empty());
+        app.set_child_folders_collapsed(true);
+        assert!(target(center).is_empty(), "collapsed pane must not keep accepting stale geometry");
+        app.set_child_folders_collapsed(false);
+        app.set_search_active(true);
+        assert!(target(center).is_empty(), "search hides the folder pane");
     }
 
     #[test]
