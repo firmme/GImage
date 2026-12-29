@@ -302,22 +302,37 @@ export component PreviewPage inherits Rectangle {
                 image-fit: fill;
             }
 
-            // Position each original-pixel tile in the same full-image
-            // coordinate system. Offscreen tiles stay invisible, so the
-            // renderer uploads only tiles intersecting the current viewport.
-            for tile in App.preview-tiles: Image {
-                x: (canvas.width - root.img-w) / 2 + App.preview-pan-x
-                    + root.img-w * tile.x / max(1, App.preview-w);
-                y: (canvas.height - root.img-h) / 2 + App.preview-pan-y
-                    + root.img-h * tile.y / max(1, App.preview-h);
-                width: root.img-w * (tile.x + tile.w) / max(1, App.preview-w)
-                    - root.img-w * tile.x / max(1, App.preview-w);
-                height: root.img-h * (tile.y + tile.h) / max(1, App.preview-h)
-                    - root.img-h * tile.y / max(1, App.preview-h);
-                source: tile.pixels;
-                image-fit: fill;
-                visible: !App.preview-video && self.x + self.width > 0px && self.y + self.height > 0px
+            // Clip to shared device-pixel boundaries, but sample the original
+            // image coordinate system with overlapping source gutters. Each
+            // screen pixel is drawn by exactly one tile (including alpha).
+            property <float> tile-dpi: max(0.1, App.dpi-scale);
+            property <length> image-left: (canvas.width - root.img-w) / 2 + App.preview-pan-x;
+            property <length> image-top: (canvas.height - root.img-h) / 2 + App.preview-pan-y;
+            function snap-tile(v: length, canvas-origin: length) -> length {
+                return round((v + canvas-origin) / 1px * self.tile-dpi) / self.tile-dpi * 1px - canvas-origin;
+            }
+            for tile in App.preview-tiles: Rectangle {
+                property <length> left-edge: canvas.snap-tile(canvas.image-left + root.img-w * tile.x / max(1, App.preview-w), canvas.absolute-position.x);
+                property <length> top-edge: canvas.snap-tile(canvas.image-top + root.img-h * tile.y / max(1, App.preview-h), canvas.absolute-position.y);
+                property <length> right-edge: canvas.snap-tile(canvas.image-left + root.img-w * (tile.x + tile.w) / max(1, App.preview-w), canvas.absolute-position.x);
+                property <length> bottom-edge: canvas.snap-tile(canvas.image-top + root.img-h * (tile.y + tile.h) / max(1, App.preview-h), canvas.absolute-position.y);
+                x: self.left-edge;
+                y: self.top-edge;
+                width: max(0px, self.right-edge - self.left-edge);
+                height: max(0px, self.bottom-edge - self.top-edge);
+                clip: true;
+                background: transparent;
+                visible: !App.preview-video && self.width > 0px && self.height > 0px
+                    && self.x + self.width > 0px && self.y + self.height > 0px
                     && self.x < canvas.width && self.y < canvas.height;
+                Image {
+                    x: canvas.image-left + root.img-w * tile.sample-x / max(1, App.preview-w) - parent.x;
+                    y: canvas.image-top + root.img-h * tile.sample-y / max(1, App.preview-h) - parent.y;
+                    width: root.img-w * tile.sample-w / max(1, App.preview-w);
+                    height: root.img-h * tile.sample-h / max(1, App.preview-h);
+                    source: tile.pixels;
+                    image-fit: fill;
+                }
             }
 
             if App.preview-loading: Text {

@@ -1208,8 +1208,9 @@ impl UiState {
                 let app = self.app();
                 let tiles = tiles.into_iter().map(|tile| crate::PreviewTile {
                     x: tile.x as i32, y: tile.y as i32,
-                    w: tile.image.width() as i32,
-                    h: tile.image.height() as i32,
+                    w: tile.w as i32, h: tile.h as i32,
+                    sample_x: tile.sample_x as i32, sample_y: tile.sample_y as i32,
+                    sample_w: tile.image.width() as i32, sample_h: tile.image.height() as i32,
                     pixels: slint::Image::from_rgba8(tile.image),
                 }).collect::<Vec<_>>();
                 app.set_preview_w(width as i32);
