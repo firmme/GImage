@@ -314,6 +314,14 @@ component SettingsPage inherits Rectangle {
                                         }
                                     }
                                 }
+                                if !App.macos: SettingRow {
+                                    label: "旧式触控板兼容";
+                                    AppToggle {
+                                        label: "普通滚动平移，Ctrl + 滚动缩放";
+                                        checked <=> App.settings-preview-legacy-touchpad;
+                                        toggled => { App.settings-apply(); }
+                                    }
+                                }
                                 SettingRow {
                                     label: "减少动画";
                                     AppToggle {

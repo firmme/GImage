@@ -65,6 +65,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 
 [dev-dependencies]
 i-slint-backend-testing = "=1.19.0"
+i-slint-core = "=1.19.0"
 image.workspace = true
 
 [build-dependencies]

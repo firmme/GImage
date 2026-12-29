@@ -213,6 +213,36 @@ macro_rules! get_function {
     };
 }
 
+type RegisterTouchpadCapableThread = unsafe extern "system" fn(BOOL) -> BOOL;
+type GetCurrentInputMessageSource = unsafe extern "system" fn(*mut windows_sys::Win32::UI::Input::INPUT_MESSAGE_SOURCE) -> BOOL;
+type GetPointerType = unsafe extern "system" fn(u32, *mut windows_sys::Win32::UI::WindowsAndMessaging::POINTER_INPUT_TYPE) -> BOOL;
+static REGISTER_TOUCHPAD_THREAD: Lazy<Option<RegisterTouchpadCapableThread>> =
+    Lazy::new(|| get_function!("user32.dll", RegisterTouchpadCapableThread));
+static CURRENT_INPUT_SOURCE: Lazy<Option<GetCurrentInputMessageSource>> =
+    Lazy::new(|| get_function!("user32.dll", GetCurrentInputMessageSource));
+static GET_POINTER_TYPE: Lazy<Option<GetPointerType>> =
+    Lazy::new(|| get_function!("user32.dll", GetPointerType));
+
+pub(super) fn register_touchpad_thread(enable: bool) -> bool {
+    if let (Some(register), Some(_), Some(_)) = (*REGISTER_TOUCHPAD_THREAD, *CURRENT_INPUT_SOURCE, *GET_POINTER_TYPE) {
+        unsafe { register(enable.into()) != 0 }
+    } else { false }
+}
+pub(super) fn is_touchpad_wheel() -> bool {
+    use windows_sys::Win32::UI::Input::{INPUT_MESSAGE_SOURCE, IMDT_TOUCHPAD};
+    if let Some(query) = *CURRENT_INPUT_SOURCE {
+        let mut info = INPUT_MESSAGE_SOURCE { deviceType: 0, originId: 0 };
+        unsafe { query(&mut info) != 0 && info.deviceType == IMDT_TOUCHPAD }
+    } else { false }
+}
+pub(super) fn is_touchpad_pointer(id: u32) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::PT_TOUCHPAD;
+    if let Some(query) = *GET_POINTER_TYPE {
+        let mut pointer_type = 0;
+        unsafe { query(id, &mut pointer_type) != 0 && pointer_type == PT_TOUCHPAD }
+    } else { false }
+}
+
 pub type SetProcessDPIAware = unsafe extern "system" fn() -> BOOL;
 pub type SetProcessDpiAwareness =
     unsafe extern "system" fn(value: PROCESS_DPI_AWARENESS) -> HRESULT;

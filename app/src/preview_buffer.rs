@@ -306,6 +306,41 @@ mod tile_tests {
                     app.set_preview_pan_x(pan.0);
                     app.set_preview_pan_y(pan.1);
                 };
+                // Exercise production gesture handling against the supplied long
+                // image and actual GPU renderer before checking its tile seams.
+                use crate::ui::drop_files::NavigationInput;
+                use slint::winit_030::winit::event::{DeviceId, MouseScrollDelta, TouchPhase, Touch, WindowEvent as NativeEvent};
+                let mut input=NavigationInput::default();
+                let device_id=DeviceId::dummy();
+                app.set_preview_tiles(tiled.clone());
+                app.set_preview_image(Image::default());
+                set_geometry(w,h,0.83/dpi,(0.,0.));
+                let cx=app.get_preview_canvas_x()+app.get_preview_canvas_w()/2.;
+                let cy=app.get_preview_canvas_y()+app.get_preview_canvas_h()/2.;
+                let physical=|x:f32,y:f32| ((x*dpi) as f64,(y*dpi) as f64);
+                input.handle(&window,dpi as f64,&NativeEvent::CursorMoved{device_id,position:physical(cx,cy).into()});
+                let before=window.window().take_snapshot().map_err(|e|e.to_string())?;
+                let pan=NativeEvent::MouseWheel{device_id,delta:MouseScrollDelta::PixelDelta(((-120.*dpi) as f64,(-260.*dpi) as f64).into()),phase:TouchPhase::Moved};
+                assert!(input.handle(&window,dpi as f64,&pan));
+                assert!((app.get_preview_pan_x()+120.).abs()<1.);
+                assert!((app.get_preview_pan_y()+260.).abs()<1.);
+                assert!((app.get_preview_zoom()-0.83/dpi).abs()<0.001);
+                let after=window.window().take_snapshot().map_err(|e|e.to_string())?;
+                assert!(before.as_slice().iter().zip(after.as_slice()).filter(|(a,b)|a.r.abs_diff(b.r)>20 || a.g.abs_diff(b.g)>20 || a.b.abs_diff(b.b)>20).count()>1000);
+                let mut touch=|id,phase,x,y|input.handle(&window,dpi as f64,&NativeEvent::Touch(Touch{device_id,id,phase,location:physical(x,y).into(),force:None}));
+                let z=app.get_preview_zoom();
+                for (id,phase,x,y) in [(1,TouchPhase::Started,cx-50.,cy),
+                    (2,TouchPhase::Started,cx+50.,cy),
+                    (1,TouchPhase::Moved,cx-70.,cy-20.),
+                    (2,TouchPhase::Moved,cx+100.,cy+20.),
+                    (1,TouchPhase::Ended,cx-70.,cy-20.),
+                    (2,TouchPhase::Ended,cx+100.,cy+20.)] {
+                    assert!(touch(id,phase,x,y));
+                }
+                assert!(app.get_preview_zoom()>z*1.5);
+                let transformed=window.window().take_snapshot().map_err(|e|e.to_string())?;
+                assert!(transformed.as_slice().iter().zip(after.as_slice()).filter(|(a,b)|a.r.abs_diff(b.r)>20 || a.g.abs_diff(b.g)>20 || a.b.abs_diff(b.b)>20).count()>1000);
+                println!("real 3960x13975 preview: two-axis pan, two-finger pinch and GPU image changes OK");
                 let cases = [
                     ("real", tiled, reference_image, w, h, seam_x, seam_y),
                     ("solid alpha", solid_tiles, Image::from_rgba8(solid_reference), 4100, 4100, 2048, 2048)

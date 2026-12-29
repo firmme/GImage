@@ -32,6 +32,18 @@ component CardView inherits Rectangle {
     property <length> press-x: 0px;
     property <length> press-y: 0px;
     property <bool> drag-started: false;
+    property <bool> touch-pressed: false;
+    hold := Timer {
+        interval: 550ms;
+        running: false;
+        triggered => {
+            self.stop();
+            if (root.touch-pressed && card-ta.pressed) {
+                root.drag-started = true;
+                root.open-file-menu(card-ta.absolute-position.x + root.press-x, card-ta.absolute-position.y + root.press-y);
+            }
+        }
+    }
 
     function open-file-menu(x: length, y: length) {
         App.focus-grid += 1;
@@ -124,7 +136,8 @@ component CardView inherits Rectangle {
             }
             double-clicked => { if (root.click-mode == 0 && !root.drag-started) { root.double-clicked(); } }
             moved => {
-                if (self.pressed && root.click-mode == 0 && !root.drag-started &&
+                if (root.touch-pressed && (abs(self.mouse-x - root.press-x) > 6px || abs(self.mouse-y - root.press-y) > 6px)) { hold.stop(); }
+                if (!root.touch-pressed && self.pressed && root.click-mode == 0 && !root.drag-started &&
                     (abs(self.mouse-x - root.press-x) > 6px || abs(self.mouse-y - root.press-y) > 6px)) {
                     root.drag-started = true;
                     App.drag-files(root.cell.id);
@@ -142,12 +155,17 @@ component CardView inherits Rectangle {
                         root.press-x = self.mouse-x;
                         root.press-y = self.mouse-y;
                         root.drag-started = false;
+                        root.touch-pressed = event.touch-finger-id != 0;
+                        if (root.touch-pressed) { hold.start(); hold.restart(); } else { hold.stop(); }
                     }
-                } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left
-                    && self.mouse-x >= 0px && self.mouse-x < self.width
-                    && self.mouse-y >= 0px && self.mouse-y < self.height && !root.drag-started)
-                {
-                    root.clicked(event.modifiers.shift ? 2 : event.modifiers.control ? 1 : root.click-mode);
+                } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                    hold.stop();
+                    root.touch-pressed = false;
+                    if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left
+                        && self.mouse-x >= 0px && self.mouse-x < self.width
+                        && self.mouse-y >= 0px && self.mouse-y < self.height && !root.drag-started) {
+                        root.clicked(event.modifiers.shift ? 2 : event.modifiers.control ? 1 : root.click-mode);
+                    }
                 }
             }
         }

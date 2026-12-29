@@ -160,6 +160,7 @@ pub struct EventLoop<T: 'static> {
     // It is created lazily in case if we have `ControlFlow::WaitUntil`.
     // Keep it as a field to avoid recreating it on every `ControlFlow::WaitUntil`.
     high_resolution_timer: Option<OwnedHandle>,
+    touchpad_registered: bool,
 }
 
 pub(crate) struct PlatformSpecificEventLoopAttributes {
@@ -219,6 +220,7 @@ impl<T: 'static> EventLoop<T> {
             },
             msg_hook: attributes.msg_hook.take(),
             high_resolution_timer: None,
+            touchpad_registered: util::register_touchpad_thread(true),
         })
     }
 
@@ -621,6 +623,7 @@ impl<T> Drop for EventLoop<T> {
     fn drop(&mut self) {
         unsafe {
             DestroyWindow(self.window_target.p.thread_msg_target);
+            if self.touchpad_registered { util::register_touchpad_thread(false); }
         }
     }
 }
@@ -1747,7 +1750,10 @@ unsafe fn public_window_callback_inner(
                 window_id: RootWindowId(WindowId(window)),
                 event: WindowEvent::MouseWheel {
                     device_id: DEVICE_ID,
-                    delta: LineDelta(0.0, value),
+                    delta: if util::is_touchpad_wheel() && wparam & 8 == 0 {
+                        let scale = userdata.window_state_lock().scale_factor;
+                        crate::event::MouseScrollDelta::PixelDelta(PhysicalPosition::new(0., value as f64 * 60. * scale))
+                    } else { LineDelta(0.0, value) },
                     phase: TouchPhase::Moved,
                 },
             });
@@ -1767,7 +1773,10 @@ unsafe fn public_window_callback_inner(
                 window_id: RootWindowId(WindowId(window)),
                 event: WindowEvent::MouseWheel {
                     device_id: DEVICE_ID,
-                    delta: LineDelta(value, 0.0),
+                    delta: if util::is_touchpad_wheel() && wparam & 8 == 0 {
+                        let scale = userdata.window_state_lock().scale_factor;
+                        crate::event::MouseScrollDelta::PixelDelta(PhysicalPosition::new(value as f64 * 60. * scale, 0.))
+                    } else { LineDelta(value, 0.0) },
                     phase: TouchPhase::Moved,
                 },
             });
@@ -1994,6 +2003,12 @@ unsafe fn public_window_callback_inner(
         },
 
         WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP => {
+            // A registered precision touchpad is not a touchscreen. Let the OS
+            // recognize its gestures and produce native scroll/pinch messages.
+            if util::is_touchpad_pointer(super::loword(wparam as u32) as u32) {
+                result = ProcResult::DefWindowProc(wparam);
+                return;
+            }
             if let (
                 Some(GetPointerFrameInfoHistory),
                 Some(SkipPointerFrameMessages),

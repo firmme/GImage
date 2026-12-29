@@ -410,6 +410,7 @@ pub(crate) fn navigation_ready(window: &MainWindow) -> bool {
 
 #[derive(Default)]
 pub(crate) struct NavigationInput {
+    preview: super::preview_gestures::PreviewGestures,
     cursor: Option<(f32, f32)>,
     #[cfg(target_os = "macos")]
     wheel_gesture: bool,
@@ -419,6 +420,7 @@ impl NavigationInput {
     pub(crate) fn handle(&mut self, window: &MainWindow, scale: f64, event: &WindowEvent) -> bool {
         use slint::winit_030::winit::event::{ElementState, MouseButton};
         let app = window.global::<App>();
+        if self.preview.handle(window, scale, self.cursor, event) { return true; }
         match event {
             WindowEvent::CursorMoved { position, .. } => {
                 let point = position.to_logical::<f32>(scale);
@@ -503,22 +505,6 @@ impl NavigationInput {
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, .. } => {
                 app.set_flow_wheel_cancel_serial(app.get_flow_wheel_cancel_serial().wrapping_add(1));
-            }
-            WindowEvent::PinchGesture { .. } | WindowEvent::DoubleTapGesture { .. }
-                if app.get_page() == 1 && !app.get_preview_video() && navigation_ready(window) => {
-                let Some((x, y)) = self.cursor else { return false };
-                let x = x - app.get_preview_canvas_x();
-                let y = y - app.get_preview_canvas_y();
-                if !(0.0..app.get_preview_canvas_w()).contains(&x)
-                    || !(0.0..app.get_preview_canvas_h()).contains(&y) { return false; }
-                if let WindowEvent::PinchGesture { delta, .. } = event {
-                    if delta.is_finite() && *delta != 0.0 {
-                        app.invoke_preview_zoom_at(app.get_preview_zoom() * delta.clamp(-1.0, 1.0).exp() as f32, x, y);
-                    }
-                } else {
-                    app.invoke_preview_toggle_fit();
-                }
-                return true;
             }
             _ => {}
         }

@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { App } from "state.slint";
+import { App, GestureRect } from "state.slint";
 import { FileMenu } from "context.slint";
 import { TaskStatus } from "tasks.slint";
 import { AppButton, EmptyHint, IconButton, StatusMetadata, VideoBadge } from "widgets.slint";
@@ -245,8 +245,8 @@ export component PreviewPage inherits Rectangle {
         App.preview-canvas-w = canvas.width;
         App.preview-canvas-h = canvas.height;
     }
-    changed canvas-w => { App.preview-canvas-w = root.canvas-w; }
-    changed canvas-h => { App.preview-canvas-h = root.canvas-h; }
+    changed canvas-w => { App.preview-canvas-w = root.canvas-w; App.preview-pan-by(0px, 0px); App.preview-stop-fling(); }
+    changed canvas-h => { App.preview-canvas-h = root.canvas-h; App.preview-pan-by(0px, 0px); App.preview-stop-fling(); }
     changed image-key => { App.preview-reset-zoom(); }
     changed immersive => {
         if (root.immersive) { root.reveal-chrome(false); }
@@ -265,6 +265,19 @@ export component PreviewPage inherits Rectangle {
         }
     }
 
+    property <int> touch-tap: App.preview-touch-tap-serial;
+    changed touch-tap => { preview-keys.focus(); root.reveal-chrome(false); }
+    fling := Timer {
+        interval: 16ms;
+        running: !App.preview-video && !App.settings-low-power && (abs(App.preview-fling-x) >= 0.5px || abs(App.preview-fling-y) >= 0.5px);
+        triggered => {
+            let x = App.preview-pan-x;
+            let y = App.preview-pan-y;
+            App.preview-pan-by(App.preview-fling-x, App.preview-fling-y);
+            App.preview-fling-x = abs(App.preview-pan-x - x) < 0.1px ? 0px : App.preview-fling-x * 0.82;
+            App.preview-fling-y = abs(App.preview-pan-y - y) < 0.1px ? 0px : App.preview-fling-y * 0.82;
+        }
+    }
     chrome-timeout := Timer {
         interval: 2s;
         running: false;
@@ -357,6 +370,7 @@ export component PreviewPage inherits Rectangle {
                         if (!App.preview-video && pe.kind == PointerEventKind.down && pe.button == PointerEventButton.right && App.preview-id >= 0) {
                             file-menu.show-at-pointer(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                         } else if (!App.preview-video && pe.kind == PointerEventKind.down && pe.button == PointerEventButton.left) {
+                            App.preview-stop-fling();
                             preview-keys.focus();
                             if (root.can-pan) {
                                 root.dragging = true;
@@ -381,7 +395,7 @@ export component PreviewPage inherits Rectangle {
                     double-clicked => { if (!App.preview-video) { App.preview-toggle-fit(); } }
                     scroll-event(event) => {
                         if (App.preview-video || event.delta-y == 0px || abs(event.delta-x) > abs(event.delta-y)) { return reject; }
-                        let step = App.macos ? min(0.16, abs(event.delta-y) / 360px) : 0.16;
+                        let step = clamp(abs(event.delta-y) / 360px, 0.001, 0.48);
                         App.preview-zoom-at(App.preview-zoom * (event.delta-y > 0px ? 1 + step : 1 / (1 + step)), self.mouse-x, self.mouse-y);
                         return accept;
                     }
@@ -643,7 +657,7 @@ export component PreviewOverlay inherits Rectangle {
     callback close-requested();
     property <int> activity: App.preview-activity;
     changed activity => { idle.start(); idle.restart(); }
-    init => { idle.start(); App.video-play-overlay = self.show-video-play; }
+    init => { idle.start(); App.video-play-overlay = self.show-video-play; App.preview-close-rect = root.close-geometry; App.preview-filmstrip-rect = root.filmstrip-geometry; }
     idle := Timer {
         running: false;
         interval: 1800ms;
@@ -697,6 +711,10 @@ export component PreviewOverlay inherits Rectangle {
         }
     }
 
+    property <GestureRect> close-geometry: { x: corner.absolute-position.x, y: corner.absolute-position.y, w: corner.visible ? corner.width : 0px, h: corner.visible ? corner.height : 0px };
+    property <GestureRect> filmstrip-geometry: { x: filmstrip.absolute-position.x, y: filmstrip.absolute-position.y, w: filmstrip.visible ? filmstrip.width : 0px, h: filmstrip.visible ? filmstrip.height : 0px };
+    changed close-geometry => { App.preview-close-rect = root.close-geometry; }
+    changed filmstrip-geometry => { App.preview-filmstrip-rect = root.filmstrip-geometry; }
     corner := TouchArea {
         visible: idle.running || self.has-hover;
         width: 32px;

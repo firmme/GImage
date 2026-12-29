@@ -35,6 +35,8 @@ mod conversion;
 use conversion::ConversionState;
 #[path = "drop_files.rs"]
 pub(crate) mod drop_files;
+#[path = "preview_gestures.rs"]
+mod preview_gestures;
 #[path = "rename_page.rs"]
 pub(crate) mod rename_page;
 use rename_page::RenameState;
@@ -2652,6 +2654,63 @@ mod update_dialog_tests {
         }
     }
 
+    #[test]
+    fn touchscreen_grid_scroll_does_not_drag_files() { check_touch_scroll(gimage_core::BrowserLayout::Grid); }
+    #[test]
+    fn touchscreen_masonry_scroll_does_not_drag_files() { check_touch_scroll(gimage_core::BrowserLayout::Masonry); }
+    #[test]
+    fn touchscreen_justified_scroll_does_not_drag_files() { check_touch_scroll(gimage_core::BrowserLayout::Justified); }
+    fn check_touch_scroll(layout: gimage_core::BrowserLayout) {
+        use gimage_core::BrowserLayout;
+        use slint::platform::{WindowEvent, InternalEvent};
+        use i_slint_core::input::TouchPhase as UiTouchPhase;
+        let (temp,core,ui,mut state,queue)=browser_fixture();
+        let mut settings=core.settings_snapshot();
+        settings.browser_layout=layout;
+        settings.card_size_level=4;
+        core.update_settings(settings);
+        let app=ui.global::<App>();
+        app.set_browser_layout(layout as i32);
+        app.set_card_size_level(4);
+        let gallery=temp.path().join("touch-gallery");
+        std::fs::create_dir(&gallery).unwrap();
+        for (i,(w,h)) in [(320,180),(180,320),(256,256)].into_iter().enumerate() {
+            image::RgbaImage::from_pixel(w,h,image::Rgba([40,60,90,255])).save(gallery.join(format!("{i:03}.png"))).unwrap();
+        }
+        for i in 3..180 {
+            std::fs::copy(gallery.join(format!("{:03}.png",i%3)),gallery.join(format!("{i:03}.png"))).unwrap();
+        }
+        state.open_folder_visit(gallery,false,false);
+        browser_wait(&mut state,&queue,Duration::from_secs(8), |s| {
+            s.browser.entries.len()==180 && !app.get_scanning() && app.get_file_grid_height()>0.
+                && (layout==BrowserLayout::Grid || app.get_placements().row_count()>0)
+        });
+        let (x,y)=if layout==BrowserLayout::Grid {
+            (app.get_file_grid_x()+app.get_file_card_width()*0.5,
+             app.get_file_grid_y()+app.get_file_row_height()*1.5)
+        } else {
+            let vh=app.get_file_grid_height();
+            let item=app.get_placements().iter().find(|p|p.y<vh*0.8 && p.y+p.h>vh*0.35).unwrap();
+            (app.get_file_grid_x()+item.x+item.w/2.,
+             app.get_file_grid_y()+(item.y+item.h/2.).clamp((item.y+8.).max(vh*0.35),(item.y+item.h-8.).min(vh-10.)))
+        };
+        let drag=std::rc::Rc::new(std::cell::Cell::new(0));
+        let dragged=drag.clone();
+        app.on_drag_files(move |_| dragged.set(dragged.get()+1));
+        let touch=|phase,py|ui.window().dispatch_event(WindowEvent::internal(
+            InternalEvent::Touch{id:1,position:slint::private_unstable_api::re_exports::LogicalPoint::new(x,py),
+                phase,event_time:None,history:Default::default()}));
+        let before=app.get_file_grid_scroll();
+        touch(UiTouchPhase::Started,y);
+        for d in [12.,32.,58.,98.,132.] {
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
+            touch(UiTouchPhase::Moved,y-d);
+        }
+        touch(UiTouchPhase::Ended,y-132.);
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
+        assert!(app.get_file_grid_scroll() < before-20., "{layout:?}: touchscreen did not scroll: {}",app.get_file_grid_scroll());
+        assert_eq!(drag.get(),0,"{layout:?}: touch scrolling started file drag");
+    }
     #[test]
     fn flow_late_probe_and_page_append_keep_mounted_geometry() {
         use gimage_core::BrowserLayout;

@@ -921,6 +921,18 @@ export component FolderDragArea inherits TouchArea {
     in property <bool> drag-enabled: true;
     property <length> press-x;
     property <length> press-y;
+    property <bool> touch-pressed: false;
+    hold := Timer {
+        interval: 550ms;
+        running: false;
+        triggered => {
+            self.stop();
+            if (root.touch-pressed && root.pressed) {
+                root.drag-started = true;
+                root.context-requested(root.absolute-position.x + root.press-x, root.absolute-position.y + root.press-y);
+            }
+        }
+    }
     callback context-requested(length, length);
     mouse-cursor: !root.drag-enabled ? MouseCursor.default
         : App.drop-active ? (App.drop-valid ? MouseCursor.move : MouseCursor.not-allowed) : MouseCursor.pointer;
@@ -930,14 +942,20 @@ export component FolderDragArea inherits TouchArea {
                 self.press-x = self.mouse-x;
                 self.press-y = self.mouse-y;
                 self.drag-started = false;
+                root.touch-pressed = event.touch-finger-id != 0;
+                if (root.touch-pressed) { hold.start(); hold.restart(); } else { hold.stop(); }
                 self.click-mode = root.browser-card ? (event.modifiers.shift ? 2 : event.modifiers.control ? 1 : 0) : 0;
             } else if (event.button == PointerEventButton.right) {
                 root.context-requested(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
             }
+        } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+            hold.stop();
+            root.touch-pressed = false;
         }
     }
     moved => {
-        if (root.drag-enabled && self.pressed && self.click-mode == 0 && !self.drag-started &&
+        if (root.touch-pressed && (abs(self.mouse-x - self.press-x) > 6px || abs(self.mouse-y - self.press-y) > 6px)) { hold.stop(); }
+        if (!root.touch-pressed && root.drag-enabled && self.pressed && self.click-mode == 0 && !self.drag-started &&
             (abs(self.mouse-x - self.press-x) > 6px || abs(self.mouse-y - self.press-y) > 6px)) {
             self.drag-started = true;
             if (root.browser-card) { App.drag-folder-selection(root.directory); }

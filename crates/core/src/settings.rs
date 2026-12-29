@@ -152,6 +152,8 @@ pub struct Settings {
     pub explorer_menu_enabled: bool,
     pub external_drop_action: ExternalDropAction,
     pub preview_zoom_mode: PreviewZoomMode,
+    #[serde(default)]
+    pub preview_legacy_touchpad: bool,
     pub favorite_formats: Vec<String>,
     /// Preferred logical widths of the browser/preview sidebars, left then right.
     pub browser_sidebar_widths: [u16; 2],
@@ -193,6 +195,7 @@ impl Default for Settings {
             explorer_menu_enabled: false,
             external_drop_action: ExternalDropAction::Ask,
             preview_zoom_mode: PreviewZoomMode::Fit,
+            preview_legacy_touchpad: false,
             favorite_formats: Vec::new(),
             browser_sidebar_widths: [234, 276],
             browser_sidebar_collapsed: [false; 4],
