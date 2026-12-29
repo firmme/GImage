@@ -64,3 +64,6 @@ codegen-units = 8
 
 [profile.release.package.gimage-app]
 codegen-units = 16
+
+[patch.crates-io]
+winit = { path = "vendor/winit" }
