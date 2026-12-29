@@ -161,6 +161,8 @@ export struct DirectorySlice {
 }
 
 export global App {
+    callback native-caption-layout(float, float, float, float, float, float, bool, bool);
+    in-out property <int> native-caption-refresh: 0;
     in property <bool> macos: false;
     in property <bool> windows: true;
     in-out property <image> native-window-icon;

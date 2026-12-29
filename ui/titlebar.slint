@@ -210,6 +210,35 @@ export component TitleBar inherits Rectangle {
     height: 40px;
     background: App.page == 1 ? Theme.canvas : Theme.bg;
 
+    // Use actual layout geometry; only empty margins and the logo are native
+    // caption hit targets. Keep the title text's tooltip and every control.
+    property <length> caption-x: scope-title.absolute-position.x;
+    property <length> caption-y: scope-title.absolute-position.y;
+    property <length> caption-w: scope-title.width;
+    property <length> caption-h: scope-title.height;
+    property <length> caption-text-w: scope-title.preferred-width;
+    property <length> caption-layout-w: root.width;
+    property <bool> caption-logo: !root.browser-actions || root.width >= 1050px;
+    property <bool> caption-active: App.windows && !App.fullscreen && !App.toolbar-menu-open && !App.toolbox-open && !App.card-size-open;
+    property <int> caption-refresh: App.native-caption-refresh;
+    function sync-caption() {
+        if App.windows {
+            App.native-caption-layout(root.caption-x / 1px, root.caption-y / 1px,
+                root.caption-w / 1px, root.caption-h / 1px, root.caption-text-w / 1px,
+                root.caption-layout-w / 1px, root.caption-logo, root.caption-active);
+        }
+    }
+    changed caption-x => { root.sync-caption(); }
+    changed caption-y => { root.sync-caption(); }
+    changed caption-w => { root.sync-caption(); }
+    changed caption-h => { root.sync-caption(); }
+    changed caption-text-w => { root.sync-caption(); }
+    changed caption-layout-w => { root.sync-caption(); }
+    changed caption-logo => { root.sync-caption(); }
+    changed caption-active => { root.sync-caption(); }
+    changed caption-refresh => { root.sync-caption(); }
+    init => { root.sync-caption(); }
+
     title-region := WindowMoveArea {
         x: 0;
         width: parent.width;

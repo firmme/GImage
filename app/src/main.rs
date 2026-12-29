@@ -9,6 +9,8 @@ mod intake_watch;
 mod file_history;
 mod marks;
 mod native;
+#[cfg(windows)]
+mod native_caption;
 #[cfg(target_os = "macos")]
 mod macos;
 mod animated_preview;
@@ -133,6 +135,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     core.restore_interrupted_tasks();
 
     let ui = MainWindow::new()?;
+    #[cfg(windows)]
+    native_caption::install(&ui);
     native::set_owner(ui.window());
     {
         let app = ui.global::<App>();
