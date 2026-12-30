@@ -653,10 +653,11 @@ component GridRowView inherits Rectangle {
     in property <GridRow> row-data;
     in property <length> cell-width;
     in property <int> row-index;
+    in property <bool> include-folders: true;
     callback file-context-requested(ImageCell, length, length);
     callback folder-context-requested(ChildFolder, length, length);
     property <int> first-column-index: root.row-index * App.columns;
-    property <int> folder-count: clamp(App.file-grid-prefix - root.first-column-index, 0, App.columns);
+    property <int> folder-count: root.include-folders ? clamp(App.file-grid-prefix - root.first-column-index, 0, App.columns) : 0;
     height: self.cell-width * 0.74 + 1px + App.label-height + App.card-gap;
 
     HorizontalLayout {
@@ -1270,6 +1271,103 @@ export component BrowserPage inherits Rectangle {
                       }
                     }
 
+                    // Direct assets remain in the ordinary browser; this
+                    // independently scrollable drawer only contains descendants.
+                    if App.split-subassets && !App.search-active && !App.child-assets-collapsed: SectionResize {
+                        label: "调整子素材高度";
+                        bottom-pane: true;
+                        content-height: App.subasset-visible-height;
+                        resized(value) => { App.subassets-height = clamp(value, 120px, max(120px, App.window-height * 0.7)); }
+                    }
+                    if App.split-subassets && !App.search-active: HorizontalLayout {
+                        height: 30px;
+                        spacing: 4px;
+                        SectionTitle { text: "子素材"; }
+                        Rectangle { horizontal-stretch: 1; }
+                        if App.child-folder-scope != "": AppButton {
+                            compact: true;
+                            ghost: true;
+                            text: "显示全部";
+                            clicked => { App.select-child-folder(""); }
+                        }
+                        IconButton {
+                            side: 26px;
+                            icon: App.child-assets-collapsed ? "chevron-up" : "chevron-down";
+                            tip: App.child-assets-collapsed ? "展开子素材" : "折叠子素材";
+                            clicked => { App.child-assets-collapsed = !App.child-assets-collapsed; App.subassets-fold(App.child-assets-collapsed); }
+                        }
+                    }
+                    if App.split-subassets && !App.search-active && !App.child-assets-collapsed: Rectangle {
+                        height: clamp(App.subassets-height, 96px, max(96px, App.window-height * 0.55));
+                        vertical-stretch: 0;
+                        child-grid := ListView {
+                            width: parent.width - 8px;
+                            height: parent.height;
+                            vertical-scrollbar-policy: always-off;
+                            horizontal-scrollbar-policy: always-off;
+                            property <length> card-width: App.card-size-level > 8
+                                ? max(1px, (self.visible-width + App.card-gap) / max(1, App.columns) - App.card-gap)
+                                : max(1px, min(App.card-size, self.visible-width));
+                            property <length> row-height: self.card-width * 0.74 + 1px + App.label-height + App.card-gap;
+                            property <length> origin-x: self.absolute-position.x;
+                            property <length> origin-y: self.absolute-position.y;
+                            property <int> first-row: max(0, floor(-self.content-y / self.row-height));
+                            property <int> end-row: ceil((-self.content-y + self.visible-height) / self.row-height);
+                            function report() {
+                                App.subasset-x = self.origin-x;
+                                App.subasset-y = self.origin-y;
+                                App.subasset-width = self.visible-width;
+                                App.subasset-visible-height = self.visible-height;
+                                App.subasset-scroll = self.content-y;
+                                App.subasset-card-width = self.card-width;
+                                App.subasset-row-height = self.row-height;
+                                App.subasset-viewport(self.first-row, self.end-row);
+                            }
+                            init => { self.report(); }
+                            changed origin-x => { self.report(); }
+                            changed origin-y => { self.report(); }
+                            changed visible-width => { self.report(); }
+                            changed visible-height => { self.report(); }
+                            changed row-height => { self.report(); }
+                            changed first-row => { self.report(); }
+                            changed end-row => { self.report(); }
+                            changed content-y => {
+                                App.subasset-scroll = self.content-y;
+                                if (App.can-load-more && !App.loading-more && -self.content-y + self.visible-height > self.content-height - 450px) { App.load-more(); }
+                            }
+                            property <int> reset-serial: App.subasset-reset-serial;
+                            changed reset-serial => { self.content-y = 0px; self.report(); }
+                            property <int> reveal-index: App.subasset-reveal-index;
+                            changed reveal-index => {
+                                if (self.reveal-index >= 0) {
+                                    let top = floor(self.reveal-index / max(App.columns, 1)) * self.row-height;
+                                    if (top < -self.content-y) { self.content-y = -top; }
+                                    else if (top + self.row-height > -self.content-y + self.visible-height) {
+                                        self.content-y = -max(0px, top + self.row-height - self.visible-height);
+                                    }
+                                }
+                            }
+                            for row[index] in App.subasset-rows: GridRowView {
+                                row-data: row; cell-width: child-grid.card-width; row-index: index;
+                                include-folders: false;
+                                file-context-requested(cell, x, y) => { root.show-file-menu(cell, x, y); }
+                            }
+                        }
+                        if App.subasset-rows.length == 0: Text {
+                            text: App.scanning || App.loading-more ? "正在加载子素材…" : "当前条件下暂无子素材";
+                            color: Theme.text-muted;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        SlimScrollbar {
+                            x: parent.width - 8px;
+                            height: parent.height;
+                            content: child-grid.content-height;
+                            viewport: child-grid.visible-height;
+                            offset: -child-grid.content-y;
+                            moved(offset) => { child-grid.content-y = -offset; }
+                        }
+                    }
                 }
                 if App.drop-browser-area && App.page == 0: Rectangle {
                     border-width: 3px;
@@ -1378,13 +1476,24 @@ export component BrowserStatusBar inherits Rectangle {
             width: min(self.preferred-width, max(0px, root.width / 2 - 208px));
             overflow: elide;
         }
+        if App.folder-path != "" && App.inbox-path == "": AppButton {
+            height: 24px;
+            text: "子素材";
+            compact: true;
+            ghost: true;
+            icon: App.subassets-enabled ? "check" : "folder";
+            tip: App.subassets-enabled ? "关闭子素材" : "启用子素材";
+            active: App.subassets-enabled;
+            clicked => { App.subassets-toggle(); }
+        }
         if App.folder-path != "": depth-menu := IconMenu {
             width: 64px;
             menu-width: 116px;
             heading: "子目录深度";
-            shown-count: 6;
+            shown-count: 7;
             active-action: "\{App.scan-depth-limit}";
             commands: [
+                { label: "全部层级", icon: App.scan-depth-limit == 255 ? "check" : "", action: "255", shown: true },
                 { label: "仅当前", icon: App.scan-depth-limit == 0 ? "check" : "", action: "0", shown: true },
                 { label: "含 1 级", icon: App.scan-depth-limit == 1 ? "check" : "", action: "1", shown: true },
                 { label: "含 2 级", icon: App.scan-depth-limit == 2 ? "check" : "", action: "2", shown: true },
@@ -1399,10 +1508,10 @@ export component BrowserStatusBar inherits Rectangle {
                 compact: true;
                 ghost: true;
                 icon: "depth";
-                text: App.scan-depth-limit == 0 ? "当前" : "\{App.scan-depth-limit}级";
+                text: App.scan-depth-limit == 255 ? "全部" : App.scan-depth-limit == 0 ? "当前" : "\{App.scan-depth-limit}级";
                 tip: "子目录显示深度"
                     + (App.scan-depth-found >= 0 ? "（最深 \{App.scan-depth-found} 级）" : "");
-                clicked => { depth-menu.show-at(0px, -214px); }
+                clicked => { depth-menu.show-at(0px, -244px); }
             }
         }
         Rectangle { horizontal-stretch: 1; }

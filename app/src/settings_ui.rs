@@ -123,7 +123,7 @@ impl UiState {
         app.set_settings_preview_zoom(settings.preview_zoom_mode.index());
         app.set_settings_preview_legacy_touchpad(settings.preview_legacy_touchpad);
         app.set_settings_clipboard_path_previews(settings.clipboard_path_previews);
-        app.set_scan_depth_limit(i32::from(settings.effective_scan_depth()));
+        app.set_scan_depth_limit(i32::from(settings.effective_browser_depth()));
         theme.set_dark(matches!(settings.theme, gimage_core::Theme::Dark));
         theme.set_low_power(settings.low_power);
         self.core

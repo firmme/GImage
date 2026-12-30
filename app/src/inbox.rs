@@ -537,6 +537,7 @@ impl UiState {
             generation: self.generation,
             children,
             descendants: show_descendants,
+            split_subassets: false,
             sort,
         });
         if let Some(scope) = scope {

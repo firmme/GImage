@@ -694,6 +694,29 @@ fn library_tree_focus_routes_arrows_to_the_folder() {
 }
 
 #[test]
+fn library_double_click_toggles_directory() {
+    let window = window();
+    let app = window.global::<App>();
+    let folder = LibraryRow {
+        name: "Library subtree".into(), path: "D:/Media".into(),
+        available: true, has_children: true, ..Default::default()
+    };
+    app.set_libraries(ModelRc::new(VecModel::from(vec![folder.clone()])));
+    app.set_library_tree(ModelRc::new(VecModel::from(vec![folder])));
+    let commands = Rc::new(RefCell::new(Vec::new()));
+    let received = Rc::clone(&commands);
+    app.on_tree_action(move |path, action| received.borrow_mut().push((path, action)));
+    let elem = ElementHandle::find_by_accessible_label(&window, "Library subtree").next().unwrap();
+    let at = elem.absolute_position();
+    let point = LogicalPosition::new(at.x + 80., at.y + 15.);
+    pointer(&window, Button::Left, point, point);
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(80));
+    pointer(&window, Button::Left, point, point);
+    assert!(commands.borrow().iter().any(|(_, action)| action == "toggle"));
+    assert!(commands.borrow().iter().any(|(_, action)| action == "open"));
+}
+
+#[test]
 fn library_can_be_entered_directly_from_the_keyboard() {
     let window = window();
     let app = window.global::<App>();
@@ -1117,6 +1140,7 @@ fn browser_shares_a_grid_and_selection_for_folders_and_files() {
         generation: 0,
         children: vec![crate::util::scan_child_folder_info(folder.clone(), &Settings::default(), false)],
         descendants: false,
+        split_subassets: false,
         sort: gimage_core::SortSpec::default(),
     });
     state.tick();
@@ -1247,6 +1271,7 @@ fn browser_shares_a_grid_and_selection_for_folders_and_files() {
         generation: 0,
         children: vec![crate::util::scan_child_folder_info(folder.clone(), &Settings::default(), false)],
         descendants: true,
+        split_subassets: false,
         sort: gimage_core::SortSpec::default(),
     });
     publish_asset(gimage_core::ImageMeta { path: file, dir: folder, file_name: "one.png".into(), ..asset });
@@ -2069,6 +2094,52 @@ fn preview_tiles_keep_their_width_as_the_strip_fills_and_mark_videos() {
     assert_eq!(tile().size().width, width);
 }
 
+
+#[test]
+fn mixed_subassets_drawer_is_independent_and_remembers_height() {
+    let window = window();
+    let app = window.global::<App>();
+    app.set_folder_path("D:/Media".into());
+    app.set_split_subassets(true);
+    app.set_child_assets_collapsed(true);
+    app.set_main_asset_count(1);
+    app.set_loaded_images(2);
+    app.set_grid_rows(ModelRc::new(VecModel::from(vec![GridRow {
+        cells: ModelRc::new(VecModel::from(vec![ImageCell { id: 10, name: "direct.png".into(), ..Default::default() }]))
+    }])));
+    app.set_subasset_rows(ModelRc::new(VecModel::from(vec![GridRow {
+        cells: ModelRc::new(VecModel::from(vec![ImageCell { id: 20, name: "nested.mp4".into(), video: true, ..Default::default() }]))
+    }])));
+    let find = |name: &str| ElementHandle::find_by_accessible_label(&window, name).next();
+    assert!(find("direct.png").is_some());
+    assert!(find("nested.mp4").is_none());
+    let panel = find("展开子素材").unwrap();
+    assert!(panel.absolute_position().y > window.window().size().height as f32 * 0.7);
+    panel.mock_single_click(Button::Left);
+    assert!(!app.get_child_assets_collapsed());
+    assert!(find("direct.png").is_some());
+    assert!(find("nested.mp4").is_some());
+    let start = app.get_subassets_height();
+    let splitter = find("调整子素材高度").unwrap();
+    let at = splitter.absolute_position();
+    let point = LogicalPosition::new(at.x + splitter.size().width / 2., at.y + 3.);
+    pointer(&window, Button::Left, point, LogicalPosition::new(point.x, point.y - 40.));
+    assert!(app.get_subassets_height() > start);
+    let wanted = app.get_subassets_height();
+    find("折叠子素材").unwrap().mock_single_click(Button::Left);
+    assert!(find("nested.mp4").is_none());
+    find("展开子素材").unwrap().mock_single_click(Button::Left);
+    assert!((app.get_subassets_height() - wanted).abs() < 0.1);
+    let captured = Rc::new(RefCell::new(None));
+    let dest = Rc::clone(&captured);
+    app.on_cell_double_clicked(move |id| *dest.borrow_mut() = Some(id));
+    let card = find("nested.mp4").unwrap();
+    let at = card.absolute_position();
+    let p = LogicalPosition::new(at.x + 40., at.y + 30.);
+    pointer(&window, Button::Left, p, p);
+    pointer(&window, Button::Left, p, p);
+    assert_eq!(*captured.borrow(), Some(20));
+}
 
 #[test]
 fn folder_cards_offer_drag_and_sub_assets_splitter_resizes() {

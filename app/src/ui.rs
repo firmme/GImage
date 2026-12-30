@@ -251,6 +251,9 @@ impl UiState {
         let settings = self.core.settings_snapshot();
 
         app.set_grid_rows(ModelRc::new(self.browser.rows.clone()));
+        app.set_subasset_rows(ModelRc::new(self.browser.subasset_rows.clone()));
+        app.set_subassets_enabled(settings.subassets_enabled);
+        app.set_subassets_height(f32::from(settings.subassets_height.max(120)));
         app.set_child_folders(ModelRc::new(self.browser.child_folder_model.clone()));
         app.set_preview_items(ModelRc::new(self.browser.preview_items.clone()));
         app.set_resolution_presets(conversion::resolution_presets());
@@ -282,7 +285,7 @@ impl UiState {
             gimage_core::SortDirection::Descending
         ));
         Self::fill_settings(&app, &settings);
-        app.set_scan_depth_limit(i32::from(settings.effective_scan_depth()));
+        app.set_scan_depth_limit(i32::from(settings.effective_browser_depth()));
         let [browse, convert, rename] = settings.file_menu_positions.map(i32::from);
         app.set_context_browse(browse);
         app.set_context_convert(convert);
@@ -489,6 +492,10 @@ impl UiState {
         self.browser.total = 0;
         self.browser.loading_more = false;
         self.browser.rows.set_vec(Vec::new());
+        self.browser.subassets_initialized = false;
+        self.browser.subasset_rows.set_vec(Vec::new());
+        self.browser.visible_subassets = 0..0;
+        self.browser.main_count = 0;
         self.clear_selection();
         self.clear_preview_buffer();
         self.browser.preview = PreviewState { seq: 0, id: -1, width: 0, height: 0, detail_requested: false };
@@ -519,6 +526,10 @@ impl UiState {
             app.set_selected_child_folder("".into());
             app.set_child_folder_scope("".into());
             app.set_show_descendants(false);
+            app.set_split_subassets(false);
+            app.set_main_asset_count(0);
+            app.set_subasset_reveal_index(-1);
+            app.set_subasset_reset_serial(app.get_subasset_reset_serial().wrapping_add(1));
             app.set_child_assets_collapsed(false);
             app.set_child_folders_collapsed(false);
             app.set_temporary_browser(false);
@@ -756,11 +767,11 @@ impl UiState {
                 self.dropped_browser_ready(request, generation, page, preview, result);
             }
             AppEvent::DroppedConversion { token, items } => self.conversion_dropped(token, items),
-            AppEvent::BrowserAllSelected { generation, request, ids } => {
+            AppEvent::BrowserAllSelected { generation, request, ids, include_folders } => {
                 if self.page == 0 && !self.browser.query_pending && self.browser.pending_reload.is_none() && generation == self.generation && request == self.browser.mark_request {
                     match ids {
                         Ok(ids) => {
-                            let count = self.ui.global::<App>().get_file_grid_prefix().max(0) as usize;
+                            let count = if include_folders { self.ui.global::<App>().get_file_grid_prefix().max(0) as usize } else { 0 };
                             let folders = self.browser.folder_covers.iter().take(count).map(|folder| folder.path.clone()).collect();
                             self.set_grid_marks(ids.into_iter().collect(), folders);
                         }
@@ -918,7 +929,7 @@ impl UiState {
                     self.show_directory_stats(stats);
                 }
             }
-            AppEvent::DirectoryContents { generation, children, descendants, sort } => {
+            AppEvent::DirectoryContents { generation, children, descendants, split_subassets, sort } => {
                 if generation != self.generation { return; }
                 self.browser.folder_order_revision = self.browser.folder_order_revision.wrapping_add(1);
                 let app = self.ui.global::<App>();
@@ -962,6 +973,11 @@ impl UiState {
                     self.browser.child_folder_model.set_vec(folders);
                 }
                 app.set_show_descendants(descendants);
+                app.set_split_subassets(split_subassets);
+                if !self.browser.subassets_initialized {
+                    app.set_child_assets_collapsed(split_subassets);
+                    self.browser.subassets_initialized = true;
+                }
                 self.update_folder_card_preferences();
                 self.queue_directory_scroll_restore();
                 self.request_visible_thumbnails();
@@ -1021,7 +1037,12 @@ impl UiState {
                             .map_or((None, 0, None, None, 0), |entry| (entry.thumb, entry.state, entry.error, entry.ratio, entry.thumb_px));
                         self.browser.entries.push(Entry { meta, thumb, thumb_px, ratio, state, error, row: 0, col: 0 });
                     }
-                    if offset > 0 && prefix == app.get_file_grid_prefix() { self.append_rows(offset as usize); }
+                    if app.get_split_subassets() && !app.get_search_active() {
+                        if let Some(session) = self.core.current_session() {
+                            self.browser.entries.sort_by_key(|entry| entry.meta.path.parent() != Some(session.path.as_path()));
+                        }
+                        self.rebuild_rows();
+                    } else if offset > 0 && prefix == app.get_file_grid_prefix() { self.append_rows(offset as usize); }
                     else if geometry_unchanged { self.rebuild_rows_preserving_flow(); }
                     else { self.rebuild_rows(); }
                     self.restore_flow_anchor(refresh_anchor);
@@ -1034,15 +1055,11 @@ impl UiState {
                 }
                 if offset == 0 && self.page == 1 && self.browser.preview.id >= 0 {
                     self.browser.preview_items.set_vec(Vec::new());
-                    let position = self.core.current_session().and_then(|session| {
-                        self.core.read_catalog_for(&session).image_position(
-                            session.id, &session.sort, &session.filter, self.browser.preview.id
-                        ).ok().flatten()
-                    }).unwrap_or(1);
+                    let (position, preview_total) = self.preview_position_total(self.browser.preview.id);
                     {
                         let app = self.app();
                         app.set_preview_pos(position as i32);
-                        app.set_preview_total(self.browser.total.max(position) as i32);
+                        app.set_preview_total(preview_total.min(i32::MAX as u64) as i32);
                     }
                     if let Some(meta) = actions::image_meta_for(&self.core, self.browser.preview.id)
                         && !meta.format.is_video()
@@ -1102,6 +1119,8 @@ impl UiState {
                             continue;
                         }
                     };
+                    let index = if self.browser.entries.get(index).is_some_and(|entry| entry.meta.id == id) { index }
+                        else if let Some(index) = self.entry_index(id) { index } else { continue };
                     let Some(entry) = self.browser.entries.get(index) else { continue };
                     if entry.meta.id != id || entry.meta.path != request.path { continue; }
                     let selected = self.browser.selected == Some(id);
@@ -1993,6 +2012,37 @@ pub fn wire(ui: &MainWindow, queue: ActionQueue) {
                 if s.browsing_inbox() && let Ok(path) = path.canonicalize() && s.inbox_config_for(&path).is_some() {
                     s.open_inbox_folder(path, None, false);
                 } else { s.open_folder(path); }
+            });
+        });
+    }
+    {
+        let queue = Rc::clone(&queue);
+        app.on_subasset_viewport(move |first, end| {
+            push(&queue, move |s| s.update_subasset_viewport(first.max(0) as usize..end.max(first).max(0) as usize));
+        });
+    }
+    {
+        let queue = Rc::clone(&queue);
+        app.on_subassets_toggle(move || push(&queue, |s| s.toggle_subassets()));
+    }
+    {
+        let queue = Rc::clone(&queue);
+        app.on_subassets_fold(move |folded| {
+            push(&queue, move |s| {
+                s.app().set_child_assets_collapsed(folded);
+                if folded {
+                    if s.split_active() {
+                        // Hidden descendants must not remain selected for a bulk action.
+                        let main = s.main_entry_len();
+                        let allowed: HashSet<_> = s.browser.entries[..main].iter().map(|entry| entry.meta.id).collect();
+                        let marked = s.browser.marked.intersection(&allowed).copied().collect();
+                        s.set_grid_marks(marked, s.browser.marked_folders.clone());
+                        if s.browser.selected.is_some_and(|id| !allowed.contains(&id)) { s.clear_selection(); }
+                        s.browser.selection_anchor = None;
+                    }
+                    s.update_subasset_viewport(0..0);
+                }
+                else { s.request_visible_thumbnails(); }
             });
         });
     }
@@ -2910,6 +2960,54 @@ mod update_dialog_tests {
         timer.start(slint::TimerMode::Repeated, Duration::from_millis(8), move || (drive.borrow_mut())());
         slint::run_event_loop().unwrap();
         timer.stop();
+    }
+
+    #[test]
+    fn mixed_folder_scope_preview_and_automatic_drawer_state() {
+        let (temp, core, ui, mut state, queue) = browser_fixture();
+        let root = temp.path().join("mixed");
+        let empty = temp.path().join("only-descendants");
+        let a = root.join("A");
+        let deep = (0..7).fold(a.clone(), |path, _| path.join("nested"));
+        let b = root.join("B");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::create_dir_all(empty.join("child")).unwrap();
+        let pixels = image::RgbaImage::from_pixel(12, 8, image::Rgba([40,60,90,255]));
+        for path in [root.join("direct.png"), a.join("a.png"), deep.join("deep.png"), b.join("b.png"), empty.join("child/only.png")] {
+            pixels.save(path).unwrap();
+        }
+        let app = ui.global::<App>();
+        state.open_folder_visit(root.clone(), false, false);
+        browser_wait(&mut state, &queue, Duration::from_secs(12), |s| !app.get_scanning() && s.browser.entries.len() == 4);
+        assert!(app.get_split_subassets() && app.get_child_assets_collapsed());
+        assert_eq!(state.main_entry_len(), 1);
+        assert_eq!(app.get_subasset_rows().iter().map(|row| row.cells.row_count()).sum::<usize>(), 3);
+        let direct = state.browser.entries[0].meta.id;
+        assert_eq!(state.preview_position_total(direct), (1, 1));
+        let folder = app.get_child_folders().iter().find(|folder| folder.name == "A").unwrap();
+        app.invoke_folder_card_clicked(folder.path, 0);
+        browser_wait(&mut state, &queue, Duration::from_secs(12), |s| !s.browser.query_pending && s.browser.entries.len() == 3);
+        assert!(!app.get_child_assets_collapsed());
+        assert_eq!(state.main_entry_len(), 1);
+        assert_eq!(state.browser.entries[0].meta.id, direct);
+        let child = state.browser.entries[1].meta.id;
+        assert_eq!(state.preview_position_total(child).1, 2);
+        assert!(core.current_session().unwrap().filter.split_subassets);
+        // Select all in the descendant area must never mark direct media or its folders.
+        state.select_browser_cell(child, SelectionMode::Replace);
+        state.select_all_browser();
+        browser_wait(&mut state, &queue, Duration::from_secs(5), |s| s.browser.marked.len() == 2);
+        assert!(!state.browser.marked.contains(&direct));
+        assert!(state.browser.marked_folders.is_empty());
+        app.invoke_subassets_fold(true);
+        browser_wait(&mut state, &queue, Duration::from_secs(5), |s| s.browser.marked.is_empty());
+        state.open_folder_visit(empty, false, false);
+        browser_wait(&mut state, &queue, Duration::from_secs(12), |s| !app.get_scanning() && s.browser.entries.len() == 1);
+        assert!(app.get_show_descendants() && !app.get_child_assets_collapsed());
+        state.open_folder_visit(root, false, false);
+        browser_wait(&mut state, &queue, Duration::from_secs(12), |s| !app.get_scanning() && s.browser.entries.len() == 4);
+        assert!(app.get_split_subassets() && app.get_child_assets_collapsed());
     }
 
     #[test]

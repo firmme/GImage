@@ -125,6 +125,10 @@ pub(super) struct BrowserState {
     restore_folder_scroll: Option<f32>,
     pub(super) scroll_restore_due: Option<Instant>,
     pub(super) rows: Rc<VecModel<GridRow>>,
+    pub(super) subasset_rows: Rc<VecModel<GridRow>>,
+    pub(super) visible_subassets: Range<usize>,
+    pub(super) main_count: usize,
+    pub(super) subassets_initialized: bool,
     pub(super) folder_covers: Vec<FolderCovers>,
     pub(super) child_folder_model: Rc<VecModel<ChildFolder>>,
     pub(super) folder_order_revision: u64,
@@ -172,6 +176,10 @@ impl BrowserState {
             restore_folder_scroll: None,
             scroll_restore_due: None,
             rows: Rc::new(VecModel::from(Vec::<GridRow>::new())),
+            subasset_rows: Rc::new(VecModel::default()),
+            visible_subassets: 0..0,
+            main_count: 0,
+            subassets_initialized: false,
             folder_covers: Vec::new(),
             child_folder_model: Rc::new(VecModel::default()),
             folder_order_revision: 0,
@@ -414,6 +422,16 @@ impl UiState {
 
     pub(super) fn rebuild_rows_preserving_flow(&mut self) { self.rebuild_rows_inner(true); }
 
+    pub(super) fn split_active(&self) -> bool {
+        let app = self.ui.global::<App>();
+        app.get_split_subassets() && !app.get_search_active()
+    }
+
+    pub(super) fn main_entry_len(&self) -> usize {
+        if self.split_active() { self.browser.main_count.min(self.browser.entries.len()) }
+        else { self.browser.entries.len() }
+    }
+
     fn rebuild_rows_inner(&mut self, preserve_flow: bool) {
         let columns = self.browser.columns.max(1);
         let app = self.ui.global::<App>();
@@ -422,6 +440,13 @@ impl UiState {
         } else {
             app.get_child_folders().row_count()
         };
+        let split = self.split_active();
+        let main_count = if split {
+            self.core.current_session().map(|session| self.browser.entries.partition_point(|entry| entry.meta.path.parent() == Some(session.path.as_path()))).unwrap_or(self.browser.entries.len())
+        } else { self.browser.entries.len() };
+        self.browser.main_count = main_count;
+        app.set_main_asset_count(main_count.min(i32::MAX as usize) as i32);
+        let main_rows = (main_count + folder_count).div_ceil(columns);
         let is_flow = app.get_browser_layout() != 0;
         self.browser.selected_index = None;
         self.browser.entry_by_id.clear();
@@ -431,11 +456,19 @@ impl UiState {
             if self.browser.selected == Some(entry.meta.id) {
                 self.browser.selected_index = Some(index);
             }
-            let slot = index + folder_count;
-            entry.row = slot / columns;
-            entry.col = slot % columns - folder_count.saturating_sub(entry.row * columns);
+            if split && index >= main_count {
+                let slot = index - main_count;
+                entry.row = main_rows + slot / columns;
+                entry.col = slot % columns;
+            } else {
+                let slot = index + folder_count;
+                entry.row = slot / columns;
+                entry.col = slot % columns - folder_count.saturating_sub(entry.row * columns);
+            }
             if self.browser.selected != Some(entry.meta.id)
-                && (if is_flow {
+                && (if split && index >= main_count {
+                    app.get_child_assets_collapsed() || !self.browser.visible_subassets.contains(&(entry.row - main_rows))
+                } else if is_flow {
                     self.browser.flow.resident.binary_search(&index).is_err()
                 } else { !self.browser.visible_rows.contains(&entry.row) })
                 && entry.thumb.take().is_some() {
@@ -443,12 +476,12 @@ impl UiState {
             }
         }
         let hidden_assets = self.core.settings.read().hidden_assets.clone();
-        let mut rows = Vec::with_capacity((self.browser.entries.len() + folder_count).div_ceil(columns));
-        for row in 0..(self.browser.entries.len() + folder_count).div_ceil(columns) {
+        let mut rows = Vec::with_capacity(main_rows);
+        for row in 0..main_rows {
             let start = (row * columns).saturating_sub(folder_count);
             let end = ((row + 1) * columns)
                 .saturating_sub(folder_count)
-                .min(self.browser.entries.len());
+                .min(main_count);
             let cells: Vec<ImageCell> = self.browser.entries[start..end]
                 .iter()
                 .map(|entry| self.cell_for_with_hidden(entry, &hidden_assets))
@@ -460,6 +493,11 @@ impl UiState {
         self.browser.rows_columns = columns;
         self.browser.rows_folders = folder_count;
         self.browser.rows.set_vec(rows);
+        let child_rows: Vec<_> = self.browser.entries[main_count..].chunks(columns).map(|entries| {
+            let cells = entries.iter().map(|entry| self.cell_for_with_hidden(entry, &hidden_assets)).collect::<Vec<_>>();
+            GridRow { cells: ModelRc::new(VecModel::from(cells)) }
+        }).collect();
+        self.browser.subasset_rows.set_vec(child_rows);
         app.set_file_grid_prefix(folder_count as i32);
         if preserve_flow && is_flow && self.flow_geometry_matches() && !self.browser.flow.resident.is_empty() {
             // Metadata may improve unmounted cards, but reloading the same
@@ -501,9 +539,14 @@ impl UiState {
         else { self.request_visible_thumbnails(); }
     }
 
+    fn asset_row(&self, row: usize) -> Option<GridRow> {
+        if row < self.browser.rows.row_count() { self.browser.rows.row_data(row) }
+        else { self.browser.subasset_rows.row_data(row - self.browser.rows.row_count()) }
+    }
+
     pub(super) fn refresh_row(&mut self, entry_index: usize) {
         if let Some(entry) = self.browser.entries.get(entry_index)
-            && let Some(row) = self.browser.rows.row_data(entry.row)
+            && let Some(row) = self.asset_row(entry.row)
         {
             row.cells.set_row_data(entry.col, self.cell_for(entry));
         }
@@ -801,6 +844,10 @@ impl UiState {
     }
 
     pub(super) fn thumbnail_visible(&self, index: usize) -> bool {
+        if self.split_active() && index >= self.main_entry_len() {
+            let app = self.ui.global::<App>();
+            return !app.get_child_assets_collapsed() && self.browser.visible_subassets.contains(&(self.browser.entries[index].row - self.browser.rows.row_count()));
+        }
         if self.ui.global::<App>().get_browser_layout() != 0 {
             self.browser.flow.resident.binary_search(&index).is_ok() || self.browser.flow.visible.binary_search(&index).is_ok()
         } else {
@@ -823,6 +870,14 @@ impl UiState {
         if let Some(index) = selected {
             self.collect_thumbnail(index, false, &mut requests);
         }
+        if self.split_active() && !self.ui.global::<App>().get_child_assets_collapsed() {
+            let columns = self.browser.columns.max(1);
+            let start = (self.main_entry_len() + self.browser.visible_subassets.start * columns).min(self.browser.entries.len());
+            let end = (self.main_entry_len() + self.browser.visible_subassets.end * columns).min(self.browser.entries.len());
+            for index in start..end {
+                if Some(index) != selected { self.collect_thumbnail(index, false, &mut requests); }
+            }
+        }
         if self.ui.global::<App>().get_browser_layout() != 0 {
             for index in self.browser.flow.visible.clone() {
                 if Some(index) != selected { self.collect_thumbnail(index, false, &mut requests); }
@@ -834,7 +889,7 @@ impl UiState {
             self.core.schedule_thumbnails(self.generation, requests);
             return;
         }
-        let entries = &self.browser.entries;
+        let entries = &self.browser.entries[..self.main_entry_len()];
         let start = entries.partition_point(|entry| entry.row < rows.start);
         let end = entries.partition_point(|entry| entry.row < rows.end);
         let before = entries.partition_point(|entry| entry.row < rows.start.saturating_sub(1));
@@ -847,6 +902,25 @@ impl UiState {
             if Some(index) != selected { self.collect_thumbnail(index, true, &mut requests); }
         }
         self.core.schedule_thumbnails(self.generation, requests);
+    }
+
+    pub(super) fn update_subasset_viewport(&mut self, rows: Range<usize>) {
+        let rows = if self.split_active() && !self.app().get_child_assets_collapsed() { rows } else { 0..0 };
+        if self.browser.visible_subassets == rows { return; }
+        self.browser.visible_subassets = rows;
+        let main = self.main_entry_len();
+        let offset = self.browser.rows.row_count();
+        for index in main..self.browser.entries.len() {
+            let entry = &mut self.browser.entries[index];
+            if self.browser.selected_index != Some(index)
+                && !self.browser.visible_subassets.contains(&entry.row.saturating_sub(offset))
+                && entry.thumb.take().is_some()
+            {
+                entry.state = 0;
+                self.refresh_row(index);
+            }
+        }
+        self.request_visible_thumbnails();
     }
 
     pub(super) fn update_thumbnail_viewport(&mut self, rows: Range<usize>) {
@@ -983,7 +1057,7 @@ impl UiState {
         let hidden_assets = self.core.settings.read().hidden_assets.clone();
         for entry in &self.browser.entries {
             if changed.contains(&entry.meta.id)
-                && let Some(row) = self.browser.rows.row_data(entry.row)
+                && let Some(row) = self.asset_row(entry.row)
             {
                 row.cells.set_row_data(entry.col, self.cell_for_with_hidden(entry, &hidden_assets));
             }
@@ -1022,9 +1096,18 @@ impl UiState {
             self.set_grid_marks(HashSet::new(), folders);
             return;
         }
-        let Some(session) = self.core.current_session().filter(|session| session.id > 0) else {
+        let Some(mut session) = self.core.current_session().filter(|session| session.id > 0) else {
             return;
         };
+        let child_focused = self.split_active() && !app.get_child_assets_collapsed() && self.browser.selected_index.is_some_and(|i| i >= self.main_entry_len());
+        if self.split_active() {
+            session.filter.split_subassets = false;
+            if child_focused { session.filter.min_directory_depth = Some(1); }
+            else {
+                session.filter.max_directory_depth = Some(0);
+                session.filter.directory_prefix = None;
+            }
+        }
         self.browser.mark_request = self.browser.mark_request.wrapping_add(1);
         let request = self.browser.mark_request;
         let generation = self.generation;
@@ -1040,6 +1123,7 @@ impl UiState {
                     generation,
                     request,
                     ids,
+                    include_folders: !child_focused,
                 });
             });
         if let Err(error) = started {
@@ -1148,7 +1232,7 @@ impl UiState {
     pub(super) fn click_folder_card(&mut self, path: &str, mode: SelectionMode) {
         let app = self.ui.global::<App>();
         if !self.grid_selection_available() { return; }
-        if mode == SelectionMode::Replace && app.get_show_descendants() {
+        if mode == SelectionMode::Replace && (app.get_show_descendants() || app.get_split_subassets()) {
             self.select_child_folder(path);
         } else {
             let folder_pane = app.get_file_grid_prefix() == 0;
@@ -1171,7 +1255,8 @@ impl UiState {
                 let current = self.grid_index(&item, folder_pane);
                 let first = anchor.and_then(|anchor| self.grid_index(&anchor, folder_pane));
                 if let Some(current) = current {
-                    let first = first.unwrap_or(current);
+                    let boundary = self.main_entry_len() + self.grid_folder_count(false);
+                    let first = first.filter(|first| !self.split_active() || folder_pane || (*first >= boundary) == (current >= boundary)).unwrap_or(current);
                     self.browser.selection_anchor = self.grid_item(first, folder_pane);
                     // Shift navigation can shrink the range back towards its anchor.
                     let items: Vec<_> = (first.min(current)..=first.max(current))
@@ -1202,7 +1287,7 @@ impl UiState {
         let mut folder_pane = !mixed && folders_visible
             && (matches!(current, Some(GridItem::Folder(_))) || !files_visible);
         let folder_count = self.browser.folder_covers.len();
-        let asset_count = self.browser.entries.len();
+        let asset_count = if self.split_active() && app.get_child_assets_collapsed() { self.main_entry_len() } else { self.browser.entries.len() };
         let mixed_grid_count = asset_count + self.grid_folder_count(false);
         let Some(last) = (if folder_pane { folder_count } else { mixed_grid_count }).checked_sub(1) else { return; };
         let columns = self.browser.columns;
@@ -1210,6 +1295,7 @@ impl UiState {
         let index = current.as_ref().and_then(|item| self.grid_index(item, folder_pane));
         let mut target = if !folder_pane
             && app.get_browser_layout() != 0
+            && index.is_some_and(|index| index < self.main_entry_len() + self.grid_folder_count(false))
             && direction.unsigned_abs() == columns
             && let Some(index) = index
         {
@@ -1240,8 +1326,14 @@ impl UiState {
                 app.set_reveal_folder_index(target as i32);
             } else {
                 app.set_reveal_folder_index(-1);
-                app.set_reveal_grid_index(target as i32);
-                self.browser.flow.reveal(&app, target);
+                let main = self.main_entry_len() + self.grid_folder_count(false);
+                if self.split_active() && target >= main {
+                    app.set_child_assets_collapsed(false);
+                    app.set_subasset_reveal_index((target - main) as i32);
+                } else {
+                    app.set_reveal_grid_index(target as i32);
+                    self.browser.flow.reveal(&app, target);
+                }
             }
         }
         if !folder_pane && target + columns >= mixed_grid_count { self.load_more(); }
@@ -1250,8 +1342,11 @@ impl UiState {
     pub(super) fn page_browser_grid(&mut self, forward: bool, range: bool) {
         let app = self.app();
         let folder_pane = app.get_file_grid_prefix() == 0 && self.focused_folder().is_some();
+        let child_focused = self.split_active() && !app.get_child_assets_collapsed() && self.browser.selected_index.is_some_and(|index| index >= self.main_entry_len());
         let (height, row, columns) = if folder_pane {
             (app.get_child_height(), app.get_child_row_height(), app.get_child_columns().max(1))
+        } else if child_focused {
+            (app.get_subasset_visible_height(), app.get_subasset_row_height(), self.browser.columns.max(1) as i32)
         } else {
             (app.get_file_grid_height(), app.get_file_row_height(), self.browser.columns.max(1) as i32)
         };
@@ -1274,10 +1369,11 @@ impl UiState {
             self.load_more();
             return;
         }
+        let child_focused = self.split_active() && !app.get_child_assets_collapsed() && self.browser.selected_index.is_some_and(|index| index >= self.main_entry_len());
         let count = if folder_pane { self.browser.folder_covers.len() }
-            else { self.browser.entries.len() + self.grid_folder_count(false) };
+            else { (if self.split_active() && !child_focused { self.main_entry_len() } else { self.browser.entries.len() }) + self.grid_folder_count(false) };
         let Some(last) = count.checked_sub(1) else { return };
-        let target = if end { last } else { 0 };
+        let target = if end { last } else if child_focused { self.main_entry_len() + self.grid_folder_count(false) } else { 0 };
         if let Some(item) = self.grid_item(target, folder_pane) {
             self.select_grid_item(item, if range { SelectionMode::Range } else { SelectionMode::Replace }, folder_pane);
             let app = self.app();
@@ -1286,8 +1382,14 @@ impl UiState {
                 app.set_reveal_folder_index(target as i32);
             } else {
                 app.set_reveal_folder_index(-1);
-                app.set_reveal_grid_index(target as i32);
-                self.browser.flow.reveal(&app, target);
+                let main = self.main_entry_len() + self.grid_folder_count(false);
+                if self.split_active() && target >= main {
+                    app.set_child_assets_collapsed(false);
+                    app.set_subasset_reveal_index((target - main) as i32);
+                } else {
+                    app.set_reveal_grid_index(target as i32);
+                    self.browser.flow.reveal(&app, target);
+                }
             }
         }
     }
@@ -1300,9 +1402,34 @@ impl UiState {
         }
     }
 
+    fn preview_session(&self, id: i64) -> Option<crate::core::FolderSession> {
+        let mut session = self.core.current_session().filter(|session| session.id > 0)?;
+        if session.filter.split_subassets {
+            let meta = self.entry_index(id).map(|index| self.browser.entries[index].meta.clone())
+                .or_else(|| actions::image_meta_for(&self.core, id))?;
+            session.filter.split_subassets = false;
+            if meta.path.parent() == Some(session.path.as_path()) {
+                session.filter.max_directory_depth = Some(0);
+                session.filter.directory_prefix = None;
+            } else {
+                session.filter.min_directory_depth = Some(1);
+            }
+        }
+        Some(session)
+    }
+
+    pub(super) fn preview_position_total(&self, id: i64) -> (u64, u64) {
+        self.preview_session(id).map(|session| {
+            let catalog = self.core.read_catalog_for(&session);
+            let position = catalog.image_position(session.id, &session.sort, &session.filter, id).ok().flatten().unwrap_or(1);
+            let total = catalog.count_images(session.id, &session.filter).unwrap_or(self.browser.total);
+            (position, total.max(position))
+        }).unwrap_or((1, self.browser.total.max(1)))
+    }
+
     pub(super) fn set_preview_window(&self, id: i64, path: PathBuf) {
         let mut neighbors = Vec::new();
-        if let Some(session) = self.core.current_session().filter(|session| session.id > 0) {
+        if let Some(session) = self.preview_session(id) {
             let catalog = self.core.read_catalog_for(&session);
             for delta in [1, -1] {
                 if let Ok(Some(meta)) =
@@ -1381,19 +1508,14 @@ impl UiState {
         self.page = 1;
         self.evict_browser_thumbs();
         self.select(id);
-        let position = self
-            .entry_index(id)
-            .map(|index| index as u64 + 1)
-            .or_else(|| {
-                let session = self.core.current_session()?;
-                self.core
-                    .read_catalog_for(&session)
-                    .image_position(session.id, &session.sort, &session.filter, id)
-                    .ok()
-                    .flatten()
-            })
-            .unwrap_or(1);
-        let total = self.browser.total.max(position).min(i32::MAX as u64) as i32;
+        let (position, total) = if self.split_active() {
+            self.preview_position_total(id)
+        } else {
+            let position = self.entry_index(id).map(|index| index as u64 + 1)
+                .unwrap_or_else(|| self.preview_position_total(id).0);
+            (position, self.browser.total.max(position))
+        };
+        let total = total.min(i32::MAX as u64) as i32;
         let title = file_name_of(&meta.path);
         self.video_pending = video.then_some(meta.path.clone());
         let app = self.app();
@@ -1436,9 +1558,9 @@ impl UiState {
                     .map(|entry| entry.meta.clone())
                     .collect::<Vec<_>>()
             });
-        let items = local
+        let items = local.filter(|_| !self.split_active())
             .or_else(|| {
-                self.core.current_session().and_then(|session| {
+                self.preview_session(self.browser.preview.id).and_then(|session| {
                     self.core
                         .read_catalog_for(&session)
                         .images_window(session.id, &session.sort, &session.filter, start, 7)
@@ -1648,10 +1770,11 @@ impl UiState {
 
     pub(super) fn preview_edge(&mut self, end: bool) {
         if self.page != 1 { return; }
-        let Some(session) = self.core.current_session() else { return; };
+        let Some(session) = self.preview_session(self.browser.preview.id) else { return; };
         let target = {
             let catalog = self.core.read_catalog_for(&session);
-            let offset = if end { self.browser.total.saturating_sub(1).min(u32::MAX as u64) as u32 } else { 0 };
+            let total = catalog.count_images(session.id, &session.filter).unwrap_or(self.browser.total);
+            let offset = if end { total.saturating_sub(1).min(u32::MAX as u64) as u32 } else { 0 };
             catalog.images_page(session.id, &session.sort, &session.filter, offset, 1)
                 .ok().and_then(|page| page.items.into_iter().next())
         };
@@ -1661,12 +1784,8 @@ impl UiState {
     }
 
     pub(super) fn navigate(&mut self, delta: i32) {
-        let Some(session) = self.core.current_session() else {
-            return;
-        };
-        let Some(current) = self.browser.selected else {
-            return;
-        };
+        let Some(current) = self.browser.selected else { return; };
+        let Some(session) = self.preview_session(current) else { return; };
         let neighbor = {
             let catalog = self.core.read_catalog_for(&session);
             catalog
@@ -1699,14 +1818,19 @@ impl UiState {
         let app = self.ui.global::<App>();
         app.set_selected_child_folder(display.into());
         app.set_child_assets_collapsed(false);
-        let refresh = app.get_show_descendants() && app.get_child_folder_scope() != display;
+        let refresh = (app.get_show_descendants() || app.get_split_subassets()) && app.get_child_folder_scope() != display;
         app.set_child_folder_scope(display.into());
         self.browser.filter.directory_prefix = path;
         if !refresh {
             return;
         }
-        self.browser.visible_rows = 0..0;
-        self.restore_scroll_offset(false, 0.);
+        if self.split_active() {
+            self.browser.visible_subassets = 0..0;
+            app.set_subasset_reset_serial(app.get_subasset_reset_serial().wrapping_add(1));
+        } else {
+            self.browser.visible_rows = 0..0;
+            self.restore_scroll_offset(false, 0.);
+        }
         self.query_view();
         self.ui.global::<App>().set_selected_child_folder(display.into());
     }
@@ -1753,11 +1877,13 @@ impl UiState {
                     file.path.parent() == Some(path.as_path())
                         && (show_hidden_assets || !settings.hidden_assets.contains(&file.path))
                 });
-                let descendants = actions::show_folder_descendants(!children.is_empty(), has_direct_media);
+                let enabled = settings.subassets_enabled && settings.effective_scan_depth() > 0;
+                let descendants = enabled && actions::show_folder_descendants(!children.is_empty(), has_direct_media);
+                let split_subassets = enabled && has_direct_media && !children.is_empty();
                 let mut children = crate::util::child_folder_infos(&path, children, &files, &settings, show_hidden_assets);
                 crate::util::sort_browser_folders(&mut children, &folder_sort, |child| (&child.path, child.media_bytes));
                 if core.is_current(generation) {
-                    core.emit(AppEvent::DirectoryContents { generation, children, descendants, sort: folder_sort });
+                    core.emit(AppEvent::DirectoryContents { generation, children, descendants, split_subassets, sort: folder_sort });
                 }
             });
         if let Err(error) = started {
@@ -1815,15 +1941,16 @@ impl UiState {
         self.browser.reload_after_scan = false;
         let generation = self.core.next_generation();
         let temporary = session.temporary_catalog.is_some();
-        let descendants = app.get_show_descendants();
+        let descendants = app.get_show_descendants() || app.get_split_subassets();
         let searching = app.get_search_active();
         let mut filter = self.browser.filter.clone();
         filter
             .excluded_paths
             .clone_from(&session.filter.excluded_paths);
         if !temporary {
+            filter.split_subassets = app.get_split_subassets() && !searching;
             filter.max_directory_depth = actions::browser_display_depth(
-                descendants, searching, self.core.settings_snapshot().effective_scan_depth());
+                descendants, searching, self.core.settings_snapshot().effective_browser_depth());
             if !descendants && !searching {
                 filter.directory_prefix = None;
             }
@@ -1858,7 +1985,10 @@ impl UiState {
         self.browser.total = 0;
         self.browser.loading_more = false;
         self.browser.rows.set_vec(Vec::new());
+        self.browser.subasset_rows.set_vec(Vec::new());
+        self.browser.main_count = 0;
         let app = self.app();
+        app.set_main_asset_count(0);
         app.set_search_loading(false);
         app.set_file_grid_prefix(0);
         app.set_loaded_images(0);
@@ -1895,15 +2025,29 @@ impl UiState {
         self.query_view();
     }
 
-    pub(super) fn change_scan_depth(&mut self, depth: i32) {
-        let depth = depth.clamp(0, 5) as u8;
+    pub(super) fn toggle_subassets(&mut self) {
         let mut settings = self.core.settings_snapshot();
-        if settings.effective_scan_depth() == depth {
+        settings.subassets_enabled = !settings.subassets_enabled;
+        if let Err(error) = settings.save(&gimage_core::paths::settings_path()) {
+            self.toast(format!("无法保存子素材设置：{error}"), true);
+            return;
+        }
+        self.core.update_settings(settings.clone());
+        self.app().set_subassets_enabled(settings.subassets_enabled);
+        self.browser.subassets_initialized = false;
+        self.reload_view();
+    }
+
+    pub(super) fn change_scan_depth(&mut self, depth: i32) {
+        let depth = if depth == 255 { u8::MAX } else { depth.clamp(0, 5) as u8 };
+        let mut settings = self.core.settings_snapshot();
+        if settings.effective_browser_depth() == depth {
             return;
         }
         settings.recursive_scan = depth > 0;
         if depth > 0 {
-            settings.scan_depth = depth;
+            settings.subassets_all_depths = depth == u8::MAX;
+            settings.scan_depth = depth.min(5);
         }
         if let Err(error) = settings.save(&gimage_core::paths::settings_path()) {
             self.toast(format!("无法保存子素材显示层级：{error}"), true);
@@ -1913,7 +2057,8 @@ impl UiState {
         let app = self.ui.global::<App>();
         app.set_scan_depth_limit(i32::from(depth));
         app.set_settings_recursive(settings.recursive_scan);
-        self.query_view();
+        self.browser.subassets_initialized = false;
+        self.reload_view();
     }
 
     pub(super) fn clear_all_filters(&mut self) {
@@ -2147,7 +2292,8 @@ mod tests {
             }
         };
         app.set_scanning(true);
-        wait(&mut state, &|s| !app.get_scanning() && s.browser.entries.len() == 160);
+        wait(&mut state, &|s| !app.get_scanning() && s.main_entry_len() == 160 && s.browser.entries.len() == 163);
+        assert!(app.get_split_subassets() && app.get_child_assets_collapsed());
         assert_eq!(app.get_child_folders().row_data(0).unwrap().media, 3);
         assert_eq!(app.get_child_folders().row_data(1).unwrap().media, 0);
         assert_eq!(app.get_child_folders().row_data(1).unwrap().covers.row_count(), 0);

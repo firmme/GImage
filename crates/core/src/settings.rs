@@ -159,6 +159,10 @@ pub struct Settings {
     pub browser_sidebar_widths: [u16; 2],
     /// Recent, inbox, library and format sections, in sidebar order.
     pub browser_sidebar_collapsed: [bool; 4],
+    /// Independent recursive media panel, enabled for existing configurations too.
+    pub subassets_enabled: bool,
+    pub subassets_height: u16,
+    pub subassets_all_depths: bool,
 }
 
 impl Default for Settings {
@@ -199,6 +203,9 @@ impl Default for Settings {
             favorite_formats: Vec::new(),
             browser_sidebar_widths: [234, 276],
             browser_sidebar_collapsed: [false; 4],
+            subassets_enabled: true,
+            subassets_height: 260,
+            subassets_all_depths: true,
         }
     }
 }
@@ -221,9 +228,17 @@ impl Settings {
         out.concurrency = out.concurrency.clamp(1, 8);
         out.max_decode_pixels = out.max_decode_pixels.clamp(1_000_000, 2_000_000_000);
         out.scan_depth = out.scan_depth.clamp(1, 5);
+        out.subassets_height = out.subassets_height.clamp(120, 1600);
         out.folder_colors.retain(|_, color| (1..=8).contains(color));
         out.file_menu_positions = out.file_menu_positions.map(|position| position.min(2));
         out
+    }
+
+    /// The original 1–5 layer display preferences still work. Default
+    /// recursive browsing is unlimited; scanning already indexes all levels.
+    pub fn effective_browser_depth(&self) -> u8 {
+        if self.recursive_scan && self.scan_depth == 5 && self.subassets_all_depths { u8::MAX }
+        else { self.effective_scan_depth() }
     }
 
     pub fn effective_scan_depth(&self) -> u8 {

@@ -93,7 +93,7 @@ pub enum AppEvent {
         result: Result<(crate::core::FolderSession, Vec<ImageMeta>), String>,
     },
     DroppedConversion { token: u64, items: Result<Vec<crate::core::TaskItem>, String> },
-    BrowserAllSelected { generation: u64, request: u64, ids: Result<Vec<i64>, String> },
+    BrowserAllSelected { generation: u64, request: u64, ids: Result<Vec<i64>, String>, include_folders: bool },
     RenameLoaded { token: u64, entries: Result<(Vec<crate::ui::rename_page::RenameEntry>, usize), String> },
     RenamePreview { token: u64, revision: u64, order: Vec<usize>, targets: Result<Vec<Option<String>>, String> },
     SettingsStats { cache: String, catalog: String, engine: String },
@@ -119,7 +119,7 @@ pub enum AppEvent {
         generation: u64,
         report: Result<ScanReport, String>,
     },
-    DirectoryContents { generation: u64, children: Vec<ChildFolderInfo>, descendants: bool, sort: gimage_core::SortSpec },
+    DirectoryContents { generation: u64, children: Vec<ChildFolderInfo>, descendants: bool, split_subassets: bool, sort: gimage_core::SortSpec },
     DirectoryStats { generation: u64, stats: Result<DirectoryStats, String> },
     FolderCardOrder { revision: u64, parent: PathBuf, paths: Vec<PathBuf> },
     PageReady {

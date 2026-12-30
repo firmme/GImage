@@ -17,6 +17,7 @@ struct GridGeometry {
     columns: usize,
     folder_count: usize,
     count: usize,
+    slot_offset: usize,
 }
 
 impl GridGeometry {
@@ -34,10 +35,11 @@ impl GridGeometry {
             row: app.get_file_row_height(),
             columns: app.get_columns().max(1) as usize,
             folder_count: app.get_file_grid_prefix().max(0) as usize,
-            count: app.get_loaded_images().max(0) as usize,
+            count: if app.get_split_subassets() && !app.get_search_active() { app.get_main_asset_count().max(0) as usize } else { app.get_loaded_images().max(0) as usize },
+            slot_offset: 0,
         };
         (app.get_page() == 0
-            && geometry.count > 0
+            && geometry.count + geometry.folder_count > 0
             && geometry.card > 0.0
             && geometry.row > 8.0
             && geometry.height > 0.0)
@@ -53,11 +55,25 @@ impl GridGeometry {
             width: app.get_child_width(), height: app.get_child_height(),
             scroll: app.get_child_scroll(), card: app.get_child_card_width(),
             row: app.get_child_row_height(), columns: app.get_child_columns().max(1) as usize,
-            folder_count: app.get_child_folders().row_count(), count: 0,
+            folder_count: app.get_child_folders().row_count(), count: 0, slot_offset: 0,
         };
         (app.get_page() == 0 && !app.get_search_active() && app.get_file_grid_prefix() == 0
             && geometry.folder_count > 0 && geometry.card > 0.0 && geometry.row > 8.0 && geometry.height > 0.0)
             .then_some(geometry)
+    }
+
+    fn subasset_pane(app: &App<'_>) -> Option<Self> {
+        if app.get_page() != 0 || !app.get_split_subassets() || app.get_search_active() || app.get_child_assets_collapsed() { return None; }
+        let main = app.get_main_asset_count().max(0) as usize;
+        let count = (app.get_loaded_images().max(0) as usize).saturating_sub(main);
+        let grid = Self {
+            placements: None, x: app.get_subasset_x(), y: app.get_subasset_y(),
+            width: app.get_subasset_width(), height: app.get_subasset_visible_height(), scroll: app.get_subasset_scroll(),
+            gap: app.get_card_gap(), card: app.get_subasset_card_width(), row: app.get_subasset_row_height(),
+            columns: app.get_columns().max(1) as usize, folder_count: 0, count,
+            slot_offset: main + app.get_file_grid_prefix().max(0) as usize,
+        };
+        (count > 0 && grid.card > 0. && grid.row > 8. && grid.height > 0.).then_some(grid)
     }
 
     fn contains(&self, (x, y): (f32, f32)) -> bool {
@@ -238,7 +254,7 @@ impl BoxInput {
                     && self.focused
                     && !just_focused
                     && let Some(cursor) = self.cursor
-                    && let Some(grid) = [GridGeometry::folder_pane(&app), GridGeometry::from_app(&app)]
+                    && let Some(grid) = [GridGeometry::folder_pane(&app), GridGeometry::from_app(&app), GridGeometry::subasset_pane(&app)]
                         .into_iter().flatten().find(|grid| grid.contains(cursor))
                     && !grid.card_at(cursor)
                 {
@@ -255,7 +271,7 @@ impl BoxInput {
                 if let Some((grid, anchor, mode)) = self.start.take() {
                     app.set_box_visible(false);
                     let end = self.cursor.unwrap_or(anchor);
-                    let indices = grid.intersecting(grid.box_rect(anchor, end));
+                    let indices = grid.intersecting(grid.box_rect(anchor, end)).into_iter().map(|i| i + grid.slot_offset).collect();
                     let folders = grid.count == 0;
                     push(queue, move |state| state.select_browser_box(indices, SelectionMode::frame(mode), folders));
                     return true;
@@ -1025,6 +1041,7 @@ impl UiState {
         app.set_selected_child_folder("".into());
         app.set_child_folder_scope("".into());
         app.set_show_descendants(false);
+        app.set_split_subassets(false);
         app.set_child_assets_collapsed(false);
         app.set_child_folders_collapsed(false);
         app.set_folder_name(if inbox { file_name_of(&path).into() } else { "临时文件列表".into() });
@@ -1345,6 +1362,7 @@ mod tests {
             columns: 3,
             folder_count: 0,
             count: 5,
+            slot_offset: 0,
         };
         assert!(grid.card_at((110.0, 85.0)));
         assert!(!grid.card_at((204.0, 85.0)));

@@ -52,7 +52,7 @@ pub fn show_folder_descendants(has_folders: bool, has_direct_media: bool) -> boo
 }
 
 pub fn browser_display_depth(descendants: bool, searching: bool, depth: u8) -> Option<u8> {
-    if searching { None } else if descendants { Some(depth) } else { Some(0) }
+    if searching || (descendants && depth == u8::MAX) { None } else if descendants { Some(depth) } else { Some(0) }
 }
 
 struct ScanLaunch {
@@ -80,7 +80,7 @@ pub fn begin_folder_scan(core: &Arc<AppCore>, path: PathBuf, sort: SortSpec, fil
 }
 
 fn begin_scan_with_policy(core: &Arc<AppCore>, mut launch: ScanLaunch) -> u64 {
-    launch.filter.max_directory_depth = Some(core.settings_snapshot().effective_scan_depth());
+    launch.filter.max_directory_depth = Some(core.settings_snapshot().effective_browser_depth());
     let generation = core.next_generation();
     if let Some(token) = core.scan_cancel.lock().take() {
         token.cancel();
@@ -261,11 +261,12 @@ fn publish_folder_snapshot(
 ) -> Result<(), gimage_catalog::CatalogError> {
     let children = crate::util::child_directories(path, settings.include_hidden);
     let has_direct_media = files.iter().any(|file| {
-        crate::util::strip_root_relative(&file.path, scan_root)
-            .is_some_and(|relative| relative.components().count() == 1)
+        file.path.parent() == Some(path)
             && (show_hidden_assets || !settings.hidden_assets.contains(&file.path))
     });
-    let descendants = show_folder_descendants(!children.is_empty(), has_direct_media);
+    let subassets_enabled = settings.subassets_enabled && display_depth > 0;
+    let descendants = subassets_enabled && show_folder_descendants(!children.is_empty(), has_direct_media);
+    let split_subassets = subassets_enabled && has_direct_media && !children.is_empty();
     let mut filter = base_filter.clone();
     filter.excluded_paths = if show_hidden_assets {
         Vec::new()
@@ -278,10 +279,11 @@ fn publish_folder_snapshot(
             .collect()
     };
     let searching = gimage_core::search::SearchQuery::parse(&filter.query).is_active();
-    filter.max_directory_depth = browser_display_depth(descendants, searching, display_depth);
+    filter.split_subassets = split_subassets && !searching;
+    filter.max_directory_depth = browser_display_depth(descendants || split_subassets, searching, display_depth);
     filter.directory_prefix = filter
         .directory_prefix
-        .filter(|selected| (descendants || searching) && children.contains(selected));
+        .filter(|selected| (descendants || split_subassets || searching) && children.contains(selected));
     {
         let mut session = core.session.lock();
         let Some(session) = session.as_mut().filter(|session| session.generation == generation) else {
@@ -300,7 +302,7 @@ fn publish_folder_snapshot(
     if !core.is_current(generation) {
         return Ok(());
     }
-    core.emit(AppEvent::DirectoryContents { generation, children, descendants, sort: sort.clone() });
+    core.emit(AppEvent::DirectoryContents { generation, children, descendants, split_subassets, sort: sort.clone() });
     if prepare_search
         && let Some(session) = core.current_session().filter(|session| session.generation == generation)
         && let Err(error) = crate::search_index::prepare(core, &session)
@@ -311,9 +313,9 @@ fn publish_folder_snapshot(
         return Ok(());
     }
     let catalog = core.read_catalog();
-    let mut page = catalog.images_page(folder_id, sort, &filter, 0, PAGE_SIZE)?;
+    let mut page = browser_page(&catalog, folder_id, sort, &filter, 0, page_size.max(PAGE_SIZE))?;
     let limit = u64::from(page_size).min(page.total) as u32;
-    while (page.items.len() as u32) < limit {
+    while !filter.split_subassets && (page.items.len() as u32) < limit {
         let offset = page.items.len() as u32;
         let additional = catalog.images_window(folder_id, sort, &filter, offset, (limit - offset).min(1000))?;
         if additional.is_empty() {
@@ -356,7 +358,7 @@ fn spawn_scan(
         .spawn(move || {
             let started = Instant::now();
             let settings = core.settings_snapshot();
-            let display_depth = filter.max_directory_depth.unwrap_or(5);
+            let display_depth = filter.max_directory_depth.unwrap_or(u8::MAX);
             let scan_depth = usize::MAX;
             let needs_new_watch = {
                 let mut watch = core.folder_watch.lock();
@@ -645,6 +647,44 @@ fn spawn_scan(
     }
 }
 
+/// Query independent direct/descendant pages so thousands of direct assets
+/// cannot prevent the bottom panel from loading its first page.
+fn browser_page(
+    catalog: &gimage_catalog::Catalog, id: i64, sort: &SortSpec, filter: &ImageFilter,
+    offset: u32, page_size: u32,
+) -> Result<gimage_catalog::QueryPage, gimage_catalog::CatalogError> {
+    if !filter.split_subassets {
+        return catalog.images_page(id, sort, filter, offset, PAGE_SIZE);
+    }
+    let mut direct = filter.clone();
+    direct.split_subassets = false;
+    direct.directory_prefix = None;
+    direct.max_directory_depth = Some(0);
+    let mut children = filter.clone();
+    children.split_subassets = false;
+    children.min_directory_depth = Some(1);
+    let a = catalog.count_images(id, &direct)?;
+    let b = catalog.count_images(id, &children)?;
+    let short = a.min(b);
+    let offset = u64::from(offset);
+    // Each batch advances the same logical offset in both streams, except
+    // that exhausted streams no longer contribute to the combined count.
+    let cursor = if offset <= short * 2 { offset / 2 } else { offset - short };
+    let per = u64::from(if offset == 0 { page_size.div_ceil(2).max(PAGE_SIZE) } else { PAGE_SIZE });
+    let mut items = Vec::new();
+    for (spec, total) in [(&direct, a), (&children, b)] {
+        let mut next = cursor.min(total);
+        let end = (next + per).min(total);
+        while next < end {
+            let batch = catalog.images_window(id, sort, spec, next as u32, (end - next).min(1000) as u32)?;
+            if batch.is_empty() { break; }
+            next += batch.len() as u64;
+            items.extend(batch);
+        }
+    }
+    Ok(gimage_catalog::QueryPage { items, total: a + b })
+}
+
 /// Query one page of the current session on a background thread.
 pub fn load_page(core: &Arc<AppCore>, generation: u64, offset: u32) {
     let Some(session) = core.current_session() else {
@@ -662,7 +702,7 @@ pub fn load_page(core: &Arc<AppCore>, generation: u64, offset: u32) {
             let page = (|| {
                 if offset == 0 { crate::search_index::prepare(&core, &session)?; }
                 let catalog = core.read_catalog_for(&session);
-                catalog.images_page(session.id, &session.sort, &session.filter, offset, PAGE_SIZE)
+                browser_page(&catalog, session.id, &session.sort, &session.filter, offset, PAGE_SIZE)
             })();
             match page {
                 Ok(mut page) => {
@@ -961,6 +1001,40 @@ mod page_dimension_tests {
         };
         core.set_session(Some(session.clone()));
         (core, session, event_rx)
+    }
+
+    #[test]
+    fn split_browser_pages_load_both_scopes_and_preserve_direct_media_when_scoped() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("gallery");
+        let child = root.join("A");
+        let nested = child.join("deep");
+        let other = root.join("B");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        for i in 0..305 {
+            std::fs::write(root.join(format!("direct-{i:04}.png")), b"index only").unwrap();
+        }
+        for i in 0..311 {
+            std::fs::write(nested.join(format!("desc-{i:04}.png")), b"index only").unwrap();
+        }
+        std::fs::write(other.join("clip.mp4"), b"video").unwrap();
+        let (core, session, _) = scanned_core(&root, &temp.path().join("data"));
+        let catalog = core.read_catalog_for(&session);
+        let filter = ImageFilter { split_subassets: true, max_directory_depth: Some(5), ..Default::default() };
+        let first = browser_page(&catalog, session.id, &session.sort, &filter, 0, PAGE_SIZE).unwrap();
+        assert_eq!(first.total, 617);
+        assert_eq!(first.items.len(), 600);
+        assert_eq!(first.items.iter().filter(|item| item.path.parent() == Some(session.path.as_path())).count(), 300);
+        let second = browser_page(&catalog, session.id, &session.sort, &filter, first.items.len() as u32, PAGE_SIZE).unwrap();
+        assert_eq!(second.items.len(), 17);
+        let ids: std::collections::HashSet<_> = first.items.iter().chain(&second.items).map(|item| item.id).collect();
+        assert_eq!(ids.len(), 617);
+        let scoped = ImageFilter { directory_prefix: Some(child.canonicalize().unwrap()), ..filter };
+        assert_eq!(catalog.count_images(session.id, &scoped).unwrap(), 616);
+        let result = browser_page(&catalog, session.id, &session.sort, &scoped, 0, PAGE_SIZE).unwrap();
+        assert_eq!(result.items.len(), 600);
+        assert!(result.items.iter().all(|item| item.path.parent() == Some(session.path.as_path()) || item.path.starts_with(child.canonicalize().unwrap())));
     }
 
     fn read_page(core: &AppCore, session: &FolderSession) -> Vec<ImageMeta> {

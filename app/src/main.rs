@@ -345,6 +345,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.get_browser_left_width().round() as u16,
         app.get_browser_right_width().round() as u16,
     ];
+    settings.subassets_height = app.get_subassets_height().round().clamp(120., 1600.) as u16;
     settings.browser_sidebar_collapsed = [
         app.get_recent_collapsed(), app.get_inbox_collapsed(),
         app.get_library_collapsed(), app.get_formats_collapsed(),

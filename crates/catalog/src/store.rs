@@ -1481,17 +1481,20 @@ fn filter_predicate(folder_id: i64, filter: &ImageFilter) -> (String, Vec<Value>
         "id IN (SELECT image_id FROM folder_images WHERE folder_id = ?{member_status})"
     )];
     let mut params = vec![Value::Integer(folder_id)];
+    #[cfg(windows)]
+    let relative = r"ltrim(substr(images.canonical_path, length((SELECT canonical_path FROM folders WHERE id = ?1)) + 1), '/\')";
+    #[cfg(not(windows))]
+    let relative = "ltrim(substr(images.canonical_path, length((SELECT canonical_path FROM folders WHERE id = ?1)) + 1), '/')";
+    #[cfg(windows)]
+    let depth_expr = format!("length({relative}) - length(replace(replace({relative}, '/', ''), char(92), ''))");
+    #[cfg(not(windows))]
+    let depth_expr = format!("length({relative}) - length(replace({relative}, '/', ''))");
     if let Some(depth) = filter.max_directory_depth {
-        #[cfg(windows)]
-        {
-            let relative = r"ltrim(substr(images.canonical_path, length((SELECT canonical_path FROM folders WHERE id = ?1)) + 1), '/\')";
-            clauses.push(format!("length({relative}) - length(replace(replace({relative}, '/', ''), char(92), '')) <= ?"));
-        }
-        #[cfg(not(windows))]
-        {
-            let relative = "ltrim(substr(images.canonical_path, length((SELECT canonical_path FROM folders WHERE id = ?1)) + 1), '/')";
-            clauses.push(format!("length({relative}) - length(replace({relative}, '/', '')) <= ?"));
-        }
+        clauses.push(format!("({depth_expr}) <= ?"));
+        params.push(Value::Integer(i64::from(depth)));
+    }
+    if let Some(depth) = filter.min_directory_depth {
+        clauses.push(format!("({depth_expr}) >= ?"));
         params.push(Value::Integer(i64::from(depth)));
     }
 
@@ -1500,7 +1503,9 @@ fn filter_predicate(folder_id: i64, filter: &ImageFilter) -> (String, Vec<Value>
         if !prefix.ends_with(std::path::MAIN_SEPARATOR) {
             prefix.push(std::path::MAIN_SEPARATOR);
         }
-        clauses.push("canonical_path LIKE ? ESCAPE '\\'".to_string());
+        clauses.push(if filter.split_subassets {
+            format!("(({depth_expr}) = 0 OR canonical_path LIKE ? ESCAPE '\\')")
+        } else { "canonical_path LIKE ? ESCAPE '\\'".to_string() });
         params.push(Value::Text(format!("{}%", escape_like(&prefix))));
     }
 

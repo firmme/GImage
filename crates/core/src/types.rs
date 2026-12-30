@@ -185,6 +185,10 @@ pub struct ImageFilter {
     pub favorites_only: bool,
     pub include_missing: bool,
     pub max_directory_depth: Option<u8>,
+    /// Restrict a query to descendants, excluding files directly in the browse root.
+    pub min_directory_depth: Option<u8>,
+    /// Keep direct files when a child folder is selected as the recursive scope.
+    pub split_subassets: bool,
     pub directory_prefix: Option<std::path::PathBuf>,
     pub excluded_paths: Vec<std::path::PathBuf>,
 }
@@ -197,6 +201,8 @@ impl ImageFilter {
             && !self.favorites_only
             && !self.include_missing
             && self.max_directory_depth.is_none()
+            && self.min_directory_depth.is_none()
+            && !self.split_subassets
             && self.directory_prefix.is_none()
             && self.excluded_paths.is_empty()
     }

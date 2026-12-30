@@ -430,7 +430,7 @@ impl UiState {
         let flow = &self.browser.flow;
         self.browser.rows_columns == self.browser.columns.max(1) && self.browser.rows_folders == folders
             && flow.layout == Some(self.core.settings.read().browser_layout)
-            && flow.tiles.len() == folders + self.browser.entries.len()
+            && flow.tiles.len() == folders + self.main_entry_len()
             && flow.metrics.is_some_and(|m| (m.width - width).abs() < 0.5
                 && (m.card - card).abs() < 0.5 && m.columns == self.browser.columns.max(1)
                 && m.folders == folders && m.gap == app.get_card_gap() && m.label == app.get_label_height())
@@ -465,17 +465,17 @@ impl UiState {
         if !initial && previous.layout == Some(layout) && previous.metrics == Some(metrics)
             && previous.tiles.len() == previous.asset_ids.len() + folders
             && !previous.asset_ids.is_empty()
-            && previous.asset_ids.len() <= self.browser.entries.len()
+            && previous.asset_ids.len() <= self.main_entry_len()
             && previous.asset_ids.iter().zip(&self.browser.entries).all(|(&id, e)| id == e.meta.id) {
             let offset = previous.asset_ids.len();
             self.append_flow(offset);
             return;
         }
-        let ratios: Vec<_> = self.browser.entries.iter().map(layout_ratio).collect();
+        let ratios: Vec<_> = self.browser.entries[..self.main_entry_len()].iter().map(layout_ratio).collect();
         let anchor = previous.pending.and_then(|_| self.flow_scroll_anchor());
         let anchor = anchor.and_then(|(item, inside)| self.grid_index(&item, false).map(|slot| (slot, inside)));
         let mut next = Flow::build(layout, metrics, &ratios);
-        next.asset_ids = self.browser.entries.iter().map(|entry| entry.meta.id).collect();
+        next.asset_ids = self.browser.entries[..self.main_entry_len()].iter().map(|entry| entry.meta.id).collect();
         next.placements = Rc::clone(&previous.placements);
         next.resident = std::mem::take(&mut self.browser.flow.resident);
         next.first_paint = if initial {
@@ -503,8 +503,8 @@ impl UiState {
     pub(in crate::ui) fn append_flow(&mut self, offset: usize) {
         let app = self.ui.global::<App>();
         let folders = app.get_file_grid_prefix() as usize;
-        if self.browser.flow.asset_ids.len() == self.browser.entries.len()
-            && self.browser.flow.tiles.len() == self.browser.entries.len() + folders {
+        if self.browser.flow.asset_ids.len() == self.main_entry_len()
+            && self.browser.flow.tiles.len() == self.main_entry_len() + folders {
             self.flow_viewport();
             return;
         }
@@ -513,9 +513,10 @@ impl UiState {
             self.rebuild_flow();
             return;
         }
-        let ratios: Vec<_> = self.browser.entries[offset..].iter().map(layout_ratio).collect();
+        let ratios: Vec<_> = self.browser.entries[offset..self.main_entry_len()].iter().map(layout_ratio).collect();
         self.browser.flow.append(&ratios);
-        self.browser.flow.asset_ids.extend(self.browser.entries[offset..].iter().map(|entry| entry.meta.id));
+        let main = self.main_entry_len();
+        self.browser.flow.asset_ids.extend(self.browser.entries[offset..main].iter().map(|entry| entry.meta.id));
         self.browser.flow.mount_window = None;
         self.publish_flow_extent();
         self.flow_viewport();
@@ -536,7 +537,7 @@ impl UiState {
         });
         let scroll_idle = flow.last_scroll.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_millis(170));
         if (initial_due || (scroll_idle && flow.pending.is_some_and(|due| now >= due))) && flow.pending.is_some() {
-            let ratios: Vec<_> = self.browser.entries.iter().map(layout_ratio).collect();
+            let ratios: Vec<_> = self.browser.entries[..self.main_entry_len()].iter().map(layout_ratio).collect();
             self.browser.flow.reflow_tail(&ratios);
             self.publish_flow_extent();
             self.flow_viewport();

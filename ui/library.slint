@@ -44,6 +44,7 @@ component TreeEntry inherits Rectangle {
         drag-enabled: root.item.available;
         context-requested(x, y) => { root.open-menu(x, y); }
         clicked => { if (root.item.available && !self.drag-started) { root.activate(); } }
+        double-clicked => { if (root.item.available && root.item.has-children && !self.drag-started) { root.focus-node(); App.tree-action(root.item.path, "toggle"); } }
     }
     if root.item.has-children: Icon {
         name: root.item.expanded ? "chevron-down" : "next";
@@ -175,6 +176,7 @@ component SectionHeader inherits HorizontalLayout {
 export component SectionResize inherits Rectangle {
     in property <string> label;
     in property <length> content-height;
+    in property <bool> bottom-pane: false;
     callback resized(length);
     height: 7px;
     accessible-role: slider;
@@ -190,8 +192,8 @@ export component SectionResize inherits Rectangle {
     }
     keys := FocusScope {
         key-pressed(event) => {
-            if (event.text == Key.UpArrow) { root.resized(root.content-height - 12px); return accept; }
-            if (event.text == Key.DownArrow) { root.resized(root.content-height + 12px); return accept; }
+            if (event.text == Key.UpArrow) { root.resized(root.content-height + (root.bottom-pane ? 12px : -12px)); return accept; }
+            if (event.text == Key.DownArrow) { root.resized(root.content-height + (root.bottom-pane ? -12px : 12px)); return accept; }
             return reject;
         }
     }
@@ -207,7 +209,7 @@ export component SectionResize inherits Rectangle {
             }
         }
         moved => {
-            if (self.pressed) { root.resized(self.start-height + self.absolute-position.y + self.mouse-y - self.start-y); }
+            if (self.pressed) { root.resized(self.start-height + (root.bottom-pane ? -1 : 1) * (self.absolute-position.y + self.mouse-y - self.start-y)); }
         }
     }
 }
