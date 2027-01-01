@@ -16,7 +16,19 @@ brew install --cask firmme/tap/gimage
 
 先从「应用程序」打开 GImage。如果 macOS 提示无法验证开发者，且确认是从本项目发布页或上述 Homebrew 源安装的版本，前往「系统设置 → 隐私与安全性」，在「安全性」里点「仍要打开」，按系统提示确认。只授权这款应用，不需要关闭系统保护。若系统提示应用会损坏电脑，不要继续打开。[Apple 官方说明](https://support.apple.com/zh-cn/102445)
 
-**Windows（x64）**，已安装 [Scoop](https://scoop.sh/) 和 Git，在 PowerShell 执行：
+**Windows（x64）**
+
+首次安装 Scoop：从开始菜单打开普通 **PowerShell**（无需管理员），依次执行：
+
+```powershell
+Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
+irm https://get.scoop.sh | iex
+scoop install git
+```
+
+已安装 Scoop 和 Git 可跳过；找不到 `scoop` 命令时，安装后关闭并重新打开终端。若电脑的组织策略限制脚本执行，请联系管理员。
+
+安装 GImage：
 
 ```powershell
 scoop bucket add firmme https://github.com/firmme/scoop-bucket
